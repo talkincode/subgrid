@@ -1,0 +1,20 @@
+[package]
+name = "subgrid-server"
+description = "Public control plane, default hub supervisor, and frameless NOC console for Subgrid"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subgrid-core = { path = "../subgrid-core" }
+subgrid-store = { path = "../subgrid-store" }
+tokio = { version = "1", features = ["rt", "net", "signal", "macros", "time", "io-util"] }
+toml = "0.8"
+
+[lints]
+workspace = true

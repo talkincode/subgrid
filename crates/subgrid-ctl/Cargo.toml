@@ -1,0 +1,15 @@
+[package]
+name = "subgrid-ctl"
+description = "Client CLI and remote hub agent for Subgrid-managed Subnetra networks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+subgrid-core = { path = "../subgrid-core" }
+
+[lints]
+workspace = true

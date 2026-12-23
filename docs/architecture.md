@@ -1,0 +1,44 @@
+# Subgrid Architecture
+
+Subgrid is the self-hosted control plane and NOC console for [Subnetra](https://github.com/jamiesun/subnetra). It orchestrates hub clusters, authoritative IPAM, node onboarding, live diagnostics, operator RBAC, and Passkey authentication while keeping the `subnetrad` Zig data plane untouched.
+
+## Planes and boundaries
+
+- **Data plane (`subnetrad`, Zig)**: Single-threaded, lock-free, allocation-free, ≤512 KB static Linux binary. Wire v1 ChaCha20-Poly1305 with header obfuscation and silent drops. Controlled strictly via config files and the local `0600` Unix Domain Socket (`status --json`, `policy add`, `policy show`, `save`).
+- **Control plane (`subgrid-server`, Rust)**: Co-located with the default Hub (`local_id = 1`). Owns SQLite `STRICT` state, envelope-encrypted link PSKs, authoritative RFC 1918 IPAM, Device Flow / enrollment APIs, diagnostic orchestration, and the frameless SSR console.
+- **Client & remote hub agent (`subgrid-ctl`, Rust)**: Supports zero-paste RFC 8628 Device Flow (`login`), scoped pre-auth tokens (`join`), Ed25519-signed incremental config sync (`sync`), read-only host preflight (`doctor`), and remote hub mTLS management (`hub-agent`).
+
+## Authoritative IPAM
+
+Subnetra's `privatePrefix()` accepts only canonical RFC 1918 prefixes (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). Subgrid rejects CGNAT (`100.64.0.0/10`) and overlapping prefixes.
+
+Default allocation scheme:
+
+- Global supernet: `10.70.0.0/16`
+- Per-hub subnet: `10.70.<hub_index>.0/24`
+- `.1` (`id = 1`): reserved for the hub identity
+- `.2` (`id = 2`): optionally reserved for the isolated loopback diagnostic probe (`subgrid-probe`)
+- `.3..=.129` (or `.2..=.129` when probe slot is not reserved): spoke `/32` management addresses
+
+## Node taxonomy
+
+Every node has an immutable `node_uuid` and editable `name`, `display_name`, and `node_type`:
+
+| Type | Role | Default MTU | Typical onboarding | Alert profile |
+| --- | --- | --- | --- | --- |
+| `general_host` | `spoke` | `1436` | Device Flow / Pre-Auth | Tolerates frequent endpoint roaming |
+| `network_device` | `routed_spoke` | `1436` (1428 PPPoE) | Offline bundle (`.rsc` / JSON) | High-priority alert on offline |
+| `edge_node` | `spoke` | `1380` | Pre-Auth token / offline | Tracks CGNAT remaps and drops |
+
+Renaming a node or changing its type never alters its assigned IP or link PSK.
+
+## Zero-paste onboarding
+
+1. **Device Flow (RFC 8628)**: `subgrid-ctl login` generates a local Ed25519 keypair, requests a short code, waits for operator approval in the console, and automatically downloads the full validated `config.json`.
+2. **Scoped Pre-Auth Token**: Bound to hub, node type, TTL, and max uses for unattended edge provisioning (`subgrid-ctl join`).
+3. **Offline Bundle**: One-time download of `config.json` + host route plan / RouterOS `.rsc` for zero-agent network devices.
+4. **Signed Sync**: `subgrid-ctl sync` fetches route or key updates using the local Ed25519 identity.
+
+## UI architecture
+
+The console uses zero frontend frameworks: server-rendered HTML, static CSS using native `light-dark()`, and minimal vanilla JS embedded in the binary via `include_str!` / `include_bytes!`. The layout, dual-theme system, bilingual labels (`en` / `zh-CN`), and Passkey patterns are modeled directly after [Radix](https://github.com/talkincode/radix).
