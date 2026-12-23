@@ -1,6 +1,6 @@
 [package]
 name = "subgrid-store"
-description = "SQLite STRICT persistence, RBAC model, and audit journal for Subgrid"
+description = "SQLite STRICT persistence, RBAC model, operator sessions, and audit journal for Subgrid"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,8 +9,14 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+argon2 = "0.5"
+rand = "0.8"
 rusqlite = { version = "0.41", default-features = false, features = ["bundled", "cache", "fallible_uint", "backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
 subgrid-core = { path = "../subgrid-core" }
+subtle = "2"
 
 [lints]
 workspace = true

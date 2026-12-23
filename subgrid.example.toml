@@ -1,11 +1,20 @@
 # Local development bootstrap configuration.
-# In production, place console behind TLS 1.3 and provide a 0400 master key file.
+# In production, bind behind TLS 1.3 (tls_cert + tls_key) and provide a 0400 master key file.
 
 [server]
 console_bind = "127.0.0.1:8443"
 database = "data/subgrid.db"
 default_locale = "en"
 default_theme = "system"
+session_ttl_secs = 43200
+# Non-loopback console_bind requires both tls_cert and tls_key (strict TLS 1.3):
+# tls_cert = "/etc/subgrid/console.crt"
+# tls_key = "/etc/subgrid/console.key"
+# External 256-bit master key file (must be mode 0400 or 0600) for PSK envelope encryption:
+# master_key_file = "/etc/subgrid/master.key"
+# WebAuthn Relying Party identity (defaults to "localhost" and derived origin):
+# rp_id = "subgrid.example.com"
+# rp_origin = "https://subgrid.example.com:8443"
 
 [ipam]
 supernet = "10.70.0.0/16"

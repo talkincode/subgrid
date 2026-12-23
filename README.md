@@ -6,7 +6,7 @@
 
 Subgrid is written in Rust with a **frameless server-rendered browser console** (no React/Vue, no npm build chain), inheriting the layout, accessibility, dual-theme, bilingual, and Passkey patterns from [Radix](https://github.com/talkincode/radix). It manages a default co-located Subnetra hub, remote hub clusters, and three classes of spoke nodes (`general_host`, `network_device`, `edge_node`) without ever touching or bloating the ≤512 KB Zig `subnetrad` data plane.
 
-> **Early milestone (M0 bootstrap).** The current repository provides the workspace skeleton, RFC 1918 authoritative IPAM & Subnetra config compiler (`subgrid-core`), SQLite `STRICT` schema & RBAC model (`subgrid-store`), co-located UDS protocol client & frameless overview dashboard preview (`subgrid-server`), and client CLI skeleton (`subgrid-ctl`). Do not expose this bootstrap build directly to the public Internet yet.
+> **Current milestone (M1 completed).** Implemented: authoritative RFC 1918 IPAM, Subnetra config compiler, ChaCha20-Poly1305 PSK envelope encryption (`subgrid-core`); SQLite `STRICT` schema v2 with RBAC, Argon2id password hashing, revision-validated sessions, WebAuthn challenges, two-step review confirmations, and audit journal (`subgrid-store`); strict TLS 1.3 console listener, WebAuthn ES256 Passkeys, CSRF protection, and bilingual frameless SSR console (`subgrid-server`); and `subgrid-ctl doctor`. Node CRUD & live atomic hub reload (M2) and Device Flow onboarding (M3) are next.
 
 ## Planned architecture
 
@@ -14,10 +14,10 @@ Subgrid is written in Rust with a **frameless server-rendered browser console** 
 - **Hub clusters**: Regional shards (`hub-default`, `hub-ap-*`) plus HA Pattern A (VIP/Anycast with NTP/Epoch guard) and Pattern B (independent dual-hub failover).
 - **Node taxonomy**: Editable `name`, `display_name`, and `node_type` (`general_host`, `network_device`, `edge_node`) with tailored MTU, routing, and alerting profiles — without reassigning overlay IPs or rotating PSKs.
 - **Zero-paste onboarding**: RFC 8628 Device Flow (`subgrid-ctl login`) that delivers a complete, server-assigned `config.json` directly to the client; plus scoped Pre-Auth tokens (`subgrid-ctl join`), one-time offline bundles for RouterOS/OpenWrt, and Ed25519-signed `subgrid-ctl sync`.
-- **RBAC + Passkeys**: `Viewer` / `Operator` / `Admin` levels with fine-grained capability bits, WebAuthn Passkey authentication, and two-step review confirmation for high-risk mutations.
-- **Frameless NOC Console**: Pure HTML/CSS/vanilla JS embedded in the binary, light/dark/system themes, `en`/`zh-CN`, and a 5-zone overview dashboard with a silent-drop anomaly radar.
+- **RBAC + Passkeys (M1)**: `Viewer` / `Operator` / `Admin` levels with fine-grained capability bits, Argon2id + WebAuthn ES256 Passkey authentication, session revision invalidation, two-step review confirmation with Passkey step-up, and structured audit trail.
+- **Frameless NOC Console**: Pure HTML/CSS/vanilla JS embedded in the binary, strict TLS 1.3 listener, light/dark/system themes, `en`/`zh-CN`, and live overview/operators/audit views.
 
-## Quick start (local M0 verification)
+## Quick start (local verification)
 
 ```sh
 cargo fmt --all --check
@@ -27,11 +27,15 @@ cargo run --bin subgrid-server -- --self-check
 cargo run --bin subgrid-ctl -- doctor
 ```
 
-To preview the frameless NOC console locally on loopback:
+Bootstrap an initial administrator and launch the local loopback console:
 
 ```sh
+SUBGRID_BOOTSTRAP_PASSWORD='change-me-strong-pass' \
+  cargo run --bin subgrid-server -- --config subgrid.example.toml \
+  --bootstrap-admin --username admin --display-name "Primary Admin"
+
 cargo run --bin subgrid-server -- --config subgrid.example.toml
-# Open http://127.0.0.1:8443/console/
+# Open http://127.0.0.1:8443/console/login (or configure tls_cert/tls_key for TLS 1.3)
 ```
 
 ## Documentation

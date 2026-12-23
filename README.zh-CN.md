@@ -6,7 +6,7 @@
 
 Subgrid 采用 **Rust + 零框架服务端渲染（SSR）控制台**（无 React/Vue、无 npm 构建链），沿用 [Radix](https://github.com/talkincode/radix) 的布局骨架、双主题、双语与 Passkey 安全范式。它统一纳管本机默认 Hub、远程 Hub 集群与三类 Spoke 节点（通用主机 / 网络设备 / 边缘节点），同时严守 `subnetrad` ≤512 KB 纯 Zig 数据平面红线。
 
-> **早期里程碑（M0 初始化阶段）。** 当前版本包含 Workspace 骨架、RFC 1918 权威 IPAM 与 Subnetra 配置编译器（`subgrid-core`）、SQLite `STRICT` 表结构与分级权限模型（`subgrid-store`）、本地 UDS 协议客户端与无框架总览仪表盘预览（`subgrid-server`），以及客户端 CLI 骨架（`subgrid-ctl`）。请勿直接将本初始化版本暴露在公网生产环境。
+> **当前里程碑（M1 已完成）。** 已落地：RFC 1918 权威 IPAM、Subnetra 配置编译器与 ChaCha20-Poly1305 链路 PSK 信封加密（`subgrid-core`）；SQLite `STRICT` v2 表结构、分级 RBAC、Argon2id 密码认证、带 `revision` 失效校验的会话、WebAuthn 挑战、两阶段审查确认与审计日志（`subgrid-store`）；纯 TLS 1.3 控制台监听、WebAuthn ES256 Passkey 注册/登录/Step-up、CSRF 防护与中英双语无框架 SSR 控制台（`subgrid-server`）；以及 `subgrid-ctl doctor`。下一步推进 M2（节点 CRUD 与 Hub 原子热重载）与 M3（Device Flow 零粘贴接入）。
 
 ## 核心能力规划
 
@@ -14,10 +14,10 @@ Subgrid 采用 **Rust + 零框架服务端渲染（SSR）控制台**（无 React
 - **Hub 集群管理**：支持分域多 Hub（如 `hub-default`、`hub-ap-*`）以及主备高可用组（Pattern A 共享 VIP + NTP/Epoch 护栏，Pattern B 独立双 Hub 灾备）。
 - **三类节点模型**：支持随时修改名称与类型（`general_host` 通用主机、`network_device` 网络设备、`edge_node` 边缘节点），不影响既有 IP 分配与链路 PSK。
 - **零粘贴客户端授权**：基于 RFC 8628 Device Flow（`subgrid-ctl login`）自动下发完整服务端分配配置；同时支持受限 Pre-Auth Token（`subgrid-ctl join`）、RouterOS/OpenWrt 离线配置包及 Ed25519 签名的 `subgrid-ctl sync` 增量同步。
-- **分级操作员与 Passkey**：`Viewer` / `Operator` / `Admin` 三级角色 + 能力位掩码，支持 WebAuthn Passkey 登录与高危变更两阶段审查确认。
-- **无框架 NOC 控制台**：静态资源编译期内嵌，支持浅色/深色/跟随系统与中英文切换，提供五区总览仪表盘与静默丢包风向标。
+- **分级操作员与 Passkey（M1 已落地）**：`Viewer` / `Operator` / `Admin` 三级角色 + 能力位掩码，支持 Argon2id + WebAuthn ES256 Passkey 登录、会话版本失效、高危变更两阶段审查与 Passkey Step-up 复验，以及完整审计日志。
+- **无框架 NOC 控制台**：静态资源编译期内嵌，支持纯 TLS 1.3 监听、浅色/深色/跟随系统与中英文切换，提供总览、操作员/Passkey 管理与审计日志视图。
 
-## 本地验证（M0）
+## 本地验证
 
 ```sh
 cargo fmt --all --check
@@ -27,11 +27,15 @@ cargo run --bin subgrid-server -- --self-check
 cargo run --bin subgrid-ctl -- doctor
 ```
 
-本地回环预览无框架 NOC 控制台：
+初始化管理员并启动本地回环控制台：
 
 ```sh
+SUBGRID_BOOTSTRAP_PASSWORD='change-me-strong-pass' \
+  cargo run --bin subgrid-server -- --config subgrid.example.toml \
+  --bootstrap-admin --username admin --display-name "Primary Admin"
+
 cargo run --bin subgrid-server -- --config subgrid.example.toml
-# 浏览器打开 http://127.0.0.1:8443/console/
+# 浏览器打开 http://127.0.0.1:8443/console/login（生产环境配置 tls_cert/tls_key 启用纯 TLS 1.3）
 ```
 
 ## 文档索引

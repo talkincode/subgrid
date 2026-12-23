@@ -274,3 +274,18 @@ a:not([class*="sg-button"]):hover { text-decoration: underline; text-underline-o
   .sg-sidebar { position: static; height: auto; grid-row: auto; }
   .sg-split { grid-template-columns: 1fr; }
 }
+
+/* M1 Auth, Navigation & Forms */
+.sg-nav { display: flex; gap: 0.5rem; align-items: center; }
+.sg-nav-link { padding: 0.35rem 0.7rem; border-radius: 6px; text-decoration: none; color: inherit; opacity: 0.8; font-size: 0.9rem; }
+.sg-nav-link.is-active, .sg-nav-link:hover { opacity: 1; background: color-mix(in srgb, currentColor 10%, transparent); }
+.sg-auth-wrap { display: flex; justify-content: center; padding-top: 3rem; }
+.sg-auth-card { width: 100%; max-width: 420px; }
+.sg-form { display: flex; flex-direction: column; gap: 0.9rem; margin-top: 1rem; }
+.sg-field { display: flex; flex-direction: column; gap: 0.35rem; font-size: 0.9rem; }
+.sg-field input { padding: 0.55rem 0.7rem; border-radius: 6px; border: 1px solid color-mix(in srgb, currentColor 22%, transparent); background: transparent; color: inherit; }
+.sg-form-actions { display: flex; gap: 0.6rem; flex-wrap: wrap; }
+.sg-btn-primary { font-weight: 600; }
+.sg-status { min-height: 1.2rem; font-size: 0.85rem; margin: 0; }
+.sg-alert { padding: 0.65rem 0.8rem; border-radius: 6px; background: color-mix(in srgb, #d97706 16%, transparent); font-size: 0.88rem; }
+.sg-warn { background: color-mix(in srgb, #d97706 18%, transparent); color: inherit; }

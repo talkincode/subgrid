@@ -1,0 +1,1499 @@
+//! Axum HTTP/HTTPS router for Subgrid M1: operator authentication (Argon2id +
+//! WebAuthn Passkeys), session revision invalidation, CSRF protection, RBAC
+//! capability guards, two-step review confirmation, audit trail, and SSR console.
+
+use crate::config::AppConfig;
+use crate::console::{self, Locale};
+use crate::webauthn::{self, StoredPasskeyMaterial};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::sync::{Arc, Mutex};
+use subgrid_store::auth::{
+    ActiveSession, ChallengePurpose, DEFAULT_CHALLENGE_TTL_SECS, DEFAULT_REVIEW_TTL_SECS,
+    DEFAULT_STEP_UP_TTL_SECS, NewOperator, OperatorRecord, constant_time_eq_str,
+    normalize_capabilities, validate_password_policy, validate_username,
+};
+use subgrid_store::{OperatorCapability, OperatorLevel, Store, StoreError, now_unix};
+
+pub const SESSION_COOKIE_NAME: &str = "subgrid_session";
+
+pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub cfg: AppConfig,
+    pub store: Arc<Mutex<Store>>,
+    pub version: &'static str,
+    pub clock: ClockFn,
+}
+
+impl AppState {
+    pub fn new(cfg: AppConfig, store: Store, version: &'static str) -> Self {
+        Self {
+            cfg,
+            store: Arc::new(Mutex::new(store)),
+            version,
+            clock: Arc::new(now_unix),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_clock(cfg: AppConfig, store: Store, version: &'static str, clock: ClockFn) -> Self {
+        Self {
+            cfg,
+            store: Arc::new(Mutex::new(store)),
+            version,
+            clock,
+        }
+    }
+
+    pub fn now(&self) -> i64 {
+        (self.clock)()
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/", get(root_redirect))
+        .route("/console/login", get(console_login))
+        .route("/console", get(console_overview))
+        .route("/console/", get(console_overview))
+        .route("/console/operators", get(console_operators))
+        .route("/console/audit", get(console_audit))
+        .route("/console/assets/{*path}", get(console_asset))
+        // Auth API
+        .route("/api/v1/auth/login", post(api_login))
+        .route("/api/v1/auth/logout", post(api_logout))
+        .route("/api/v1/auth/me", get(api_me))
+        .route("/api/v1/auth/password", post(api_change_password))
+        .route(
+            "/api/v1/auth/passkey/login/start",
+            post(api_passkey_login_start),
+        )
+        .route(
+            "/api/v1/auth/passkey/login/finish",
+            post(api_passkey_login_finish),
+        )
+        .route(
+            "/api/v1/auth/passkey/register/start",
+            post(api_passkey_register_start),
+        )
+        .route(
+            "/api/v1/auth/passkey/register/finish",
+            post(api_passkey_register_finish),
+        )
+        .route("/api/v1/auth/passkey/{cred_id}", delete(api_passkey_delete))
+        .route("/api/v1/auth/step-up/start", post(api_step_up_start))
+        .route("/api/v1/auth/step-up/finish", post(api_step_up_finish))
+        .route("/api/v1/auth/step-up/password", post(api_step_up_password))
+        // RBAC & Admin API
+        .route("/api/v1/diagnostics/summary", get(api_diagnostics_summary))
+        .route("/api/v1/audit", get(api_audit_list))
+        .route("/api/v1/operators", get(api_operators_list))
+        .route("/api/v1/operators/review", post(api_operators_review))
+        .route("/api/v1/reviews/confirm", post(api_reviews_confirm))
+        .with_state(state)
+}
+
+#[derive(Debug)]
+struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn from_store(err: StoreError) -> Self {
+        match err {
+            StoreError::InvalidInput(msg) => {
+                Self::new(StatusCode::BAD_REQUEST, "invalid_input", msg)
+            }
+            StoreError::NotFound => {
+                Self::new(StatusCode::NOT_FOUND, "not_found", "record not found")
+            }
+            StoreError::InvalidCredentials => Self::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid_credentials",
+                "invalid username or password",
+            ),
+            StoreError::OperatorDisabled => Self::new(
+                StatusCode::FORBIDDEN,
+                "operator_disabled",
+                "operator account is disabled",
+            ),
+            StoreError::PasskeyRequired => Self::new(
+                StatusCode::FORBIDDEN,
+                "passkey_required",
+                "passkey login is required",
+            ),
+            StoreError::InvalidSession => Self::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid_session",
+                "authentication required",
+            ),
+            StoreError::SessionExpired => Self::new(
+                StatusCode::UNAUTHORIZED,
+                "session_expired",
+                "session expired",
+            ),
+            StoreError::StaleSessionRevision => Self::new(
+                StatusCode::UNAUTHORIZED,
+                "stale_session_revision",
+                "session invalidated due to operator access change",
+            ),
+            StoreError::ChallengeInvalid => Self::new(
+                StatusCode::BAD_REQUEST,
+                "challenge_invalid",
+                "invalid or replayed challenge",
+            ),
+            StoreError::ChallengeExpired => Self::new(
+                StatusCode::BAD_REQUEST,
+                "challenge_expired",
+                "challenge expired",
+            ),
+            StoreError::ReviewInvalid => Self::new(
+                StatusCode::BAD_REQUEST,
+                "review_invalid",
+                "invalid or already used review token",
+            ),
+            StoreError::ReviewExpired => Self::new(
+                StatusCode::BAD_REQUEST,
+                "review_expired",
+                "review confirmation expired",
+            ),
+            StoreError::LastAdminProtected => Self::new(
+                StatusCode::CONFLICT,
+                "last_admin_protected",
+                "cannot disable or demote the last enabled admin",
+            ),
+            StoreError::Sql(e) => {
+                let msg = e.to_string();
+                if msg.contains("UNIQUE constraint failed") {
+                    Self::new(StatusCode::CONFLICT, "conflict", "duplicate record")
+                } else {
+                    Self::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        "database error",
+                    )
+                }
+            }
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(json!({ "error": self.message, "code": self.code })),
+        )
+            .into_response()
+    }
+}
+
+fn extract_session_token(headers: &HeaderMap) -> Option<String> {
+    let cookie_hdr = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in cookie_hdr.split(';') {
+        let trimmed = part.trim();
+        if let Some(val) = trimmed.strip_prefix(&format!("{SESSION_COOKIE_NAME}="))
+            && !val.is_empty()
+        {
+            return Some(val.to_owned());
+        }
+    }
+    None
+}
+
+fn session_cookie_header(token: &str, max_age: i64, secure: bool) -> HeaderValue {
+    let secure_attr = if secure { "; Secure" } else { "" };
+    let val = format!(
+        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure_attr}"
+    );
+    HeaderValue::from_str(&val).expect("valid cookie header")
+}
+
+fn clear_cookie_header(secure: bool) -> HeaderValue {
+    let secure_attr = if secure { "; Secure" } else { "" };
+    let val = format!(
+        "{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure_attr}"
+    );
+    HeaderValue::from_str(&val).expect("valid clear cookie header")
+}
+
+fn require_session(state: &AppState, headers: &HeaderMap) -> Result<ActiveSession, ApiError> {
+    let Some(token) = extract_session_token(headers) else {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "authentication required",
+        ));
+    };
+    let now = state.now();
+    let store = state.store.lock().expect("store lock");
+    store
+        .validate_session(&token, now)
+        .map_err(ApiError::from_store)
+}
+
+fn verify_csrf(
+    state: &AppState,
+    session: &ActiveSession,
+    headers: &HeaderMap,
+) -> Result<(), ApiError> {
+    let provided = headers
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !constant_time_eq_str(provided, &session.csrf_token) {
+        let now = state.now();
+        let store = state.store.lock().expect("store lock");
+        let _ = store.record_audit(
+            &session.operator.id,
+            "auth.csrf_denied",
+            "session",
+            &session.session_id,
+            "denied",
+            "missing or mismatched X-CSRF-Token",
+            now,
+        );
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "csrf_mismatch",
+            "missing or invalid CSRF token",
+        ));
+    }
+    Ok(())
+}
+
+fn require_capability(
+    state: &AppState,
+    session: &ActiveSession,
+    cap: OperatorCapability,
+    action: &str,
+) -> Result<(), ApiError> {
+    if session.operator.access().allows(cap) {
+        return Ok(());
+    }
+    let now = state.now();
+    let store = state.store.lock().expect("store lock");
+    let _ = store.record_audit(
+        &session.operator.id,
+        "auth.denied",
+        "capability",
+        action,
+        "denied",
+        &format!(
+            "role={} caps={} lacks {:?}",
+            session.operator.access_level.as_str(),
+            session.operator.capabilities,
+            cap
+        ),
+        now,
+    );
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "insufficient operator capability",
+    ))
+}
+
+fn require_admin(state: &AppState, session: &ActiveSession, action: &str) -> Result<(), ApiError> {
+    if session.operator.access_level == OperatorLevel::Admin {
+        return Ok(());
+    }
+    let now = state.now();
+    let store = state.store.lock().expect("store lock");
+    let _ = store.record_audit(
+        &session.operator.id,
+        "auth.denied",
+        "admin_action",
+        action,
+        "denied",
+        &format!(
+            "role={} is not admin",
+            session.operator.access_level.as_str()
+        ),
+        now,
+    );
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "admin role required",
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Public & SSR routes
+// ---------------------------------------------------------------------------
+
+async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
+    let schema = state
+        .store
+        .lock()
+        .expect("store lock")
+        .schema_version()
+        .unwrap_or(0);
+    Json(json!({
+        "ok": true,
+        "version": state.version,
+        "schema": schema,
+        "tls": state.cfg.server.tls_enabled(),
+    }))
+}
+
+async fn root_redirect() -> Redirect {
+    Redirect::to("/console/")
+}
+
+async fn console_asset(AxumPath(path): AxumPath<String>) -> Response {
+    match path.as_str() {
+        "console.css" => (
+            [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+            console::CSS,
+        )
+            .into_response(),
+        "console.js" => (
+            [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+            console::JS,
+        )
+            .into_response(),
+        "logo.svg" => {
+            ([(header::CONTENT_TYPE, "image/svg+xml")], console::LOGO_SVG).into_response()
+        }
+        _ => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct LangQuery {
+    lang: Option<String>,
+}
+
+async fn console_login(State(state): State<AppState>, Query(q): Query<LangQuery>) -> Html<String> {
+    let locale = Locale::parse(q.lang.as_deref(), &state.cfg.server.default_locale);
+    let has_ops = state
+        .store
+        .lock()
+        .expect("store lock")
+        .count_operators()
+        .unwrap_or(0)
+        > 0;
+    Html(console::render_login(
+        locale,
+        state.version,
+        state.cfg.server.tls_enabled(),
+        has_ops,
+    ))
+}
+
+async fn console_overview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<LangQuery>,
+) -> Response {
+    let Ok(session) = require_session(&state, &headers) else {
+        return Redirect::to("/console/login").into_response();
+    };
+    let locale = Locale::parse(q.lang.as_deref(), &state.cfg.server.default_locale);
+    let store = state.store.lock().expect("store lock");
+    let summary = store
+        .dashboard_summary()
+        .unwrap_or(subgrid_store::DashboardSummary {
+            hub_count: 0,
+            node_count: 0,
+            online_nodes: 0,
+            operator_count: 0,
+            passkey_count: 0,
+            pending_device_flows: 0,
+            audit_event_count: 0,
+        });
+    let schema_version = store.schema_version().unwrap_or(0);
+    let recent_audit = if session.operator.access().allows(OperatorCapability::Audit) {
+        store.list_audit_events(8, None).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Html(console::render_overview(
+        &state.cfg,
+        &summary,
+        schema_version,
+        state.version,
+        locale,
+        &session.operator,
+        &session.csrf_token,
+        &recent_audit,
+    ))
+    .into_response()
+}
+
+async fn console_operators(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<LangQuery>,
+) -> Response {
+    let Ok(session) = require_session(&state, &headers) else {
+        return Redirect::to("/console/login").into_response();
+    };
+    let locale = Locale::parse(q.lang.as_deref(), &state.cfg.server.default_locale);
+    let store = state.store.lock().expect("store lock");
+    let my_pks = store
+        .list_passkeys(&session.operator.id)
+        .unwrap_or_default();
+    let all_ops = if session.operator.access_level == OperatorLevel::Admin {
+        Some(store.list_operators().unwrap_or_default())
+    } else {
+        None
+    };
+    Html(console::render_operators(
+        state.version,
+        locale,
+        &session.operator,
+        &session.csrf_token,
+        &my_pks,
+        all_ops.as_deref(),
+    ))
+    .into_response()
+}
+
+async fn console_audit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<LangQuery>,
+) -> Response {
+    let Ok(session) = require_session(&state, &headers) else {
+        return Redirect::to("/console/login").into_response();
+    };
+    let locale = Locale::parse(q.lang.as_deref(), &state.cfg.server.default_locale);
+    if require_capability(&state, &session, OperatorCapability::Audit, "console.audit").is_err() {
+        return (
+            StatusCode::FORBIDDEN,
+            Html(console::render_forbidden(
+                state.version,
+                locale,
+                &session.operator,
+            )),
+        )
+            .into_response();
+    }
+    let store = state.store.lock().expect("store lock");
+    let events = store.list_audit_events(100, None).unwrap_or_default();
+    Html(console::render_audit(
+        state.version,
+        locale,
+        &session.operator,
+        &session.csrf_token,
+        &events,
+    ))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Auth API
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct LoginReq {
+    username: String,
+    password: String,
+}
+
+async fn api_login(
+    State(state): State<AppState>,
+    Json(req): Json<LoginReq>,
+) -> Result<Response, ApiError> {
+    let now = state.now();
+    let username = req.username.trim().to_lowercase();
+    let store = state.store.lock().expect("store lock");
+
+    let operator = match store.authenticate_password(&username, &req.password) {
+        Ok(op) => op,
+        Err(err) => {
+            let _ = store.record_audit(
+                &username,
+                "auth.login",
+                "operator",
+                &username,
+                "denied",
+                &err.to_string(),
+                now,
+            );
+            return Err(ApiError::from_store(err));
+        }
+    };
+
+    let issued = store
+        .create_session(
+            &operator,
+            "password",
+            state.cfg.server.session_ttl_secs,
+            now,
+        )
+        .map_err(ApiError::from_store)?;
+    let _ = store.record_audit(
+        &operator.id,
+        "auth.login",
+        "session",
+        &issued.session_id,
+        "ok",
+        "password login",
+        now,
+    );
+
+    let mut resp = Json(json!({
+        "operator": issued.operator,
+        "csrf_token": issued.csrf_token,
+        "expires_at": issued.expires_at,
+    }))
+    .into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        session_cookie_header(
+            &issued.raw_token,
+            state.cfg.server.session_ttl_secs,
+            state.cfg.server.tls_enabled(),
+        ),
+    );
+    Ok(resp)
+}
+
+async fn api_logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let session = require_session(&state, &headers)?;
+    verify_csrf(&state, &session, &headers)?;
+    let now = state.now();
+    let store = state.store.lock().expect("store lock");
+    store
+        .revoke_session(&session.session_id, now)
+        .map_err(ApiError::from_store)?;
+    let _ = store.record_audit(
+        &session.operator.id,
+        "auth.logout",
+        "session",
+        &session.session_id,
+        "ok",
+        "operator signed out",
+        now,
+    );
+    let mut resp = Json(json!({ "ok": true })).into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        clear_cookie_header(state.cfg.server.tls_enabled()),
+    );
+    Ok(resp)
+}
+
+async fn api_me(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let session = require_session(&state, &headers)?;
+    let now = state.now();
+    let store = state.store.lock().expect("store lock");
+    let pk_count = store.count_passkeys(&session.operator.id).unwrap_or(0);
+    Ok(Json(json!({
+        "operator": session.operator,
+        "csrf_token": session.csrf_token,
+        "auth_method": session.auth_method,
+        "has_passkey": pk_count > 0,
+        "step_up_active": session.has_fresh_step_up(now),
+        "expires_at": session.expires_at,
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordReq {
+    current_password: String,
+    new_password: String,
+}
+
+async fn api_change_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ChangePasswordReq>,
+) -> Result<Response, ApiError> {
+    let session = require_session(&state, &headers)?;
+    verify_csrf(&state, &session, &headers)?;
+    let now = state.now();
+    let mut store = state.store.lock().expect("store lock");
+
+    // Verify current password (allow even if passkey_required is enabled, by checking hash directly).
+    match store.authenticate_password(&session.operator.username, &req.current_password) {
+        Ok(_) | Err(StoreError::PasskeyRequired) => {}
+        Err(err) => {
+            let _ = store.record_audit(
+                &session.operator.id,
+                "auth.password_change",
+                "operator",
+                &session.operator.id,
+                "denied",
+                "current password mismatch",
+                now,
+            );
+            return Err(ApiError::from_store(err));
+        }
+    }
+
+    let updated = store
+        .change_operator_password(&session.operator.id, &req.new_password, true, now)
+        .map_err(ApiError::from_store)?;
+    let issued = store
+        .create_session(
+            &updated,
+            &session.auth_method,
+            state.cfg.server.session_ttl_secs,
+            now,
+        )
+        .map_err(ApiError::from_store)?;
+    let _ = store.record_audit(
+        &updated.id,
+        "auth.password_change",
+        "operator",
+        &updated.id,
+        "ok",
+        &format!("revision bumped to {}", updated.revision),
+        now,
+    );
+
+    let mut resp = Json(json!({
+        "operator": issued.operator,
+        "csrf_token": issued.csrf_token,
+        "expires_at": issued.expires_at,
+    }))
+    .into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        session_cookie_header(
+            &issued.raw_token,
+            state.cfg.server.session_ttl_secs,
+            state.cfg.server.tls_enabled(),
+        ),
+    );
+    Ok(resp)
+}
+
+// ---------------------------------------------------------------------------
+// WebAuthn Passkey Registration, Login & Step-Up
+// ---------------------------------------------------------------------------
+
+async fn api_passkey_register_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let session = require_session(&state, &headers)?;
+    verify_csrf(&state, &session, &headers)?;
+    let now = state.now();
+    let store = state.store.lock().expect("store lock");
+    let chg = store
+        .create_auth_challenge(
+            ChallengePurpose::PasskeyRegister,
+            Some(&session.operator.id),
+            Some(&session.session_id),
+            DEFAULT_CHALLENGE_TTL_SECS,
+            now,
+        )
+        .map_err(ApiError::from_store)?;
+
+    Ok(Json(json!({
+        "challenge": webauthn::encode_b64url(&chg.challenge),
+        "rp_id": state.cfg.server.effective_rp_id(),
+        "user_id": session.operator.id,
+        "username": session.operator.username,
+        "display_name": session.operator.display_name,
+        "expires_at": chg.expires_at,
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct PasskeyRegisterFinishReq {
+    label: String,
+    client_data_json: String,
+    attestation_object: String,
+}
+
+async fn api_passkey_register_finish(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PasskeyRegisterFinishReq>,
+) -> Result<Response, ApiError> {
+    let session = require_session(&state, &headers)?;
+    verify_csrf(&state, &session, &headers)?;
+    let now = state.now();
+
+    let challenge_bytes = extract_challenge_from_client_data(&req.client_data_json)?;
+    let mut store = state.store.lock().expect("store lock");
+    let chg = store
+        .consume_auth_challenge(
+            &challenge_bytes,
+            ChallengePurpose::PasskeyRegister,
+            Some(&session.session_id),
+            now,
+        )
+        .map_err(ApiError::from_store)?;
+
+    let verified = webauthn::verify_registration(
+        &state.cfg.server.effective_rp_id(),
+        &state.cfg.server.effective_rp_origin(),
+        &chg.challenge,
+        &req.client_data_json,
+        &req.attestation_object,
+    )
+    .map_err(|e| {
+        let _ = store.record_audit(
+            &session.operator.id,
+            "auth.passkey_register",
+            "operator",
+            &session.operator.id,
+            "denied",
+            &e.to_string(),
+            now,
+        );
+        ApiError::new(StatusCode::BAD_REQUEST, "webauthn_invalid", e.to_string())
+    })?;
+
+    let material_json = serde_json::to_string(&verified.material).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            e.to_string(),
+        )
+    })?;
+    store
+        .store_passkey(
+            &verified.credential_id,
+            &session.operator.id,
+            &req.label,
+            &material_json,
+            now,
+        )
+        .map_err(ApiError::from_store)?;
+
+    let cred_b64 = webauthn::encode_b64url(&verified.credential_id);
+    let _ = store.record_audit(
+        &session.operator.id,
+        "auth.passkey_register",
+        "passkey",
+        &cred_b64.chars().take(32).collect::<String>(),
+        "ok",
+        &format!("label={}", req.label.trim()),
+        now,
+    );
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "credential_id": cred_b64,
+            "label": req.label.trim(),
+        })),
+    )
+        .into_response())
+}
+
+async fn api_passkey_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(cred_id_b64): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let session = require_session(&state, &headers)?;
+    verify_csrf(&state, &session, &headers)?;
+    let cred_id = webauthn::decode_b64url(&cred_id_b64, "credential_id")
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_input", e.to_string()))?;
+    let now = state.now();
+    let mut store = state.store.lock().expect("store lock");
+    store
+        .delete_passkey(&session.operator.id, &cred_id)
+        .map_err(ApiError::from_store)?;
+    let _ = store.record_audit(
+        &session.operator.id,
+        "auth.passkey_delete",
+        "passkey",
+        &cred_id_b64.chars().take(32).collect::<String>(),
+        "ok",
+        "removed passkey",
+        now,
+    );
+    Ok(Json(json!({ "ok": true })).into_response())
+}
+
+#[derive(Deserialize)]
+struct PasskeyLoginStartReq {
+    username: Option<String>,
+}
+
+async fn api_passkey_login_start(
+    State(state): State<AppState>,
+    Json(req): Json<PasskeyLoginStartReq>,
+) -> Result<Response, ApiError> {
+    let now = state.now();
+    let store = state.store.lock().expect("store lock");
+
+    let mut operator_id: Option<String> = None;
+    let mut allow_credentials: Vec<String> = Vec::new();
+    if let Some(username) = req
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(op) = store.get_operator_by_username(&username.to_lowercase())
+    {
+        operator_id = Some(op.id.clone());
+        if let Ok(pks) = store.list_passkeys(&op.id) {
+            allow_credentials = pks
+                .into_iter()
+                .map(|pk| webauthn::encode_b64url(&pk.credential_id))
+                .collect();
+        }
+    }
+
+    let chg = store
+        .create_auth_challenge(
+            ChallengePurpose::PasskeyLogin,
+            operator_id.as_deref(),
+            None,
+            DEFAULT_CHALLENGE_TTL_SECS,
+            now,
+        )
+        .map_err(ApiError::from_store)?;
+
+    Ok(Json(json!({
+        "challenge": webauthn::encode_b64url(&chg.challenge),
+        "rp_id": state.cfg.server.effective_rp_id(),
+        "allow_credentials": allow_credentials,
+        "expires_at": chg.expires_at,
+    }))
+    .into_response())
+}
+
+#[derive(Deserialize)]
+struct PasskeyAssertionReq {
+    credential_id: String,
+    client_data_json: String,
+    authenticator_data: String,
+    signature: String,
+}
+
+async fn api_passkey_login_finish(
+    State(state): State<AppState>,
+    Json(req): Json<PasskeyAssertionReq>,
+) -> Result<Response, ApiError> {
+    let now = state.now();
+    let challenge_bytes = extract_challenge_from_client_data(&req.client_data_json)?;
+    let cred_id = webauthn::decode_b64url(&req.credential_id, "credential_id")
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_input", e.to_string()))?;
+
+    let mut store = state.store.lock().expect("store lock");
+    let chg = store
+        .consume_auth_challenge(&challenge_bytes, ChallengePurpose::PasskeyLogin, None, now)
+        .map_err(ApiError::from_store)?;
+
+    let pk = store.get_passkey(&cred_id).map_err(|_| {
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unknown_passkey",
+            "unknown passkey credential",
+        )
+    })?;
+    if let Some(expected_op) = chg.operator_id.as_deref()
+        && expected_op != pk.operator_id
+    {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "passkey_owner_mismatch",
+            "passkey does not belong to requested operator",
+        ));
+    }
+
+    let operator = store
+        .get_operator_by_id(&pk.operator_id)
+        .map_err(ApiError::from_store)?;
+    if !operator.enabled {
+        let _ = store.record_audit(
+            &operator.id,
+            "auth.passkey_login",
+            "operator",
+            &operator.id,
+            "denied",
+            "operator disabled",
+            now,
+        );
+        return Err(ApiError::from_store(StoreError::OperatorDisabled));
+    }
+
+    let mut material: StoredPasskeyMaterial = serde_json::from_str(&pk.material).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "corrupt_passkey",
+            "stored passkey material is invalid",
+        )
+    })?;
+
+    let next_sc = webauthn::verify_assertion(
+        &state.cfg.server.effective_rp_id(),
+        &state.cfg.server.effective_rp_origin(),
+        &chg.challenge,
+        &material,
+        &req.client_data_json,
+        &req.authenticator_data,
+        &req.signature,
+        true,
+    )
+    .map_err(|e| {
+        let _ = store.record_audit(
+            &operator.id,
+            "auth.passkey_login",
+            "operator",
+            &operator.id,
+            "denied",
+            &e.to_string(),
+            now,
+        );
+        ApiError::new(StatusCode::UNAUTHORIZED, "webauthn_failed", e.to_string())
+    })?;
+
+    material.sign_count = next_sc;
+    let updated_mat = serde_json::to_string(&material).expect("serialize material");
+    store
+        .update_passkey_material(&cred_id, &updated_mat)
+        .map_err(ApiError::from_store)?;
+
+    let issued = store
+        .create_session(&operator, "passkey", state.cfg.server.session_ttl_secs, now)
+        .map_err(ApiError::from_store)?;
+    let _ = store.record_audit(
+        &operator.id,
+        "auth.passkey_login",
+        "session",
+        &issued.session_id,
+        "ok",
+        &format!("sign_count={next_sc}"),
+        now,
+    );
+
+    let mut resp = Json(json!({
+        "operator": issued.operator,
+        "csrf_token": issued.csrf_token,
+        "expires_at": issued.expires_at,
+    }))
+    .into_response();
+    resp.headers_mut().insert(
+        header::SET_COOKIE,
+        session_cookie_header(
+            &issued.raw_token,
+            state.cfg.server.session_ttl_secs,
+            state.cfg.server.tls_enabled(),
+        ),
+    );
+    Ok(resp)
+}
+
+async fn api_step_up_start(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let session = require_session(&state, &headers)?;
+    verify_csrf(&state, &session, &headers)?;
+    let now = state.now();
+    let store = state.store.lock().expect("store lock");
+    let pks = store
+        .list_passkeys(&session.operator.id)
+        .map_err(ApiError::from_store)?;
+    if pks.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "no_passkey",
+            "no passkey enrolled; use password step-up instead",
+        ));
+    }
+    let chg = store
+        .create_auth_challenge(
+            ChallengePurpose::PasskeyStepUp,
+            Some(&session.operator.id),
+            Some(&session.session_id),
+            DEFAULT_CHALLENGE_TTL_SECS,
+            now,
+        )
+        .map_err(ApiError::from_store)?;
+    let allow_credentials: Vec<String> = pks
+        .into_iter()
+        .map(|pk| webauthn::encode_b64url(&pk.credential_id))
+        .collect();
+    Ok(Json(json!({
+        "challenge": webauthn::encode_b64url(&chg.challenge),
+        "rp_id": state.cfg.server.effective_rp_id(),
+        "allow_credentials": allow_credentials,
+        "expires_at": chg.expires_at,
+    }))
+    .into_response())
+}
+
+async fn api_step_up_finish(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PasskeyAssertionReq>,
+) -> Result<Response, ApiError> {
+    let session = require_session(&state, &headers)?;
+    verify_csrf(&state, &session, &headers)?;
+    let now = state.now();
+    let challenge_bytes = extract_challenge_from_client_data(&req.client_data_json)?;
+    let cred_id = webauthn::decode_b64url(&req.credential_id, "credential_id")
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "invalid_input", e.to_string()))?;
+
+    let mut store = state.store.lock().expect("store lock");
+    let chg = store
+        .consume_auth_challenge(
+            &challenge_bytes,
+            ChallengePurpose::PasskeyStepUp,
+            Some(&session.session_id),
+            now,
+        )
+        .map_err(ApiError::from_store)?;
+
+    let pk = store.get_passkey(&cred_id).map_err(|_| {
+        ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unknown_passkey",
+            "unknown passkey",
+        )
+    })?;
+    if pk.operator_id != session.operator.id {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "passkey_owner_mismatch",
+            "passkey does not belong to current operator",
+        ));
+    }
+
+    let mut material: StoredPasskeyMaterial = serde_json::from_str(&pk.material).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "corrupt_passkey",
+            "corrupt passkey",
+        )
+    })?;
+
+    let next_sc = webauthn::verify_assertion(
+        &state.cfg.server.effective_rp_id(),
+        &state.cfg.server.effective_rp_origin(),
+        &chg.challenge,
+        &material,
+        &req.client_data_json,
+        &req.authenticator_data,
+        &req.signature,
+        true,
+    )
+    .map_err(|e| {
+        let _ = store.record_audit(
+            &session.operator.id,
+            "auth.step_up",
+            "session",
+            &session.session_id,
+            "denied",
+            &e.to_string(),
+            now,
+        );
+        ApiError::new(StatusCode::UNAUTHORIZED, "webauthn_failed", e.to_string())
+    })?;
+
+    material.sign_count = next_sc;
+    store
+        .update_passkey_material(&cred_id, &serde_json::to_string(&material).unwrap())
+        .map_err(ApiError::from_store)?;
+
+    let until = now + DEFAULT_STEP_UP_TTL_SECS;
+    store
+        .mark_session_step_up(&session.session_id, until)
+        .map_err(ApiError::from_store)?;
+    let _ = store.record_audit(
+        &session.operator.id,
+        "auth.step_up",
+        "session",
+        &session.session_id,
+        "ok",
+        "passkey step-up verified",
+        now,
+    );
+
+    Ok(Json(json!({ "ok": true, "step_up_until": until })).into_response())
+}
+
+#[derive(Deserialize)]
+struct PasswordStepUpReq {
+    password: String,
+}
+
+async fn api_step_up_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PasswordStepUpReq>,
+) -> Result<Response, ApiError> {
+    let session = require_session(&state, &headers)?;
+    verify_csrf(&state, &session, &headers)?;
+    let now = state.now();
+    let store = state.store.lock().expect("store lock");
+    if store.count_passkeys(&session.operator.id).unwrap_or(0) > 0 {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "passkey_step_up_required",
+            "operators with enrolled passkeys must complete passkey step-up",
+        ));
+    }
+    store
+        .authenticate_password(&session.operator.username, &req.password)
+        .map_err(ApiError::from_store)?;
+    let until = now + DEFAULT_STEP_UP_TTL_SECS;
+    store
+        .mark_session_step_up(&session.session_id, until)
+        .map_err(ApiError::from_store)?;
+    let _ = store.record_audit(
+        &session.operator.id,
+        "auth.step_up",
+        "session",
+        &session.session_id,
+        "ok",
+        "password step-up verified",
+        now,
+    );
+    Ok(Json(json!({ "ok": true, "step_up_until": until })).into_response())
+}
+
+// ---------------------------------------------------------------------------
+// RBAC-guarded Diagnostics, Audit, Operator CRUD & Two-Step Review
+// ---------------------------------------------------------------------------
+
+async fn api_diagnostics_summary(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let session = require_session(&state, &headers)?;
+    require_capability(
+        &state,
+        &session,
+        OperatorCapability::Diagnostics,
+        "diagnostics.summary",
+    )?;
+    let store = state.store.lock().expect("store lock");
+    let summary = store.dashboard_summary().map_err(ApiError::from_store)?;
+    Ok(Json(summary).into_response())
+}
+
+#[derive(Deserialize)]
+struct AuditQuery {
+    limit: Option<usize>,
+    action: Option<String>,
+}
+
+async fn api_audit_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AuditQuery>,
+) -> Result<Response, ApiError> {
+    let session = require_session(&state, &headers)?;
+    require_capability(&state, &session, OperatorCapability::Audit, "audit.list")?;
+    let store = state.store.lock().expect("store lock");
+    let events = store
+        .list_audit_events(q.limit.unwrap_or(50), q.action.as_deref())
+        .map_err(ApiError::from_store)?;
+    Ok(Json(json!({ "events": events })).into_response())
+}
+
+async fn api_operators_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let session = require_session(&state, &headers)?;
+    require_admin(&state, &session, "operator.list")?;
+    let store = state.store.lock().expect("store lock");
+    let operators = store.list_operators().map_err(ApiError::from_store)?;
+    Ok(Json(json!({ "operators": operators })).into_response())
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum OperatorMutation {
+    Create {
+        username: String,
+        display_name: String,
+        password: String,
+        access_level: OperatorLevel,
+        capabilities: u32,
+        #[serde(default)]
+        must_change_password: bool,
+    },
+    UpdateAccess {
+        operator_id: String,
+        access_level: OperatorLevel,
+        capabilities: u32,
+        enabled: bool,
+        passkey_required: bool,
+    },
+}
+
+async fn api_operators_review(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mutation): Json<OperatorMutation>,
+) -> Result<Response, ApiError> {
+    let session = require_session(&state, &headers)?;
+    verify_csrf(&state, &session, &headers)?;
+    require_admin(&state, &session, "operator.review")?;
+
+    let (action, target_id, summary) = match &mutation {
+        OperatorMutation::Create {
+            username,
+            display_name,
+            password,
+            access_level,
+            capabilities,
+            ..
+        } => {
+            validate_username(username).map_err(ApiError::from_store)?;
+            if display_name.trim().is_empty() || display_name.len() > 128 {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_input",
+                    "display_name must be 1..=128 characters",
+                ));
+            }
+            validate_password_policy(password).map_err(ApiError::from_store)?;
+            let caps = normalize_capabilities(*access_level, *capabilities)
+                .map_err(ApiError::from_store)?;
+            (
+                "operator.create",
+                username.clone(),
+                format!(
+                    "Create {} ({}) with caps={}",
+                    username,
+                    access_level.as_str(),
+                    caps
+                ),
+            )
+        }
+        OperatorMutation::UpdateAccess {
+            operator_id,
+            access_level,
+            capabilities,
+            enabled,
+            passkey_required,
+        } => {
+            let caps = normalize_capabilities(*access_level, *capabilities)
+                .map_err(ApiError::from_store)?;
+            (
+                "operator.update_access",
+                operator_id.clone(),
+                format!(
+                    "Update {operator_id}: role={} caps={caps} enabled={enabled} passkey_required={passkey_required}",
+                    access_level.as_str()
+                ),
+            )
+        }
+    };
+
+    let payload_json = serde_json::to_string(&mutation).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            e.to_string(),
+        )
+    })?;
+    let now = state.now();
+    let store = state.store.lock().expect("store lock");
+    let review = store
+        .create_pending_review(
+            &session.operator.id,
+            &session.session_id,
+            action,
+            "operator",
+            &target_id,
+            &summary,
+            &payload_json,
+            DEFAULT_REVIEW_TTL_SECS,
+            now,
+        )
+        .map_err(ApiError::from_store)?;
+
+    let requires_passkey_step_up = store.count_passkeys(&session.operator.id).unwrap_or(0) > 0
+        || session.operator.passkey_required;
+    let _ = store.record_audit(
+        &session.operator.id,
+        "review.create",
+        "operator",
+        &target_id,
+        "ok",
+        &summary,
+        now,
+    );
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "review_token": review.token,
+            "action": review.action,
+            "summary": review.summary,
+            "requires_passkey_step_up": requires_passkey_step_up,
+            "step_up_active": session.has_fresh_step_up(now),
+            "expires_at": review.expires_at,
+        })),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+struct ConfirmReviewReq {
+    review_token: String,
+}
+
+async fn api_reviews_confirm(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ConfirmReviewReq>,
+) -> Result<Response, ApiError> {
+    let session = require_session(&state, &headers)?;
+    verify_csrf(&state, &session, &headers)?;
+    require_admin(&state, &session, "review.confirm")?;
+
+    let now = state.now();
+    let mut store = state.store.lock().expect("store lock");
+
+    let needs_step_up = store.count_passkeys(&session.operator.id).unwrap_or(0) > 0
+        || session.operator.passkey_required;
+    if needs_step_up && !session.has_fresh_step_up(now) {
+        let _ = store.record_audit(
+            &session.operator.id,
+            "review.confirm",
+            "review",
+            &req.review_token.chars().take(16).collect::<String>(),
+            "denied",
+            "fresh passkey step-up required",
+            now,
+        );
+        return Err(ApiError::new(
+            StatusCode::PRECONDITION_REQUIRED,
+            "step_up_required",
+            "fresh passkey step-up verification is required before confirming this action",
+        ));
+    }
+
+    let review = store
+        .consume_pending_review(
+            &req.review_token,
+            &session.operator.id,
+            &session.session_id,
+            now,
+        )
+        .map_err(ApiError::from_store)?;
+
+    let mutation: OperatorMutation = serde_json::from_str(&review.payload_json).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            e.to_string(),
+        )
+    })?;
+
+    let result: Result<OperatorRecord, StoreError> = match mutation {
+        OperatorMutation::Create {
+            username,
+            display_name,
+            password,
+            access_level,
+            capabilities,
+            must_change_password,
+        } => store.create_operator(
+            NewOperator {
+                id: None,
+                username,
+                display_name,
+                password,
+                access_level,
+                capabilities,
+                passkey_required: false,
+                must_change_password,
+            },
+            now,
+        ),
+        OperatorMutation::UpdateAccess {
+            operator_id,
+            access_level,
+            capabilities,
+            enabled,
+            passkey_required,
+        } => store.update_operator_access(
+            &operator_id,
+            access_level,
+            capabilities,
+            enabled,
+            passkey_required,
+            now,
+        ),
+    };
+
+    match result {
+        Ok(record) => {
+            let _ = store.record_audit(
+                &session.operator.id,
+                &review.action,
+                "operator",
+                &record.id,
+                "ok",
+                &review.summary,
+                now,
+            );
+            Ok(Json(json!({
+                "ok": true,
+                "action": review.action,
+                "operator": record,
+            }))
+            .into_response())
+        }
+        Err(err) => {
+            let _ = store.record_audit(
+                &session.operator.id,
+                &review.action,
+                "operator",
+                &review.target_id,
+                "failed",
+                &err.to_string(),
+                now,
+            );
+            Err(ApiError::from_store(err))
+        }
+    }
+}
+
+fn extract_challenge_from_client_data(client_data_b64: &str) -> Result<[u8; 32], ApiError> {
+    let raw = webauthn::decode_b64url(client_data_b64, "clientDataJSON")
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "webauthn_invalid", e.to_string()))?;
+    #[derive(Deserialize)]
+    struct OnlyChallenge {
+        challenge: String,
+    }
+    let parsed: OnlyChallenge = serde_json::from_slice(&raw)
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "webauthn_invalid", e.to_string()))?;
+    let bytes = webauthn::decode_b64url(&parsed.challenge, "challenge")
+        .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "webauthn_invalid", e.to_string()))?;
+    if bytes.len() != 32 {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "challenge_invalid",
+            "expected 32-byte WebAuthn challenge",
+        ));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}

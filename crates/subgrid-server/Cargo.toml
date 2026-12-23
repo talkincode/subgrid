@@ -9,12 +9,29 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "form", "query", "tokio"] }
+base64 = "0.22"
+ciborium = "0.2"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1", "server", "service"] }
+p256 = { version = "0.13", features = ["ecdsa"] }
+rand = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 subgrid-core = { path = "../subgrid-core" }
 subgrid-store = { path = "../subgrid-store" }
-tokio = { version = "1", features = ["rt", "net", "signal", "macros", "time", "io-util"] }
+subtle = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "signal", "macros", "time", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+rcgen = "0.13"
 
 [lints]
 workspace = true

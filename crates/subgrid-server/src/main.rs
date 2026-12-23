@@ -1,16 +1,27 @@
-//! Subgrid server entry point: `--version`, `--self-check`, and local M0
-//! frameless console HTTP preview.
+//! Subgrid server entry point: `--version`, `--self-check`, `--bootstrap-admin`,
+//! and the M1 TLS 1.3 / loopback HTTP control-plane console server.
 
 mod config;
 mod console;
+mod http;
+#[cfg(test)]
+mod tests_m1;
+mod tls;
 mod uds;
+mod webauthn;
 
 use config::AppConfig;
+use http::{AppState, build_router};
+use hyper_util::rt::TokioIo;
+use hyper_util::server::conn::auto::Builder as HyperBuilder;
+use hyper_util::service::TowerToHyperService;
 use std::process::ExitCode;
+use subgrid_core::crypto::MasterKey;
 use subgrid_core::{HubAllocator, Ipv4Cidr};
-use subgrid_store::Store;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use subgrid_store::auth::NewOperator;
+use subgrid_store::{ALL_CAPABILITIES, OperatorLevel, Store, now_unix};
 use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -18,8 +29,12 @@ const USAGE: &str = "\
 subgrid-server — control plane and frameless NOC console for Subnetra
 
 Usage:
-  subgrid-server [--config PATH]   Start local M0 preview server on loopback
-  subgrid-server --self-check      Validate config, IPAM, and SQLite schema
+  subgrid-server [--config PATH]
+      Start control-plane console (TLS 1.3 when tls_cert/tls_key set; loopback HTTP for dev)
+  subgrid-server [--config PATH] --self-check
+      Validate config, RFC 1918 IPAM, master key permissions, TLS 1.3 files, and SQLite schema
+  subgrid-server [--config PATH] --bootstrap-admin --username USER [--password PASS] [--display-name NAME]
+      Create an initial admin operator (password may also be passed via SUBGRID_BOOTSTRAP_PASSWORD)
   subgrid-server --version | --help
 ";
 
@@ -29,129 +44,157 @@ fn run_self_check(cfg: &AppConfig) -> Result<(), String> {
         Ipv4Cidr::parse_rfc1918(&cfg.ipam.default_hub_subnet).map_err(|e| e.to_string())?;
     let alloc =
         HubAllocator::new(subnet, cfg.ipam.reserve_probe_slot).map_err(|e| e.to_string())?;
+    if let Some(mk_path) = cfg.server.master_key_file.as_deref() {
+        MasterKey::load_file(mk_path, true).map_err(|e| e.to_string())?;
+    }
+    if let (Some(cert), Some(key)) = (&cfg.server.tls_cert, &cfg.server.tls_key) {
+        tls::load_tls13_acceptor(cert, key)?;
+    }
     let store = Store::open_memory().map_err(|e| format!("sqlite init failed: {e}"))?;
     let schema_version = store
         .schema_version()
         .map_err(|e| format!("sqlite schema check failed: {e}"))?;
     println!(
-        "subgrid-server v{VERSION} self-check OK (hub={}, subnet={}, capacity={}, schema=v{schema_version})",
+        "subgrid-server v{VERSION} self-check OK (hub={}, subnet={}, capacity={}, schema=v{schema_version}, tls={})",
         cfg.default_hub.id,
         subnet,
-        alloc.capacity()
+        alloc.capacity(),
+        cfg.server.tls_enabled()
     );
     Ok(())
 }
 
-async fn handle_request(
-    mut stream: tokio::net::TcpStream,
+fn run_bootstrap_admin(
     cfg: &AppConfig,
-    schema_version: i64,
-) -> Result<(), std::io::Error> {
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).await?;
-    if n == 0 {
-        return Ok(());
-    }
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let first_line = req.lines().next().unwrap_or("");
-    let path = first_line
-        .split_whitespace()
-        .nth(1)
-        .unwrap_or("/")
-        .split('?')
-        .next()
-        .unwrap_or("/");
-
-    let (status, content_type, body): (&str, &str, String) = match path {
-        "/healthz" => (
-            "200 OK",
-            "application/json; charset=utf-8",
-            format!(r#"{{"ok":true,"version":"{VERSION}","schema":{schema_version}}}"#),
-        ),
-        "/" => ("302 Found", "text/plain; charset=utf-8", String::new()),
-        "/console" | "/console/" => (
-            "200 OK",
-            "text/html; charset=utf-8",
-            console::render_overview(cfg, schema_version, VERSION),
-        ),
-        "/console/assets/console.css" => {
-            ("200 OK", "text/css; charset=utf-8", console::CSS.to_owned())
-        }
-        "/console/assets/console.js" => (
-            "200 OK",
-            "text/javascript; charset=utf-8",
-            console::JS.to_owned(),
-        ),
-        "/console/assets/logo.svg" => (
-            "200 OK",
-            "image/svg+xml; charset=utf-8",
-            console::LOGO_SVG.to_owned(),
-        ),
-        _ => (
-            "404 Not Found",
-            "text/plain; charset=utf-8",
-            "Not Found\n".to_owned(),
-        ),
-    };
-
-    let extra_header = if path == "/" {
-        "Location: /console/\r\n"
-    } else {
-        ""
-    };
-    let response = format!(
-        "HTTP/1.1 {status}\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
-         X-Content-Type-Options: nosniff\r\n\
-         Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'\r\n\
-         Connection: close\r\n\
-         {extra_header}\r\n",
-        body.len()
+    username: &str,
+    password: &str,
+    display_name: &str,
+) -> Result<(), String> {
+    let mut store = Store::open(&cfg.server.database)
+        .map_err(|e| format!("failed to open sqlite {}: {e}", cfg.server.database))?;
+    let now = now_unix();
+    let op = store
+        .create_operator(
+            NewOperator {
+                id: None,
+                username: username.trim().to_lowercase(),
+                display_name: display_name.to_owned(),
+                password: password.to_owned(),
+                access_level: OperatorLevel::Admin,
+                capabilities: ALL_CAPABILITIES,
+                passkey_required: false,
+                must_change_password: false,
+            },
+            now,
+        )
+        .map_err(|e| e.to_string())?;
+    let _ = store.record_audit(
+        "cli",
+        "operator.bootstrap_admin",
+        "operator",
+        &op.id,
+        "ok",
+        &format!("bootstrapped admin {}", op.username),
+        now,
     );
-    stream.write_all(response.as_bytes()).await?;
-    stream.write_all(body.as_bytes()).await?;
+    println!(
+        "bootstrapped admin operator '{}' (id={})",
+        op.username, op.id
+    );
     Ok(())
+}
+
+async fn serve_tls13(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    app: axum::Router,
+) -> Result<(), String> {
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("subgrid-server shutting down");
+                return Ok(());
+            }
+            accepted = listener.accept() => {
+                let (stream, _peer) = accepted.map_err(|e| format!("accept error: {e}"))?;
+                let acceptor = acceptor.clone();
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let io = TokioIo::new(tls_stream);
+                    let service = TowerToHyperService::new(app);
+                    let _ = HyperBuilder::new(hyper_util::rt::TokioExecutor::new())
+                        .http1_only()
+                        .serve_connection(io, service)
+                        .await;
+                });
+            }
+        }
+    }
 }
 
 async fn run_server(cfg: AppConfig) -> Result<(), String> {
-    let store = Store::open_memory().map_err(|e| format!("sqlite init failed: {e}"))?;
-    let schema_version = store
-        .schema_version()
-        .map_err(|e| format!("sqlite schema check failed: {e}"))?;
-    let listener = TcpListener::bind(cfg.server.console_bind)
-        .await
-        .map_err(|e| format!("failed to bind {}: {e}", cfg.server.console_bind))?;
-    println!(
-        "subgrid-server v{VERSION} listening on http://{}/console/ (M0 local preview)",
-        cfg.server.console_bind
-    );
+    cfg.validate()?;
+    let store = Store::open(&cfg.server.database)
+        .map_err(|e| format!("failed to open sqlite {}: {e}", cfg.server.database))?;
+    let now = now_unix();
+    store
+        .ensure_default_hub(
+            &cfg.default_hub.id,
+            &cfg.default_hub.display_name,
+            cfg.default_hub.local_id,
+            &cfg.default_hub.endpoint,
+            cfg.default_hub.listen_port,
+            &cfg.ipam.default_hub_subnet,
+            cfg.ipam.reserve_probe_slot,
+            cfg.default_hub.obfuscate,
+            now,
+        )
+        .map_err(|e| format!("failed to ensure default hub: {e}"))?;
 
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                match accepted {
-                    Ok((stream, _)) => {
-                        let _ = handle_request(stream, &cfg, schema_version).await;
-                    }
-                    Err(e) => eprintln!("accept error: {e}"),
-                }
-            }
-            _ = tokio::signal::ctrl_c() => {
+    let tls_acceptor = match (&cfg.server.tls_cert, &cfg.server.tls_key) {
+        (Some(cert), Some(key)) => Some(tls::load_tls13_acceptor(cert, key)?),
+        _ => None,
+    };
+
+    let bind = cfg.server.console_bind;
+    let scheme = if tls_acceptor.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    let app = build_router(AppState::new(cfg, store, VERSION));
+    let listener = TcpListener::bind(bind)
+        .await
+        .map_err(|e| format!("failed to bind {bind}: {e}"))?;
+    println!("subgrid-server v{VERSION} listening on {scheme}://{bind}/console/");
+
+    if let Some(acceptor) = tls_acceptor {
+        serve_tls13(listener, acceptor, app).await
+    } else {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = tokio::signal::ctrl_c().await;
                 println!("subgrid-server shutting down");
-                break;
-            }
-        }
+            })
+            .await
+            .map_err(|e| format!("http server error: {e}"))
     }
-    Ok(())
 }
 
-fn main() -> ExitCode {
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
+async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut config_path: Option<String> = None;
     let mut self_check = false;
-    let mut i = 0;
+    let mut bootstrap_admin = false;
+    let mut boot_user: Option<String> = None;
+    let mut boot_pass: Option<String> = None;
+    let mut boot_display: Option<String> = None;
 
+    let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--version" | "-V" => {
@@ -163,16 +206,29 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "--self-check" => self_check = true,
-            "--config" => {
+            "--bootstrap-admin" => bootstrap_admin = true,
+            "--config" | "-c" => {
                 i += 1;
-                if i >= args.len() {
-                    eprintln!("subgrid-server: --config requires a path");
+                let Some(path) = args.get(i) else {
+                    eprintln!("error: --config requires a path");
                     return ExitCode::from(2);
-                }
-                config_path = Some(args[i].clone());
+                };
+                config_path = Some(path.clone());
+            }
+            "--username" => {
+                i += 1;
+                boot_user = args.get(i).cloned();
+            }
+            "--password" => {
+                i += 1;
+                boot_pass = args.get(i).cloned();
+            }
+            "--display-name" => {
+                i += 1;
+                boot_display = args.get(i).cloned();
             }
             other => {
-                eprintln!("subgrid-server: unknown argument `{other}`\n\n{USAGE}");
+                eprintln!("error: unknown argument `{other}`\n\n{USAGE}");
                 return ExitCode::from(2);
             }
         }
@@ -180,10 +236,10 @@ fn main() -> ExitCode {
     }
 
     let cfg = match config_path {
-        Some(path) => match AppConfig::load(&path) {
+        Some(path) => match AppConfig::load(path) {
             Ok(c) => c,
-            Err(e) => {
-                eprintln!("subgrid-server: {e}");
+            Err(err) => {
+                eprintln!("error: {err}");
                 return ExitCode::from(1);
             }
         },
@@ -193,28 +249,39 @@ fn main() -> ExitCode {
     if self_check {
         return match run_self_check(&cfg) {
             Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("subgrid-server: self-check failed: {e}");
+            Err(err) => {
+                eprintln!("self-check failed: {err}");
                 ExitCode::from(1)
             }
         };
     }
 
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("subgrid-server: runtime init failed: {e}");
-            return ExitCode::from(1);
+    if bootstrap_admin {
+        let Some(username) = boot_user else {
+            eprintln!("error: --bootstrap-admin requires --username");
+            return ExitCode::from(2);
+        };
+        let password = boot_pass
+            .or_else(|| std::env::var("SUBGRID_BOOTSTRAP_PASSWORD").ok())
+            .unwrap_or_default();
+        if password.is_empty() {
+            eprintln!("error: pass --password or set SUBGRID_BOOTSTRAP_PASSWORD");
+            return ExitCode::from(2);
         }
-    };
+        let display = boot_display.unwrap_or_else(|| username.clone());
+        return match run_bootstrap_admin(&cfg, &username, &password, &display) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("bootstrap-admin failed: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
 
-    match rt.block_on(run_server(cfg)) {
+    match run_server(cfg).await {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("subgrid-server: {e}");
+        Err(err) => {
+            eprintln!("error: {err}");
             ExitCode::from(1)
         }
     }

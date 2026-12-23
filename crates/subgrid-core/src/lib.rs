@@ -1,6 +1,8 @@
 //! Core domain logic for Subgrid: canonical RFC 1918 CIDR validation,
 //! authoritative IPAM allocation, node taxonomy, and Subnetra config generation.
 
+pub mod crypto;
+
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -33,6 +35,7 @@ pub enum CoreError {
     InvalidPsk(String),
     DuplicatePsk,
     UnknownGroupMember(String),
+    Crypto(String),
 }
 
 impl fmt::Display for CoreError {
@@ -52,6 +55,7 @@ impl fmt::Display for CoreError {
             Self::InvalidPsk(v) => write!(f, "invalid PSK: {v}"),
             Self::DuplicatePsk => write!(f, "duplicate PSK detected across peer links"),
             Self::UnknownGroupMember(v) => write!(f, "unknown member in lan_groups: {v}"),
+            Self::Crypto(v) => write!(f, "crypto error: {v}"),
         }
     }
 }

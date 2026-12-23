@@ -1,10 +1,11 @@
-//! Minimal server configuration parser aligned with `subgrid.example.toml`.
+//! Server configuration parser aligned with `subgrid.example.toml`.
 
 use serde::Deserialize;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use subgrid_core::Ipv4Cidr;
+use subgrid_store::auth::DEFAULT_SESSION_TTL_SECS;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct AppConfig {
@@ -21,6 +22,18 @@ pub struct ServerConfig {
     pub default_locale: String,
     #[serde(default = "default_theme")]
     pub default_theme: String,
+    #[serde(default)]
+    pub tls_cert: Option<String>,
+    #[serde(default)]
+    pub tls_key: Option<String>,
+    #[serde(default)]
+    pub master_key_file: Option<String>,
+    #[serde(default)]
+    pub rp_id: Option<String>,
+    #[serde(default)]
+    pub rp_origin: Option<String>,
+    #[serde(default = "default_session_ttl")]
+    pub session_ttl_secs: i64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -62,6 +75,36 @@ fn default_local_id() -> u16 {
 fn default_subnetrad_bin() -> String {
     "subnetrad".to_owned()
 }
+fn default_session_ttl() -> i64 {
+    DEFAULT_SESSION_TTL_SECS
+}
+
+impl ServerConfig {
+    pub fn tls_enabled(&self) -> bool {
+        self.tls_cert.is_some() && self.tls_key.is_some()
+    }
+
+    pub fn effective_rp_id(&self) -> String {
+        self.rp_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "localhost".to_owned())
+    }
+
+    pub fn effective_rp_origin(&self) -> String {
+        if let Some(origin) = self.rp_origin.as_ref().filter(|s| !s.trim().is_empty()) {
+            return origin.trim_end_matches('/').to_owned();
+        }
+        let scheme = if self.tls_enabled() { "https" } else { "http" };
+        let host = self.effective_rp_id();
+        let port = self.console_bind.port();
+        if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
+            format!("{scheme}://{host}")
+        } else {
+            format!("{scheme}://{host}:{port}")
+        }
+    }
+}
 
 impl AppConfig {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
@@ -79,6 +122,12 @@ impl AppConfig {
                 database: "data/subgrid.db".to_owned(),
                 default_locale: "en".to_owned(),
                 default_theme: "system".to_owned(),
+                tls_cert: None,
+                tls_key: None,
+                master_key_file: None,
+                rp_id: None,
+                rp_origin: None,
+                session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
             },
             ipam: IpamConfig {
                 supernet: "10.70.0.0/16".to_owned(),
@@ -111,11 +160,29 @@ impl AppConfig {
         if self.server.database.trim().is_empty() {
             return Err("server.database must not be empty".to_owned());
         }
+        if self.server.tls_cert.is_some() != self.server.tls_key.is_some() {
+            return Err("server.tls_cert and server.tls_key must both be set together".to_owned());
+        }
+        if !self.server.console_bind.ip().is_loopback() && !self.server.tls_enabled() {
+            return Err(
+                "non-loopback console_bind requires TLS 1.3 (set server.tls_cert and server.tls_key)"
+                    .to_owned(),
+            );
+        }
+        if self.server.session_ttl_secs < 300 || self.server.session_ttl_secs > 7 * 24 * 3600 {
+            return Err("server.session_ttl_secs must be between 300 and 604800".to_owned());
+        }
         if self.default_hub.local_id == 0 {
             return Err("default_hub.local_id must be in 1..=65535".to_owned());
         }
         if self.default_hub.endpoint.trim().is_empty() {
             return Err("default_hub.endpoint must not be empty".to_owned());
+        }
+        if !matches!(
+            self.server.default_theme.as_str(),
+            "system" | "light" | "dark"
+        ) {
+            return Err("server.default_theme must be system, light, or dark".to_owned());
         }
         if self.default_hub.uds_socket.trim().is_empty() {
             return Err("default_hub.uds_socket must not be empty".to_owned());
@@ -125,18 +192,6 @@ impl AppConfig {
         }
         if self.default_hub.subnetrad_bin.trim().is_empty() {
             return Err("default_hub.subnetrad_bin must not be empty".to_owned());
-        }
-        if self.default_hub.listen_port == 0 {
-            return Err("default_hub.listen_port must be in 1..=65535".to_owned());
-        }
-        if !matches!(self.server.default_locale.as_str(), "en" | "zh-CN") {
-            return Err("server.default_locale must be 'en' or 'zh-CN'".to_owned());
-        }
-        if !matches!(
-            self.server.default_theme.as_str(),
-            "system" | "light" | "dark"
-        ) {
-            return Err("server.default_theme must be 'system', 'light', or 'dark'".to_owned());
         }
         Ok(())
     }

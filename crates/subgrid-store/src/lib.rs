@@ -1,11 +1,79 @@
-//! SQLite STRICT persistence and RBAC access model for Subgrid.
+//! SQLite STRICT persistence, RBAC access model, operator sessions, and audit journal for Subgrid.
 
-use rusqlite::{Connection, Result};
+pub mod auth;
+
+use rusqlite::{Connection, Result as SqlResult, params};
+use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const INITIAL_SCHEMA: &str = include_str!("../migrations/001_initial.sql");
+pub const M1_AUTH_SCHEMA: &str = include_str!("../migrations/002_m1_auth.sql");
+pub const LATEST_SCHEMA_VERSION: i64 = 2;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
+pub enum StoreError {
+    Sql(rusqlite::Error),
+    InvalidInput(String),
+    NotFound,
+    InvalidCredentials,
+    OperatorDisabled,
+    PasskeyRequired,
+    InvalidSession,
+    SessionExpired,
+    StaleSessionRevision,
+    ChallengeInvalid,
+    ChallengeExpired,
+    ReviewInvalid,
+    ReviewExpired,
+    LastAdminProtected,
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sql(e) => write!(f, "database error: {e}"),
+            Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
+            Self::NotFound => f.write_str("record not found"),
+            Self::InvalidCredentials => f.write_str("invalid username or password"),
+            Self::OperatorDisabled => f.write_str("operator account is disabled"),
+            Self::PasskeyRequired => f.write_str("passkey login is required for this operator"),
+            Self::InvalidSession => f.write_str("invalid or revoked session"),
+            Self::SessionExpired => f.write_str("session expired"),
+            Self::StaleSessionRevision => {
+                f.write_str("session invalidated because operator access or credentials changed")
+            }
+            Self::ChallengeInvalid => {
+                f.write_str("invalid or already used authentication challenge")
+            }
+            Self::ChallengeExpired => f.write_str("authentication challenge expired"),
+            Self::ReviewInvalid => f.write_str("invalid or already consumed review token"),
+            Self::ReviewExpired => f.write_str("review confirmation expired"),
+            Self::LastAdminProtected => {
+                f.write_str("cannot disable or demote the last enabled admin operator")
+            }
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(value: rusqlite::Error) -> Self {
+        Self::Sql(value)
+    }
+}
+
+pub fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(1))
+        .unwrap_or(1)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum OperatorLevel {
     Viewer,
     Operator,
@@ -18,6 +86,15 @@ impl OperatorLevel {
             Self::Viewer => "viewer",
             Self::Operator => "operator",
             Self::Admin => "admin",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "viewer" => Some(Self::Viewer),
+            "operator" => Some(Self::Operator),
+            "admin" => Some(Self::Admin),
+            _ => None,
         }
     }
 }
@@ -67,6 +144,10 @@ impl OperatorAccess {
         self.level
     }
 
+    pub const fn capabilities(self) -> u32 {
+        self.capabilities
+    }
+
     pub const fn allows(self, cap: OperatorCapability) -> bool {
         if matches!(self.level, OperatorLevel::Admin) {
             return true;
@@ -75,31 +156,49 @@ impl OperatorAccess {
     }
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct DashboardSummary {
+    pub hub_count: i64,
+    pub node_count: i64,
+    pub online_nodes: i64,
+    pub operator_count: i64,
+    pub passkey_count: i64,
+    pub pending_device_flows: i64,
+    pub audit_event_count: i64,
+}
+
 pub struct Store {
     conn: Connection,
 }
 
 impl Store {
-    pub fn open_memory() -> Result<Self> {
+    pub fn open_memory() -> SqlResult<Self> {
         let conn = Connection::open_in_memory()?;
         Self::init(conn)
     }
 
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+    pub fn open(path: impl AsRef<Path>) -> SqlResult<Self> {
+        if let Some(parent) = path.as_ref().parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
         let conn = Connection::open(path)?;
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(conn: Connection) -> SqlResult<Self> {
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        let mut version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version == 0 {
             conn.execute_batch(INITIAL_SCHEMA)?;
+            version = 1;
+        }
+        if version == 1 {
+            conn.execute_batch(M1_AUTH_SCHEMA)?;
         }
         Ok(Self { conn })
     }
 
-    pub fn schema_version(&self) -> Result<i64> {
+    pub fn schema_version(&self) -> SqlResult<i64> {
         self.conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
     }
@@ -107,16 +206,86 @@ impl Store {
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_default_hub(
+        &self,
+        id: &str,
+        display_name: &str,
+        local_id: u16,
+        endpoint: &str,
+        listen_port: u16,
+        management_subnet: &str,
+        reserve_probe: bool,
+        obfuscate: bool,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO hubs
+                (id, display_name, is_default, local_id, endpoint, listen_port,
+                 management_subnet, reserve_probe, obfuscate, created_at)
+             VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                display_name,
+                i64::from(local_id),
+                endpoint,
+                i64::from(listen_port),
+                management_subnet,
+                i64::from(reserve_probe),
+                i64::from(obfuscate),
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn dashboard_summary(&self) -> Result<DashboardSummary, StoreError> {
+        Ok(DashboardSummary {
+            hub_count: self
+                .conn
+                .query_row("SELECT COUNT(*) FROM hubs", [], |r| r.get(0))?,
+            node_count: self
+                .conn
+                .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?,
+            online_nodes: self.conn.query_row(
+                "SELECT COUNT(*) FROM nodes WHERE status = 'online'",
+                [],
+                |r| r.get(0),
+            )?,
+            operator_count: self.conn.query_row(
+                "SELECT COUNT(*) FROM operators WHERE enabled = 1",
+                [],
+                |r| r.get(0),
+            )?,
+            passkey_count: self.conn.query_row(
+                "SELECT COUNT(*) FROM operator_passkeys",
+                [],
+                |r| r.get(0),
+            )?,
+            pending_device_flows: self.conn.query_row(
+                "SELECT COUNT(*) FROM device_flow_requests WHERE state = 'pending'",
+                [],
+                |r| r.get(0),
+            )?,
+            audit_event_count: self.conn.query_row(
+                "SELECT COUNT(*) FROM audit_events",
+                [],
+                |r| r.get(0),
+            )?,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::{ChallengePurpose, NewOperator};
 
     #[test]
     fn initializes_strict_schema_and_enforces_rbac_constraints() {
         let store = Store::open_memory().unwrap();
-        assert_eq!(store.schema_version().unwrap(), 1);
+        assert_eq!(store.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
 
         // Viewer cannot hold write capability bits (only diagnostics=1, audit=2).
         let bad_viewer = store.connection().execute(
@@ -152,7 +321,201 @@ mod tests {
         let viewer = OperatorAccess::viewer(OperatorCapability::Diagnostics as u32);
         assert!(viewer.allows(OperatorCapability::Diagnostics));
         assert!(!viewer.allows(OperatorCapability::Onboarding));
+
+        let op = OperatorAccess::operator(
+            (OperatorCapability::Onboarding as u32) | (OperatorCapability::NodeProfile as u32),
+        );
+        assert!(op.allows(OperatorCapability::Onboarding));
+        assert!(!op.allows(OperatorCapability::Routing));
+
         let admin = OperatorAccess::admin();
         assert!(admin.allows(OperatorCapability::Quarantine));
+    }
+
+    #[test]
+    fn argon2_auth_session_revision_invalidation_and_last_admin_rollback() {
+        let mut store = Store::open_memory().unwrap();
+        let now = 1_750_000_000;
+
+        let admin = store
+            .create_operator(
+                NewOperator {
+                    id: None,
+                    username: "rootadmin".to_owned(),
+                    display_name: "Root Admin".to_owned(),
+                    password: "synthetic-strong-pass-1".to_owned(),
+                    access_level: OperatorLevel::Admin,
+                    capabilities: ALL_CAPABILITIES,
+                    passkey_required: false,
+                    must_change_password: false,
+                },
+                now,
+            )
+            .unwrap();
+
+        // Wrong password fails; right password succeeds.
+        assert!(matches!(
+            store.authenticate_password("rootadmin", "wrong-password-123"),
+            Err(StoreError::InvalidCredentials)
+        ));
+        let authed = store
+            .authenticate_password("rootadmin", "synthetic-strong-pass-1")
+            .unwrap();
+        assert_eq!(authed.id, admin.id);
+
+        // Create operator + session.
+        let op = store
+            .create_operator(
+                NewOperator {
+                    id: None,
+                    username: "noc_op".to_owned(),
+                    display_name: "NOC Operator".to_owned(),
+                    password: "synthetic-strong-pass-2".to_owned(),
+                    access_level: OperatorLevel::Operator,
+                    capabilities: OperatorCapability::Diagnostics as u32,
+                    passkey_required: false,
+                    must_change_password: false,
+                },
+                now,
+            )
+            .unwrap();
+
+        let sess = store.create_session(&op, "password", 3600, now).unwrap();
+        assert!(store.validate_session(&sess.raw_token, now + 10).is_ok());
+
+        // Bumping operator access revokes active sessions and increments revision.
+        let updated = store
+            .update_operator_access(
+                &op.id,
+                OperatorLevel::Operator,
+                (OperatorCapability::Diagnostics as u32) | (OperatorCapability::Audit as u32),
+                true,
+                false,
+                now + 20,
+            )
+            .unwrap();
+        assert_eq!(updated.revision, op.revision + 1);
+        assert!(matches!(
+            store.validate_session(&sess.raw_token, now + 21),
+            Err(StoreError::InvalidSession)
+        ));
+
+        // Even if an unrevoked session had a stale revision, validate_session rejects it.
+        let sess2 = store
+            .create_session(&updated, "password", 3600, now + 30)
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE operators SET revision = revision + 1 WHERE id = ?1",
+                params![op.id],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.validate_session(&sess2.raw_token, now + 35),
+            Err(StoreError::StaleSessionRevision)
+        ));
+
+        // Attempting to disable the last enabled admin fails and rolls back cleanly.
+        assert!(matches!(
+            store.update_operator_access(
+                &admin.id,
+                OperatorLevel::Admin,
+                63,
+                false,
+                false,
+                now + 40
+            ),
+            Err(StoreError::LastAdminProtected)
+        ));
+        let still_admin = store.get_operator_by_id(&admin.id).unwrap();
+        assert!(still_admin.enabled);
+        assert_eq!(still_admin.revision, admin.revision);
+    }
+
+    #[test]
+    fn challenges_and_pending_reviews_are_single_use_and_expire() {
+        let mut store = Store::open_memory().unwrap();
+        let now = 1_750_000_000;
+
+        let admin = store
+            .create_operator(
+                NewOperator {
+                    id: None,
+                    username: "admin_rev".to_owned(),
+                    display_name: "Admin".to_owned(),
+                    password: "synthetic-strong-pass-3".to_owned(),
+                    access_level: OperatorLevel::Admin,
+                    capabilities: ALL_CAPABILITIES,
+                    passkey_required: false,
+                    must_change_password: false,
+                },
+                now,
+            )
+            .unwrap();
+        let sess = store.create_session(&admin, "password", 3600, now).unwrap();
+
+        let chg = store
+            .create_auth_challenge(
+                ChallengePurpose::PasskeyRegister,
+                Some(&admin.id),
+                Some(&sess.session_id),
+                60,
+                now,
+            )
+            .unwrap();
+        // Expired check.
+        assert!(matches!(
+            store.consume_auth_challenge(
+                &chg.challenge,
+                ChallengePurpose::PasskeyRegister,
+                Some(&sess.session_id),
+                now + 120
+            ),
+            Err(StoreError::ChallengeExpired)
+        ));
+        // Valid consume succeeds once, replay fails.
+        assert!(
+            store
+                .consume_auth_challenge(
+                    &chg.challenge,
+                    ChallengePurpose::PasskeyRegister,
+                    Some(&sess.session_id),
+                    now + 10
+                )
+                .is_ok()
+        );
+        assert!(matches!(
+            store.consume_auth_challenge(
+                &chg.challenge,
+                ChallengePurpose::PasskeyRegister,
+                Some(&sess.session_id),
+                now + 11
+            ),
+            Err(StoreError::ChallengeInvalid)
+        ));
+
+        let rev = store
+            .create_pending_review(
+                &admin.id,
+                &sess.session_id,
+                "operator.update",
+                "operator",
+                &admin.id,
+                "Update operator",
+                r#"{"enabled":true}"#,
+                60,
+                now,
+            )
+            .unwrap();
+        assert!(
+            store
+                .consume_pending_review(&rev.token, &admin.id, &sess.session_id, now + 10)
+                .is_ok()
+        );
+        assert!(matches!(
+            store.consume_pending_review(&rev.token, &admin.id, &sess.session_id, now + 11),
+            Err(StoreError::ReviewInvalid)
+        ));
     }
 }
