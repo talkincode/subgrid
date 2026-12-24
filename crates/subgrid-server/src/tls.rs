@@ -32,6 +32,12 @@ pub fn cert_der_sha256_hex(der: &[u8]) -> String {
     encode_hex(&Sha256::digest(der))
 }
 
+/// Compute lowercase hex SHA-256 fingerprint of the leaf certificate in a PEM file.
+pub fn load_leaf_cert_sha256_hex(path: impl AsRef<Path>) -> Result<String, String> {
+    let certs = load_certs(path.as_ref())?;
+    Ok(cert_der_sha256_hex(certs[0].as_ref()))
+}
+
 fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
     let cert_file = File::open(path)
         .map_err(|e| format!("failed to open TLS certificate {}: {e}", path.display()))?;

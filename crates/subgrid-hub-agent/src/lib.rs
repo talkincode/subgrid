@@ -321,6 +321,7 @@ async fn run_check_validator(
     let fut = async {
         let output = Command::new(bin)
             .arg("--check")
+            .arg("--config")
             .arg(candidate)
             .output()
             .await

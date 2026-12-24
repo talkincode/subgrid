@@ -1,0 +1,68 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Sculpted outer shield silhouette (stays well inside 66dp safe zone) -->
+    <path
+        android:fillAlpha="0.16"
+        android:fillColor="#10B981"
+        android:pathData="M54,24 L76,33.5 C76,55 68.5,70.5 54,82 C39.5,70.5 32,55 32,33.5 Z" />
+
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,24 L76,33.5 C76,55 68.5,70.5 54,82 C39.5,70.5 32,55 32,33.5 Z"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.8">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:endX="54"
+                android:endY="82"
+                android:startX="54"
+                android:startY="24"
+                android:type="linear">
+                <item android:color="#6EE7B7" android:offset="0" />
+                <item android:color="#10B981" android:offset="0.55" />
+                <item android:color="#059669" android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Mesh link bridge connecting two spoke nodes and the hub -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M43,58 L54,42 L65,58"
+        android:strokeColor="#E2F8F0"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="3.6" />
+
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M43,58 L65,58"
+        android:strokeAlpha="0.55"
+        android:strokeColor="#6EE7B7"
+        android:strokeLineCap="round"
+        android:strokeWidth="2.4" />
+
+    <!-- Hub node (top center) -->
+    <path
+        android:fillColor="#34D399"
+        android:pathData="M54,36.5 A5.5,5.5 0 1,1 53.99,36.5 Z" />
+    <path
+        android:fillColor="#064E3B"
+        android:pathData="M54,39.4 A2.6,2.6 0 1,1 53.99,39.4 Z" />
+
+    <!-- Spoke node (bottom left) -->
+    <path
+        android:fillColor="#F1F5F9"
+        android:pathData="M43,53.8 A4.2,4.2 0 1,1 42.99,53.8 Z" />
+
+    <!-- Spoke node (bottom right) -->
+    <path
+        android:fillColor="#F1F5F9"
+        android:pathData="M65,53.8 A4.2,4.2 0 1,1 64.99,53.8 Z" />
+</vector>

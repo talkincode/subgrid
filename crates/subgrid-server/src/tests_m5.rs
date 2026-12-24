@@ -137,7 +137,7 @@ fn create_check_script(dir: &Path) -> PathBuf {
     fs::write(
         &script,
         r#"#!/bin/sh
-if [ "$1" = "--check" ] && [ -s "$2" ]; then exit 0; else exit 1; fi
+if [ "$1" = "--check" ] && [ "$2" = "--config" ] && [ -s "$3" ]; then exit 0; else exit 1; fi
 "#,
     )
     .unwrap();

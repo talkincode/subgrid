@@ -48,6 +48,10 @@ pub struct AppState {
     pub metrics_bearer_token: Option<Arc<String>>,
     /// Webhook alert dispatcher (v0.2 Wave 4); unconfigured dispatchers are no-ops.
     pub alerts: Arc<crate::alerts::AlertDispatcher>,
+    /// Optional SHA-256 hex fingerprint of the console TLS leaf certificate (for SubLink QR pinning).
+    pub tls_cert_sha256: Option<String>,
+    /// In-memory RFC 8628 Operator Device Flow requests for SubLink Console authorization.
+    pub operator_device_flows: Arc<Mutex<crate::http_sublink::OperatorDeviceFlowStore>>,
     #[cfg(test)]
     pub probe_loopback_target_for_tests: bool,
 }
@@ -93,6 +97,10 @@ impl AppState {
             background_stats: Arc::new(crate::scheduler::BackgroundStats::default()),
             metrics_bearer_token: None,
             alerts: Arc::new(crate::alerts::AlertDispatcher::default()),
+            tls_cert_sha256: None,
+            operator_device_flows: Arc::new(Mutex::new(
+                crate::http_sublink::OperatorDeviceFlowStore::default(),
+            )),
             #[cfg(test)]
             probe_loopback_target_for_tests: false,
         };
@@ -117,6 +125,10 @@ impl AppState {
             background_stats: Arc::new(crate::scheduler::BackgroundStats::default()),
             metrics_bearer_token: None,
             alerts: Arc::new(crate::alerts::AlertDispatcher::default()),
+            tls_cert_sha256: None,
+            operator_device_flows: Arc::new(Mutex::new(
+                crate::http_sublink::OperatorDeviceFlowStore::default(),
+            )),
             #[cfg(test)]
             probe_loopback_target_for_tests: false,
         };
@@ -144,6 +156,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/console/nodes", get(http_m2::console_nodes))
         .route("/console/hub", get(http_m2::console_hub))
         .route("/console/onboarding", get(http_m3::console_onboarding))
+        .route("/console/sublink", get(crate::http_sublink::console_sublink))
+        .route(
+            "/console/sublink/qr",
+            post(crate::http_sublink::console_sublink_generate_qr),
+        )
+        .route(
+            "/console/sublink/device/{user_code}/approve",
+            post(crate::http_sublink::console_sublink_device_approve),
+        )
+        .route(
+            "/console/sublink/device/{user_code}/deny",
+            post(crate::http_sublink::console_sublink_device_deny),
+        )
         .route("/console/diagnostics", get(http_m4::console_diagnostics))
         .route(
             "/console/topology",
@@ -193,6 +218,31 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/auth/step-up/start", post(api_step_up_start))
         .route("/api/v1/auth/step-up/finish", post(api_step_up_finish))
         .route("/api/v1/auth/step-up/password", post(api_step_up_password))
+        // SubLink Operator Device Flow (RFC 8628) & Encrypted Spoke QR Bundle
+        .route(
+            "/api/v1/auth/device/start",
+            post(crate::http_sublink::api_auth_device_start),
+        )
+        .route(
+            "/api/v1/auth/device/poll",
+            post(crate::http_sublink::api_auth_device_poll),
+        )
+        .route(
+            "/api/v1/auth/device/requests",
+            get(crate::http_sublink::api_auth_device_list),
+        )
+        .route(
+            "/api/v1/auth/device/{user_code}/approve",
+            post(crate::http_sublink::api_auth_device_approve),
+        )
+        .route(
+            "/api/v1/auth/device/{user_code}/deny",
+            post(crate::http_sublink::api_auth_device_deny),
+        )
+        .route(
+            "/api/v1/nodes/{id}/sublink-bundle",
+            post(crate::http_sublink::api_node_sublink_bundle),
+        )
         // RBAC & Admin API
         .route("/api/v1/diagnostics/summary", get(api_diagnostics_summary))
         .route("/api/v1/audit", get(crate::http_v02::api_audit_query))

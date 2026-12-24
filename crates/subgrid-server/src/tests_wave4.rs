@@ -878,7 +878,7 @@ async fn hub_reload_rollback_triggers_webhook_alert() {
     let check_bin = dir.join("fake-subnetrad.sh");
     std::fs::write(
         &check_bin,
-        "#!/bin/sh\nif [ \"$1\" != \"--check\" ] || [ ! -f \"$2\" ]; then exit 2; fi\nexit 0\n",
+        "#!/bin/sh\nif [ \"$1\" != \"--check\" ] || [ \"$2\" != \"--config\" ] || [ ! -f \"$3\" ]; then exit 2; fi\nexit 0\n",
     )
     .unwrap();
     std::fs::set_permissions(&check_bin, std::fs::Permissions::from_mode(0o755)).unwrap();

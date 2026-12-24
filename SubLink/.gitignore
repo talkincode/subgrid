@@ -1,0 +1,13 @@
+.gradle/
+.kotlin/
+build/
+app/build/
+rust-net/target/
+app/src/main/jniLibs/
+local.properties
+*.iml
+.idea/
+*.keystore
+*.jks
+*.sublink
+

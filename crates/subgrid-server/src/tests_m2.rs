@@ -111,6 +111,10 @@ fn setup_m2_harness(cfg_override: Option<AppConfig>) -> TestHarness {
         background_stats: std::sync::Arc::new(crate::scheduler::BackgroundStats::default()),
         metrics_bearer_token: None,
         alerts: Arc::new(crate::alerts::AlertDispatcher::default()),
+        tls_cert_sha256: None,
+        operator_device_flows: Arc::new(Mutex::new(
+            crate::http_sublink::OperatorDeviceFlowStore::default(),
+        )),
         probe_loopback_target_for_tests: false,
     };
     let app = build_router(state.clone());
@@ -457,9 +461,9 @@ async fn e2e_m2_atomic_hub_reload_check_swap_uds_and_rollback() {
     let check_mode_file = dir.join("check-mode");
     fs::write(&check_mode_file, "ok").unwrap();
 
-    // Real executable validator script supporting --check <path>.
+    // Real executable validator script supporting --check --config <path>.
     let script = format!(
-        "#!/bin/sh\nif [ \"$1\" != \"--check\" ] || [ ! -f \"$2\" ]; then echo 'bad args' >&2; exit 2; fi\nMODE=$(cat '{}')\nif [ \"$MODE\" != \"ok\" ]; then echo 'synthetic check rejection' >&2; exit 1; fi\nexit 0\n",
+        "#!/bin/sh\nif [ \"$1\" != \"--check\" ] || [ \"$2\" != \"--config\" ] || [ ! -f \"$3\" ]; then echo 'bad args' >&2; exit 2; fi\nMODE=$(cat '{}')\nif [ \"$MODE\" != \"ok\" ]; then echo 'synthetic check rejection' >&2; exit 1; fi\nexit 0\n",
         check_mode_file.display()
     );
     fs::write(&check_bin, script).unwrap();

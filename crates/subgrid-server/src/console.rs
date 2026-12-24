@@ -230,6 +230,11 @@ fn nav_icon(key: &str) -> &'static str {
             r#"<circle cx="8.5" cy="15.5" r="4.5"/><path d="M12 12l8-8m-3 3l2.5 2.5M15.5 8.5L18 11"/>"#,
             "</svg>"
         ),
+        "sublink" => concat!(
+            r#"<svg class="sg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">"#,
+            r#"<rect x="6" y="2.5" width="12" height="19" rx="2.5"/><path d="M10.5 18h3"/>"#,
+            "</svg>"
+        ),
         "diagnostics" => concat!(
             r#"<svg class="sg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">"#,
             r#"<path d="M3 12h4l2.5-6 4.5 12 2.5-6H21"/>"#,
@@ -263,7 +268,7 @@ fn section_label(locale: Locale, active: &str) -> &'static str {
                 "Overview"
             }
         }
-        "nodes" | "hub" | "onboarding" => {
+        "nodes" | "hub" | "onboarding" | "sublink" => {
             if zh {
                 "网络"
             } else {
@@ -352,6 +357,13 @@ fn sidebar_nav(locale: Locale, active: &str, op: &OperatorRecord) -> String {
         "/console/onboarding",
         "onboarding",
         t("Onboarding", "接入管理"),
+        active,
+    ));
+    network.push_str(&nav_link(
+        lang,
+        "/console/sublink",
+        "sublink",
+        t("SubLink Mobile", "SubLink 移动端"),
         active,
     ));
     out.push_str(&group(t("Network", "网络"), network));

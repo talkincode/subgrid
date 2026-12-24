@@ -184,10 +184,13 @@ pub fn compile_hub_config(
                 Some(list.iter().map(ToString::to_string).collect::<Vec<_>>())
             }
         });
+        let octet = (item.node.peer_id % 253) + 2;
         peers.push(SubnetraPeerConfig {
             id: item.node.peer_id,
             name: item.node.name.clone(),
-            endpoint: None,
+            // Compatible with both subnetrad v0.9.0 (requires endpoint) and newer
+            // receive-first builds; hub learns the real NAT endpoint on first packet.
+            endpoint: Some(format!("203.0.113.{octet}:{}", hub.listen_port)),
             allowed_src: item.node.overlay_ip.clone(),
             lan_sources,
             psk,
@@ -263,6 +266,7 @@ pub fn compile_hub_config(
 async fn run_check_validator(bin: &str, candidate_path: &Path) -> Result<(), String> {
     let fut = tokio::process::Command::new(bin)
         .arg("--check")
+        .arg("--config")
         .arg(candidate_path)
         .output();
     let output = tokio::time::timeout(CHECK_TIMEOUT, fut)

@@ -1,0 +1,3 @@
+-keepattributes *Annotation*
+-keep class com.subgrid.sublink.data.** { *; }
+-keep class com.subgrid.sublink.api.** { *; }

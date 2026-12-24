@@ -11,6 +11,7 @@ mod http_m3;
 mod http_m4;
 mod http_m5;
 mod http_operators;
+mod http_sublink;
 mod http_v02;
 mod http_wave4;
 mod lockfile;
@@ -30,6 +31,8 @@ mod tests_m3;
 mod tests_m4;
 #[cfg(test)]
 mod tests_m5;
+#[cfg(test)]
+mod tests_sublink;
 #[cfg(test)]
 mod tests_v02;
 #[cfg(test)]
@@ -441,6 +444,12 @@ async fn run_server(cfg: AppConfig) -> Result<(), String> {
         }
     }
     let mut app_state = AppState::with_keys(cfg, store, master_key, signing_key, VERSION);
+    app_state.tls_cert_sha256 = app_state
+        .cfg
+        .server
+        .tls_cert
+        .as_deref()
+        .and_then(|p| tls::load_leaf_cert_sha256_hex(p).ok());
     app_state.previous_signing_key = previous_signing_key;
     app_state.metrics_bearer_token = metrics_bearer_token;
     let alert_secret = match cfg_alert_secret_path(&app_state) {
