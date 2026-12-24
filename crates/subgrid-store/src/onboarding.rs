@@ -212,7 +212,10 @@ fn map_enrollment_token_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Enrollm
     })
 }
 
-fn expire_stale_device_flows_tx(tx: &Transaction<'_>, now: i64) -> Result<usize, StoreError> {
+pub(crate) fn expire_stale_device_flows_tx(
+    tx: &Transaction<'_>,
+    now: i64,
+) -> Result<usize, StoreError> {
     let changed = tx.execute(
         "UPDATE device_flow_requests
          SET state = 'expired', reserved_peer_id = NULL, reserved_overlay_ip = NULL

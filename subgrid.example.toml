@@ -24,6 +24,12 @@ session_ttl_secs = 43200
 # cluster_tls_key_file = "/etc/subgrid/cluster-server.key"
 # Directory for verified SQLite online backups & signed manifests (defaults to <db-dir>/backups):
 # backup_dir = "data/backups"
+# Background jobs (v0.2): passive UDS diagnostics polling (0 disables), hygiene/expiry
+# sweeper for sessions, challenges, reviews, Device Flow reservations and offline bundles
+# (0 disables), and retention in days for diagnostics history (0 keeps all history).
+diagnostics_poll_interval_secs = 30
+hygiene_sweep_interval_secs = 300
+diagnostics_retention_days = 30
 
 [ipam]
 supernet = "10.70.0.0/16"

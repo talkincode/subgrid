@@ -114,12 +114,19 @@ pub async fn serve_tls13_mtls(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     app: Router,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     loop {
-        let (stream, peer) = listener
-            .accept()
-            .await
-            .map_err(|e| format!("mTLS accept error: {e}"))?;
+        if *shutdown.borrow() {
+            return Ok(());
+        }
+        let accepted = tokio::select! {
+            _ = shutdown.changed() => {
+                return Ok(());
+            }
+            accepted = listener.accept() => accepted,
+        };
+        let (stream, peer) = accepted.map_err(|e| format!("mTLS accept error: {e}"))?;
         let acceptor = acceptor.clone();
         let app = app.clone();
         let peer_ip = PeerClientIp(peer.ip());

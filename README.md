@@ -93,6 +93,36 @@ cargo run --bin subgrid-server -- --config subgrid.example.toml
 # Open http://127.0.0.1:8443/console/login (or configure tls_cert/tls_key for TLS 1.3)
 ```
 
+### One-command local dev / demo (macOS & Linux)
+
+```sh
+scripts/dev-local.sh            # builds, bootstraps admin, starts simulated subnetrad + server
+scripts/dev-local.sh --reset    # wipe the .dev-local/ workspace first
+```
+
+The harness creates a gitignored `.dev-local/` workspace with `0600` master and signing keys,
+writes a local `dev.toml`, bootstraps `admin` (password `subgrid-dev-password`, override with
+`SUBGRID_DEV_PASSWORD`; port override with `SUBGRID_DEV_PORT`), launches
+`scripts/sim-subnetrad.py` as a stand-in `subnetrad` (`--check` validator plus a `0600` UDS
+answering `reload`, `status --json`, `policy`, and `save` with evolving peer telemetry), and serves
+<http://127.0.0.1:8443/console>. Press Ctrl-C to stop; the simulator is cleaned up automatically.
+
+### Background jobs, audit browser & metrics (v0.2)
+
+- `server.diagnostics_poll_interval_secs` (default `30`, `0` disables) periodically samples the Hub
+  UDS for passive diagnostics and quietly tolerates a missing or offline socket.
+- `server.hygiene_sweep_interval_secs` (default `300`, `0` disables) purges expired/revoked sessions,
+  expired/consumed challenges and reviews, expires stale Device Flow requests (releasing reserved
+  `/32` slots), removes expired/consumed offline bundles, and prunes diagnostics history older than
+  `server.diagnostics_retention_days` (default `30`, `0` keeps everything; latest snapshot per peer kept).
+- `SIGINT` / `SIGTERM` trigger graceful shutdown: background jobs stop, listeners drain (bounded),
+  and SQLite runs `PRAGMA wal_checkpoint(TRUNCATE)` before exit.
+- `/console/audit` is a filterable, paginated bilingual audit browser; `GET /api/v1/audit` supports
+  `action_prefix`, `actor`, `target_type`, `since`, `until`, `limit` (max 500), `offset`, and
+  `format=json|csv` (CSV download neutralizes spreadsheet formula injection).
+- `GET /metrics` exposes Prometheus text metrics. It is served to loopback clients, or to an
+  authenticated operator with the Diagnostics capability (admins included); everyone else gets `403`.
+
 ## Production Deployment & Documentation
 
 - [Operations & Disaster Recovery Runbook](docs/operations.md)

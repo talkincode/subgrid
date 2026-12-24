@@ -9,7 +9,9 @@ mod http_m2;
 mod http_m3;
 mod http_m4;
 mod http_m5;
+mod http_v02;
 mod reload;
+mod scheduler;
 mod security;
 #[cfg(test)]
 mod tests_hardening;
@@ -23,6 +25,8 @@ mod tests_m3;
 mod tests_m4;
 #[cfg(test)]
 mod tests_m5;
+#[cfg(test)]
+mod tests_v02;
 mod tls;
 mod uds;
 mod webauthn;
@@ -230,15 +234,50 @@ fn run_bootstrap_admin(
     Ok(())
 }
 
+/// Resolves once SIGINT (Ctrl-C) or, on Unix, SIGTERM is received.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(err) => {
+                eprintln!("warning: cannot install SIGTERM handler: {err}");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Wait until the shared shutdown watch flag becomes true.
+async fn wait_shutdown(mut rx: tokio::sync::watch::Receiver<bool>) {
+    while !*rx.borrow() {
+        if rx.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+const SHUTDOWN_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn serve_tls13(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     app: axum::Router,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                println!("subgrid-server shutting down");
+            _ = wait_shutdown(shutdown.clone()) => {
                 return Ok(());
             }
             accepted = listener.accept() => {
@@ -318,24 +357,47 @@ async fn run_server(cfg: AppConfig) -> Result<(), String> {
         Some(path) => HubSigningKey::load_file(path, true).map_err(|e| e.to_string())?,
         None => HubSigningKey::generate(),
     };
-    let app = build_router(AppState::with_keys(
-        cfg,
-        store,
-        master_key,
-        signing_key,
-        VERSION,
-    ));
+    let app_state = AppState::with_keys(cfg, store, master_key, signing_key, VERSION);
+    let app = build_router(app_state.clone());
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let background = scheduler::spawn_background_tasks(app_state.clone(), shutdown_rx.clone());
+
+    // Central signal task: broadcast shutdown to listeners and background jobs.
+    let signal_tx = shutdown_tx.clone();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        println!("subgrid-server shutting down");
+        let _ = signal_tx.send(true);
+    });
+
+    // Watchdog: if draining hangs (e.g. stuck keep-alive connections), exit cleanly anyway.
+    let watchdog_store = app_state.store.clone();
+    let watchdog_shutdown = shutdown_rx.clone();
+    tokio::spawn(async move {
+        wait_shutdown(watchdog_shutdown).await;
+        tokio::time::sleep(SHUTDOWN_DRAIN_TIMEOUT * 3).await;
+        if let Ok(store) = watchdog_store.lock() {
+            let _ = store.wal_checkpoint_truncate();
+        }
+        eprintln!("subgrid-server drain timed out; exiting");
+        std::process::exit(0);
+    });
+
+    let mut listener_tasks = Vec::new();
     if let Some((mtls_bind, mtls_acceptor)) = cluster_mtls {
         let mtls_listener = TcpListener::bind(mtls_bind)
             .await
             .map_err(|e| format!("failed to bind cluster mTLS {mtls_bind}: {e}"))?;
         let mtls_app = app.clone();
+        let mtls_shutdown = shutdown_rx.clone();
         println!("subgrid-server v{VERSION} cluster mTLS listening on https://{mtls_bind}");
-        tokio::spawn(async move {
-            if let Err(err) = tls::serve_tls13_mtls(mtls_listener, mtls_acceptor, mtls_app).await {
+        listener_tasks.push(tokio::spawn(async move {
+            if let Err(err) =
+                tls::serve_tls13_mtls(mtls_listener, mtls_acceptor, mtls_app, mtls_shutdown).await
+            {
                 eprintln!("cluster mTLS listener exited: {err}");
             }
-        });
+        }));
     }
 
     let listener = TcpListener::bind(bind)
@@ -343,20 +405,45 @@ async fn run_server(cfg: AppConfig) -> Result<(), String> {
         .map_err(|e| format!("failed to bind {bind}: {e}"))?;
     println!("subgrid-server v{VERSION} listening on {scheme}://{bind}/console/");
 
-    if let Some(acceptor) = tls_acceptor {
-        serve_tls13(listener, acceptor, app).await
+    let serve_result = if let Some(acceptor) = tls_acceptor {
+        serve_tls13(listener, acceptor, app, shutdown_rx.clone()).await
     } else {
+        let http_shutdown = shutdown_rx.clone();
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-            println!("subgrid-server shutting down");
+        .with_graceful_shutdown(async move {
+            wait_shutdown(http_shutdown).await;
         })
         .await
         .map_err(|e| format!("http server error: {e}"))
+    };
+
+    // Ensure background tasks stop even if a listener exited with an error.
+    let _ = shutdown_tx.send(true);
+    background.join_all(SHUTDOWN_DRAIN_TIMEOUT).await;
+    for task in listener_tasks {
+        let mut task = task;
+        if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+        }
     }
+
+    match app_state.store.lock() {
+        Ok(store) => match store.wal_checkpoint_truncate() {
+            Ok((busy, log_frames, checkpointed)) => println!(
+                "sqlite WAL checkpoint(TRUNCATE): busy={busy} log_frames={log_frames} checkpointed={checkpointed}"
+            ),
+            Err(err) => eprintln!("warning: sqlite WAL checkpoint failed: {err}"),
+        },
+        Err(_) => eprintln!("warning: store lock poisoned; skipping WAL checkpoint"),
+    }
+    println!("subgrid-server stopped");
+    serve_result
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]

@@ -4,6 +4,7 @@ pub mod auth;
 pub mod backup;
 pub mod cluster;
 pub mod diagnostics;
+pub mod hygiene;
 pub mod nodes;
 pub mod onboarding;
 

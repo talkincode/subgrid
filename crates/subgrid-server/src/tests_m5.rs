@@ -375,7 +375,13 @@ async fn m5_mtls_agent_sync_epoch_guard_rollback_and_outage_survival() {
     let mtls_addr = listener.local_addr().unwrap();
     let app_for_mtls = app.clone();
     tokio::spawn(async move {
-        let _ = serve_tls13_mtls(listener, mtls_acceptor, app_for_mtls).await;
+        let _ = serve_tls13_mtls(
+            listener,
+            mtls_acceptor,
+            app_for_mtls,
+            tokio::sync::watch::channel(false).1,
+        )
+        .await;
     });
 
     // Mock local subnetrad validator & UDS socket

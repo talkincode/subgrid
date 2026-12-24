@@ -572,68 +572,6 @@ pub fn render_operators(
     )
 }
 
-pub fn render_audit(
-    version: &str,
-    locale: Locale,
-    current: &OperatorRecord,
-    csrf_token: &str,
-    events: &[AuditEvent],
-) -> String {
-    let title = match locale {
-        Locale::En => "Audit Trail",
-        Locale::ZhCn => "审计日志",
-    };
-    let rows = if events.is_empty() {
-        r#"<li><span class="sg-muted">No audit events found.</span></li>"#.to_owned()
-    } else {
-        events
-            .iter()
-            .map(|ev| {
-                let badge = if ev.outcome == "ok" {
-                    "sg-good"
-                } else {
-                    "sg-warn"
-                };
-                format!(
-                    r#"<li><div><span class="sg-code">#{id} {action}</span><small>{actor} → {tt}:{tid} · {detail}</small></div><span class="sg-badge {badge}">{outcome}</span></li>"#,
-                    id = ev.id,
-                    action = escape_html(&ev.action),
-                    actor = escape_html(&ev.actor_id),
-                    tt = escape_html(&ev.target_type),
-                    tid = escape_html(&ev.target_id),
-                    detail = escape_html(&ev.detail),
-                    outcome = escape_html(&ev.outcome),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("
-")
-    };
-
-    let body = format!(
-        r#"<main class="sg-main">
-      <section class="sg-panel">
-        <div class="sg-panel-head">
-          <h2>{title}</h2>
-          <span class="sg-muted">Showing {count} events</span>
-        </div>
-        <ul class="sg-list">{rows}</ul>
-      </section>
-    </main>"#,
-        count = events.len(),
-    );
-
-    render_shell(
-        title,
-        locale,
-        version,
-        "audit",
-        Some(current),
-        Some(csrf_token),
-        &body,
-    )
-}
-
 pub fn render_forbidden(version: &str, locale: Locale, current: &OperatorRecord) -> String {
     let (title, msg) = match locale {
         Locale::En => (
@@ -1470,6 +1408,165 @@ pub fn render_diagnostics_page(
         version,
         "diagnostics",
         Some(operator),
+        Some(csrf_token),
+        &body,
+    )
+}
+
+/// v0.2 audit log browser: filter form, escaped table, pagination, and JSON/CSV export links.
+#[allow(clippy::too_many_arguments)]
+pub fn render_audit_browser(
+    version: &str,
+    locale: Locale,
+    current: &OperatorRecord,
+    csrf_token: &str,
+    q: &crate::http_v02::AuditBrowserQuery,
+    filter: &subgrid_store::hygiene::AuditQueryFilter,
+    events: &[AuditEvent],
+    total: i64,
+    error: Option<&str>,
+) -> String {
+    use crate::http_v02::{audit_query_string, format_utc_iso};
+    let zh = matches!(locale, Locale::ZhCn);
+    let lang = locale.html_lang();
+    let t = |en: &'static str, zhcn: &'static str| if zh { zhcn } else { en };
+    let title = t("Audit Trail", "审计日志");
+    let limit = filter.effective_limit();
+    let offset = filter.effective_offset();
+
+    let prefix_val = q
+        .action_prefix
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(q.action.as_deref())
+        .unwrap_or("");
+    let val = |v: &Option<String>| escape_html(v.as_deref().unwrap_or("").trim());
+
+    let rows = if events.is_empty() {
+        format!(
+            r#"<tr><td colspan="7" class="sg-muted">{}</td></tr>"#,
+            t(
+                "No audit events match the current filters.",
+                "没有符合当前筛选条件的审计事件。"
+            )
+        )
+    } else {
+        events
+            .iter()
+            .map(|ev| {
+                let badge = if ev.outcome == "ok" { "sg-good" } else { "sg-warn" };
+                format!(
+                    r#"<tr><td class="sg-code">#{id}</td><td><time datetime="{iso}">{iso}</time></td><td class="sg-code">{actor}</td><td class="sg-code">{action}</td><td>{tt}:<span class="sg-code">{tid}</span></td><td><span class="sg-badge {badge}">{outcome}</span></td><td>{detail}</td></tr>"#,
+                    id = ev.id,
+                    iso = format_utc_iso(ev.created_at),
+                    actor = escape_html(&ev.actor_id),
+                    action = escape_html(&ev.action),
+                    tt = escape_html(&ev.target_type),
+                    tid = escape_html(&ev.target_id),
+                    outcome = escape_html(&ev.outcome),
+                    detail = escape_html(&ev.detail),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let error_html = error
+        .map(|e| {
+            format!(
+                r#"<p class="sg-badge sg-warn" role="alert">{}: {}</p>"#,
+                t("Invalid filter", "筛选条件无效"),
+                escape_html(e)
+            )
+        })
+        .unwrap_or_default();
+
+    let shown_from = if events.is_empty() { 0 } else { offset + 1 };
+    let shown_to = offset + events.len();
+    let prev_link = if offset > 0 {
+        format!(
+            r#"<a class="sg-btn" rel="prev" href="/console/audit?{}">{}</a>"#,
+            audit_query_string(q, lang, offset.saturating_sub(limit), limit, None),
+            t("Previous", "上一页")
+        )
+    } else {
+        String::new()
+    };
+    let next_link = if (shown_to as i64) < total && !events.is_empty() {
+        format!(
+            r#"<a class="sg-btn" rel="next" href="/console/audit?{}">{}</a>"#,
+            audit_query_string(q, lang, offset + limit, limit, None),
+            t("Next", "下一页")
+        )
+    } else {
+        String::new()
+    };
+    let export_qs_json = audit_query_string(q, lang, offset, limit, Some("json"));
+    let export_qs_csv = audit_query_string(q, lang, offset, limit, Some("csv"));
+
+    let body = format!(
+        r#"<main class="sg-main">
+      <section class="sg-panel">
+        <div class="sg-panel-head">
+          <h2>{title}</h2>
+          <span class="sg-muted">{showing} {shown_from}–{shown_to} / {total}</span>
+        </div>
+        {error_html}
+        <form class="sg-form" method="get" action="/console/audit">
+          <input type="hidden" name="lang" value="{lang}">
+          <label>{lbl_action} <input type="text" name="action_prefix" maxlength="64" value="{v_prefix}" placeholder="node."></label>
+          <label>{lbl_actor} <input type="text" name="actor" maxlength="64" value="{v_actor}"></label>
+          <label>{lbl_target} <input type="text" name="target_type" maxlength="32" value="{v_target}" placeholder="node"></label>
+          <label>{lbl_since} <input type="text" name="since" maxlength="32" value="{v_since}" placeholder="2026-12-01"></label>
+          <label>{lbl_until} <input type="text" name="until" maxlength="32" value="{v_until}" placeholder="2026-12-31"></label>
+          <label>{lbl_limit} <input type="number" name="limit" min="1" max="500" value="{limit}"></label>
+          <div class="sg-form-actions">
+            <button type="submit" class="sg-btn sg-btn-primary">{btn_filter}</button>
+            <a class="sg-btn" href="/console/audit?lang={lang}">{btn_reset}</a>
+            <a class="sg-btn" href="/api/v1/audit?{export_qs_json}">{btn_json}</a>
+            <a class="sg-btn" href="/api/v1/audit?{export_qs_csv}">{btn_csv}</a>
+          </div>
+        </form>
+        <div class="sg-table-wrap">
+          <table class="sg-table">
+            <thead><tr><th>#</th><th>{col_time}</th><th>{lbl_actor}</th><th>{col_action}</th><th>{col_target}</th><th>{col_outcome}</th><th>{col_detail}</th></tr></thead>
+            <tbody>
+            {rows}
+            </tbody>
+          </table>
+        </div>
+        <div class="sg-form-actions">{prev_link} {next_link}</div>
+      </section>
+    </main>"#,
+        showing = t("Showing", "显示"),
+        lbl_action = t("Action prefix", "动作前缀"),
+        lbl_actor = t("Actor", "操作者"),
+        lbl_target = t("Target type", "目标类型"),
+        lbl_since = t("Since (UTC)", "起始时间（UTC）"),
+        lbl_until = t("Until (UTC)", "结束时间（UTC）"),
+        lbl_limit = t("Page size", "每页条数"),
+        btn_filter = t("Filter", "筛选"),
+        btn_reset = t("Reset", "重置"),
+        btn_json = t("Export JSON", "导出 JSON"),
+        btn_csv = t("Export CSV", "导出 CSV"),
+        col_time = t("Time (UTC)", "时间（UTC）"),
+        col_action = t("Action", "动作"),
+        col_target = t("Target", "目标"),
+        col_outcome = t("Outcome", "结果"),
+        col_detail = t("Detail", "详情"),
+        v_prefix = escape_html(prefix_val.trim()),
+        v_actor = val(&q.actor),
+        v_target = val(&q.target_type),
+        v_since = val(&q.since),
+        v_until = val(&q.until),
+    );
+
+    render_shell(
+        title,
+        locale,
+        version,
+        "audit",
+        Some(current),
         Some(csrf_token),
         &body,
     )

@@ -46,6 +46,15 @@ pub struct ServerConfig {
     pub cluster_tls_key_file: Option<String>,
     #[serde(default)]
     pub backup_dir: Option<String>,
+    /// Background passive UDS diagnostics poll interval in seconds (0 disables).
+    #[serde(default = "default_diagnostics_poll_interval")]
+    pub diagnostics_poll_interval_secs: u64,
+    /// Background hygiene/expiry sweep interval in seconds (0 disables).
+    #[serde(default = "default_hygiene_sweep_interval")]
+    pub hygiene_sweep_interval_secs: u64,
+    /// Retention window in days for diagnostics history and terminal Device Flow rows.
+    #[serde(default = "default_diagnostics_retention_days")]
+    pub diagnostics_retention_days: u32,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -82,6 +91,21 @@ fn default_theme() -> String {
 }
 fn default_true() -> bool {
     true
+}
+pub const DEFAULT_DIAGNOSTICS_POLL_INTERVAL_SECS: u64 = 30;
+pub const DEFAULT_HYGIENE_SWEEP_INTERVAL_SECS: u64 = 300;
+pub const DEFAULT_DIAGNOSTICS_RETENTION_DAYS: u32 = 30;
+/// Upper bound for background task intervals (7 days).
+pub const MAX_BACKGROUND_INTERVAL_SECS: u64 = 7 * 24 * 3600;
+
+fn default_diagnostics_poll_interval() -> u64 {
+    DEFAULT_DIAGNOSTICS_POLL_INTERVAL_SECS
+}
+fn default_hygiene_sweep_interval() -> u64 {
+    DEFAULT_HYGIENE_SWEEP_INTERVAL_SECS
+}
+fn default_diagnostics_retention_days() -> u32 {
+    DEFAULT_DIAGNOSTICS_RETENTION_DAYS
 }
 fn default_local_id() -> u16 {
     1
@@ -170,6 +194,9 @@ impl AppConfig {
                 cluster_tls_cert_file: None,
                 cluster_tls_key_file: None,
                 backup_dir: None,
+                diagnostics_poll_interval_secs: default_diagnostics_poll_interval(),
+                hygiene_sweep_interval_secs: default_hygiene_sweep_interval(),
+                diagnostics_retention_days: default_diagnostics_retention_days(),
             },
             ipam: IpamConfig {
                 supernet: "10.70.0.0/16".to_owned(),
@@ -220,6 +247,25 @@ impl AppConfig {
         }
         if self.server.session_ttl_secs < 300 || self.server.session_ttl_secs > 7 * 24 * 3600 {
             return Err("server.session_ttl_secs must be between 300 and 604800".to_owned());
+        }
+        for (name, value) in [
+            (
+                "diagnostics_poll_interval_secs",
+                self.server.diagnostics_poll_interval_secs,
+            ),
+            (
+                "hygiene_sweep_interval_secs",
+                self.server.hygiene_sweep_interval_secs,
+            ),
+        ] {
+            if value > MAX_BACKGROUND_INTERVAL_SECS {
+                return Err(format!(
+                    "server.{name} must be 0 (disabled) or at most {MAX_BACKGROUND_INTERVAL_SECS}"
+                ));
+            }
+        }
+        if self.server.diagnostics_retention_days > 3650 {
+            return Err("server.diagnostics_retention_days must be between 0 and 3650".to_owned());
         }
         if self.default_hub.local_id == 0 {
             return Err("default_hub.local_id must be in 1..=65535".to_owned());

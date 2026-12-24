@@ -93,6 +93,34 @@ cargo run --bin subgrid-server -- --config subgrid.example.toml
 # 浏览器打开 http://127.0.0.1:8443/console/login（生产环境配置 tls_cert/tls_key 启用纯 TLS 1.3）
 ```
 
+### 一条命令启动本地开发 / 演示（macOS 与 Linux）
+
+```sh
+scripts/dev-local.sh            # 编译、初始化管理员、启动模拟 subnetrad 与服务端
+scripts/dev-local.sh --reset    # 先清空 .dev-local/ 工作目录
+```
+
+脚本会在已被 gitignore 忽略的 `.dev-local/` 目录里生成权限为 `0600` 的主密钥与签名密钥，
+写出本地 `dev.toml`，初始化 `admin`（默认密码 `subgrid-dev-password`，可用 `SUBGRID_DEV_PASSWORD`
+覆盖；端口可用 `SUBGRID_DEV_PORT` 覆盖），把 `scripts/sim-subnetrad.py` 当作 `subnetrad` 替身启动
+（提供 `--check` 校验，以及应答 `reload`、`status --json`、`policy`、`save` 的 `0600` UDS，
+并持续变化对等体遥测数据），然后在 <http://127.0.0.1:8443/console> 提供控制台。按 Ctrl-C 停止，
+模拟进程会自动清理。
+
+### 后台任务、审计浏览与指标（v0.2）
+
+- `server.diagnostics_poll_interval_secs`（默认 `30`，`0` 关闭）：定时采样 Hub UDS 做被动诊断，
+  socket 不存在或离线时静默容忍。
+- `server.hygiene_sweep_interval_secs`（默认 `300`，`0` 关闭）：清理过期/已吊销会话、过期/已消费的
+  challenge 与复核单，把超时的 Device Flow 请求置为过期并释放预留的 `/32`，删除过期/已消费的离线包，
+  并清理早于 `server.diagnostics_retention_days`（默认 `30`，`0` 表示全部保留；每个对等体最新一条快照始终保留）的诊断历史。
+- 收到 `SIGINT` / `SIGTERM` 后优雅停机：停止后台任务、在限定时间内排空监听连接，退出前对 SQLite 执行
+  `PRAGMA wal_checkpoint(TRUNCATE)`。
+- `/console/audit` 是可筛选、可分页的中英双语审计浏览器；`GET /api/v1/audit` 支持 `action_prefix`、
+  `actor`、`target_type`、`since`、`until`、`limit`（最大 500）、`offset` 与 `format=json|csv`
+  （CSV 下载会对电子表格公式注入做中和）。
+- `GET /metrics` 输出 Prometheus 文本指标：仅对回环客户端，或已登录且具备诊断权限的操作员（含管理员）开放，其余一律返回 `403`。
+
 ## 生产部署与文档索引
 
 - [运维部署与灾备恢复手册](docs/operations.md)

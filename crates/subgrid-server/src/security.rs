@@ -11,6 +11,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Client IP address injected into request extensions by custom TLS/mTLS
@@ -54,6 +55,7 @@ struct Bucket {
 pub struct RateLimiter {
     cfg: RateLimitConfig,
     buckets: Arc<Mutex<HashMap<(IpAddr, &'static str), Bucket>>>,
+    rejections: Arc<AtomicU64>,
 }
 
 impl RateLimiter {
@@ -61,6 +63,7 @@ impl RateLimiter {
         Self {
             cfg,
             buckets: Arc::new(Mutex::new(HashMap::new())),
+            rejections: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -129,11 +132,17 @@ impl RateLimiter {
         if bucket.timestamps.len() >= max_requests {
             let oldest = bucket.timestamps.front().copied().unwrap_or(now);
             let retry_after = (oldest + window - now).max(1) as u64;
+            self.rejections.fetch_add(1, Ordering::Relaxed);
             return Err(retry_after);
         }
 
         bucket.timestamps.push_back(now);
         Ok(())
+    }
+
+    /// Total number of requests rejected with 429 since process start.
+    pub fn rejection_count(&self) -> u64 {
+        self.rejections.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]

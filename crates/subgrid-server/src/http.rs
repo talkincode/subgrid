@@ -41,6 +41,7 @@ pub struct AppState {
     pub version: &'static str,
     pub clock: ClockFn,
     pub rate_limiter: RateLimiter,
+    pub background_stats: Arc<crate::scheduler::BackgroundStats>,
     #[cfg(test)]
     pub probe_loopback_target_for_tests: bool,
 }
@@ -82,6 +83,7 @@ impl AppState {
             version,
             clock: Arc::new(now_unix),
             rate_limiter: RateLimiter::default_limiter(),
+            background_stats: Arc::new(crate::scheduler::BackgroundStats::default()),
             #[cfg(test)]
             probe_loopback_target_for_tests: false,
         }
@@ -97,6 +99,7 @@ impl AppState {
             version,
             clock,
             rate_limiter: RateLimiter::default_limiter(),
+            background_stats: Arc::new(crate::scheduler::BackgroundStats::default()),
             #[cfg(test)]
             probe_loopback_target_for_tests: false,
         }
@@ -110,6 +113,7 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/metrics", get(crate::http_v02::metrics))
         .route("/", get(root_redirect))
         .route("/console/login", get(console_login))
         .route("/console", get(console_overview))
@@ -120,7 +124,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/console/diagnostics", get(http_m4::console_diagnostics))
         .route("/console/cluster", get(http_m5::console_cluster))
         .route("/console/operators", get(console_operators))
-        .route("/console/audit", get(console_audit))
+        .route(
+            "/console/audit",
+            get(crate::http_v02::console_audit_browser),
+        )
         .route("/console/assets/{*path}", get(console_asset))
         // Auth API
         .route("/api/v1/auth/login", post(api_login))
@@ -149,7 +156,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/auth/step-up/password", post(api_step_up_password))
         // RBAC & Admin API
         .route("/api/v1/diagnostics/summary", get(api_diagnostics_summary))
-        .route("/api/v1/audit", get(api_audit_list))
+        .route("/api/v1/audit", get(crate::http_v02::api_audit_query))
         .route("/api/v1/operators", get(api_operators_list))
         .route("/api/v1/operators/review", post(api_operators_review))
         .route("/api/v1/reviews/confirm", post(api_reviews_confirm))
@@ -745,38 +752,6 @@ async fn console_operators(
         &session.csrf_token,
         &my_pks,
         all_ops.as_deref(),
-    ))
-    .into_response()
-}
-
-async fn console_audit(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<LangQuery>,
-) -> Response {
-    let Ok(session) = require_session(&state, &headers) else {
-        return Redirect::to("/console/login").into_response();
-    };
-    let locale = Locale::parse(q.lang.as_deref(), &state.cfg.server.default_locale);
-    if require_capability(&state, &session, OperatorCapability::Audit, "console.audit").is_err() {
-        return (
-            StatusCode::FORBIDDEN,
-            Html(console::render_forbidden(
-                state.version,
-                locale,
-                &session.operator,
-            )),
-        )
-            .into_response();
-    }
-    let store = state.store.lock().expect("store lock");
-    let events = store.list_audit_events(100, None).unwrap_or_default();
-    Html(console::render_audit(
-        state.version,
-        locale,
-        &session.operator,
-        &session.csrf_token,
-        &events,
     ))
     .into_response()
 }
@@ -1481,26 +1456,6 @@ async fn api_diagnostics_summary(
     let store = state.store.lock().expect("store lock");
     let summary = store.dashboard_summary().map_err(ApiError::from_store)?;
     Ok(Json(summary).into_response())
-}
-
-#[derive(Deserialize)]
-struct AuditQuery {
-    limit: Option<usize>,
-    action: Option<String>,
-}
-
-async fn api_audit_list(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(q): Query<AuditQuery>,
-) -> Result<Response, ApiError> {
-    let session = require_session(&state, &headers)?;
-    require_capability(&state, &session, OperatorCapability::Audit, "audit.list")?;
-    let store = state.store.lock().expect("store lock");
-    let events = store
-        .list_audit_events(q.limit.unwrap_or(50), q.action.as_deref())
-        .map_err(ApiError::from_store)?;
-    Ok(Json(json!({ "events": events })).into_response())
 }
 
 async fn api_operators_list(

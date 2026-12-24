@@ -210,13 +210,35 @@ pub async fn probe_tcp(
     }
 }
 
+/// Build portable ping arguments for a single ICMP echo.
+///
+/// Linux (iputils) interprets -W as seconds, while macOS/BSD ping interprets -W
+/// as milliseconds and uses -t as the overall timeout in seconds. Passing the Linux
+/// form on macOS would turn a 3 s wait into 3 ms and make every probe look unreachable.
+pub fn icmp_ping_args(timeout: Duration, target: Ipv4Addr) -> Vec<String> {
+    let wait_secs = timeout.as_secs().clamp(1, 10);
+    let mut args = vec!["-n".to_owned(), "-c".to_owned(), "1".to_owned()];
+    if cfg!(target_os = "macos") || cfg!(target_os = "ios") {
+        args.push("-W".to_owned());
+        args.push((wait_secs * 1000).to_string());
+        args.push("-t".to_owned());
+        args.push(wait_secs.to_string());
+    } else {
+        args.push("-W".to_owned());
+        args.push(wait_secs.to_string());
+        args.push("-w".to_owned());
+        args.push(wait_secs.to_string());
+    }
+    args.push(target.to_string());
+    args
+}
+
 /// Bounded ICMP echo probe using system `ping` when available, degrading cleanly without
 /// crashing when `ping` or `CAP_NET_RAW` is absent.
 pub async fn probe_icmp(target: Ipv4Addr, timeout: Duration, probe_peer_id: u32) -> ProbeResult {
-    let wait_secs = timeout.as_secs().clamp(1, 10).to_string();
     let started = Instant::now();
     let mut cmd = Command::new("ping");
-    cmd.args(["-n", "-c", "1", "-W", &wait_secs, &target.to_string()]);
+    cmd.args(icmp_ping_args(timeout, target));
 
     let fut = cmd.output();
     match tokio::time::timeout(timeout + Duration::from_millis(500), fut).await {
@@ -542,5 +564,28 @@ mod tests {
             icmp_res.status,
             ProbeStatus::Ok | ProbeStatus::Degraded
         ));
+    }
+}
+
+#[cfg(test)]
+mod ping_args_tests {
+    use super::*;
+
+    #[test]
+    fn icmp_ping_args_use_platform_correct_timeout_units() {
+        let args = icmp_ping_args(Duration::from_secs(3), Ipv4Addr::new(10, 70, 0, 3));
+        assert_eq!(
+            &args[..3],
+            &["-n".to_owned(), "-c".to_owned(), "1".to_owned()][..]
+        );
+        assert_eq!(args.last().map(String::as_str), Some("10.70.0.3"));
+        let w = args.iter().position(|a| a == "-W").unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(args[w + 1], "3000", "macOS ping -W is milliseconds");
+            assert!(args.windows(2).any(|p| p[0] == "-t" && p[1] == "3"));
+        } else {
+            assert_eq!(args[w + 1], "3", "Linux ping -W is seconds");
+            assert!(args.windows(2).any(|p| p[0] == "-w" && p[1] == "3"));
+        }
     }
 }
