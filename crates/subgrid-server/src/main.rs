@@ -5,11 +5,14 @@ mod config;
 mod console;
 mod http;
 mod http_m2;
+mod http_m3;
 mod reload;
 #[cfg(test)]
 mod tests_m1;
 #[cfg(test)]
 mod tests_m2;
+#[cfg(test)]
+mod tests_m3;
 mod tls;
 mod uds;
 mod webauthn;
@@ -21,6 +24,7 @@ use hyper_util::server::conn::auto::Builder as HyperBuilder;
 use hyper_util::service::TowerToHyperService;
 use std::process::ExitCode;
 use subgrid_core::crypto::MasterKey;
+use subgrid_core::signing::HubSigningKey;
 use subgrid_core::{HubAllocator, Ipv4Cidr};
 use subgrid_store::auth::NewOperator;
 use subgrid_store::{ALL_CAPABILITIES, OperatorLevel, Store, now_unix};
@@ -50,6 +54,9 @@ fn run_self_check(cfg: &AppConfig) -> Result<(), String> {
         HubAllocator::new(subnet, cfg.ipam.reserve_probe_slot).map_err(|e| e.to_string())?;
     if let Some(mk_path) = cfg.server.master_key_file.as_deref() {
         MasterKey::load_file(mk_path, true).map_err(|e| e.to_string())?;
+    }
+    if let Some(sk_path) = cfg.server.signing_key_file.as_deref() {
+        HubSigningKey::load_file(sk_path, true).map_err(|e| e.to_string())?;
     }
     if let (Some(cert), Some(key)) = (&cfg.server.tls_cert, &cfg.server.tls_key) {
         tls::load_tls13_acceptor(cert, key)?;
@@ -169,7 +176,21 @@ async fn run_server(cfg: AppConfig) -> Result<(), String> {
     } else {
         "http"
     };
-    let app = build_router(AppState::new(cfg, store, VERSION));
+    let master_key = match cfg.server.master_key_file.as_deref() {
+        Some(path) => MasterKey::load_file(path, true).map_err(|e| e.to_string())?,
+        None => MasterKey::generate(),
+    };
+    let signing_key = match cfg.server.signing_key_file.as_deref() {
+        Some(path) => HubSigningKey::load_file(path, true).map_err(|e| e.to_string())?,
+        None => HubSigningKey::generate(),
+    };
+    let app = build_router(AppState::with_keys(
+        cfg,
+        store,
+        master_key,
+        signing_key,
+        VERSION,
+    ));
     let listener = TcpListener::bind(bind)
         .await
         .map_err(|e| format!("failed to bind {bind}: {e}"))?;

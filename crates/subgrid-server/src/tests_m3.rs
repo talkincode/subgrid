@@ -1,0 +1,852 @@
+//! End-to-end tests for Subgrid M3 covering all 5 mandatory acceptance dimensions:
+//! 1. RFC 8628 Device Flow zero-paste onboarding (start, poll, approve, deny, expiry, replay, underlay conflict, IP release)
+//! 2. Scoped Pre-Auth Enrollment Tokens (create, scope, max_uses, expiry, revoke, RBAC)
+//! 3. Ed25519-signed config sync (public-key, sync/config, LAN group remote exports, disabled node rejection, tamper & wrong-key rejection)
+//! 4. Bilingual SSR console (/console/onboarding, en / zh-CN, RBAC visibility)
+//! 5. Real subgrid-ctl CLI binary E2E against live loopback subgrid-server (enroll + sync + wrong-key safety)
+
+use crate::config::AppConfig;
+use crate::http::{AppState, SESSION_COOKIE_NAME, build_router};
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use subgrid_core::crypto::MasterKey;
+use subgrid_core::signing::{HubSigningKey, HubVerifyingKey, SignedSyncEnvelope};
+use subgrid_store::auth::NewOperator;
+use subgrid_store::nodes::NodeUpdate;
+use subgrid_store::{ALL_CAPABILITIES, OperatorCapability, OperatorLevel, Store};
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+
+struct TestHarness {
+    app: axum::Router,
+    state: AppState,
+    clock: Arc<AtomicI64>,
+}
+
+fn setup_m3_harness() -> TestHarness {
+    let clock = Arc::new(AtomicI64::new(1_760_000_000));
+    let clock_clone = clock.clone();
+    let cfg = AppConfig::builtin_default();
+    let mut store = Store::open_memory().unwrap();
+    let now = clock.load(Ordering::SeqCst);
+
+    store
+        .ensure_default_hub(
+            &cfg.default_hub.id,
+            &cfg.default_hub.display_name,
+            cfg.default_hub.local_id,
+            &cfg.default_hub.endpoint,
+            cfg.default_hub.listen_port,
+            &cfg.ipam.default_hub_subnet,
+            cfg.ipam.reserve_probe_slot,
+            cfg.default_hub.obfuscate,
+            now,
+        )
+        .unwrap();
+
+    store
+        .create_operator(
+            NewOperator {
+                id: None,
+                username: "admin".to_owned(),
+                display_name: "Admin".to_owned(),
+                password: "synthetic-admin-pass-1".to_owned(),
+                access_level: OperatorLevel::Admin,
+                capabilities: ALL_CAPABILITIES,
+                passkey_required: false,
+                must_change_password: false,
+            },
+            now,
+        )
+        .unwrap();
+
+    store
+        .create_operator(
+            NewOperator {
+                id: None,
+                username: "onboarder".to_owned(),
+                display_name: "Onboarding Op".to_owned(),
+                password: "synthetic-onboard-pass-1".to_owned(),
+                access_level: OperatorLevel::Operator,
+                capabilities: (OperatorCapability::Diagnostics as u32)
+                    | (OperatorCapability::Onboarding as u32),
+                passkey_required: false,
+                must_change_password: false,
+            },
+            now,
+        )
+        .unwrap();
+
+    store
+        .create_operator(
+            NewOperator {
+                id: None,
+                username: "viewer".to_owned(),
+                display_name: "Viewer".to_owned(),
+                password: "synthetic-viewer-pass-1".to_owned(),
+                access_level: OperatorLevel::Viewer,
+                capabilities: (OperatorCapability::Diagnostics as u32)
+                    | (OperatorCapability::Audit as u32),
+                passkey_required: false,
+                must_change_password: false,
+            },
+            now,
+        )
+        .unwrap();
+
+    let state = AppState {
+        cfg,
+        store: Arc::new(Mutex::new(store)),
+        master_key: MasterKey::generate(),
+        signing_key: HubSigningKey::generate(),
+        version: "0.1.0-test",
+        clock: Arc::new(move || clock_clone.load(Ordering::SeqCst)),
+    };
+    let app = build_router(state.clone());
+    TestHarness { app, state, clock }
+}
+
+async fn send_req(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    cookie: Option<&str>,
+    csrf: Option<&str>,
+    bearer: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(c) = cookie {
+        builder = builder.header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={c}"));
+    }
+    if let Some(t) = csrf {
+        builder = builder.header("x-csrf-token", t);
+    }
+    if let Some(b) = bearer {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {b}"));
+    }
+    let req = if let Some(json_body) = body {
+        builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json_body.to_string()))
+            .unwrap()
+    } else {
+        builder.body(Body::empty()).unwrap()
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+async fn login_as(app: &axum::Router, username: &str, password: &str) -> (String, String) {
+    let (status, headers, body) = send_req(
+        app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        None,
+        None,
+        Some(json!({ "username": username, "password": password })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login failed: {body}");
+    let cookie_hdr = headers
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let token = cookie_hdr
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix(&format!("{SESSION_COOKIE_NAME}="))
+        .unwrap()
+        .to_owned();
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    let csrf = parsed["csrf_token"].as_str().unwrap().to_owned();
+    (token, csrf)
+}
+
+#[tokio::test]
+async fn m3_device_flow_e2e_approve_deny_expiry_replay_underlay_and_rbac() {
+    let h = setup_m3_harness();
+    let (onb_cookie, onb_csrf) = login_as(&h.app, "onboarder", "synthetic-onboard-pass-1").await;
+    let (view_cookie, view_csrf) = login_as(&h.app, "viewer", "synthetic-viewer-pass-1").await;
+
+    // Fetch Hub Ed25519 public key.
+    let (st, _, pk_body) = send_req(
+        &h.app,
+        Method::GET,
+        "/api/v1/sync/public-key",
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pk_json: Value = serde_json::from_str(&pk_body).unwrap();
+    let pinned_vk = HubVerifyingKey::from_hex(pk_json["public_key"].as_str().unwrap()).unwrap();
+
+    // 1. Conflicting underlay subnet overlapping hub management subnet (10.70.0.0/24) is rejected.
+    let (st, _, err_body) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/device-flow/start",
+        None,
+        None,
+        None,
+        Some(json!({
+            "requested_name": "bad-underlay",
+            "underlay_subnets": ["10.70.0.0/24"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400: {err_body}");
+
+    // 2. Start Device Flow request #1 -> reserves 10.70.0.3/32.
+    let (st, _, start1_body) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/device-flow/start",
+        None,
+        None,
+        None,
+        Some(json!({
+            "requested_name": "field-laptop",
+            "node_type": "general_host",
+            "underlay_subnets": ["192.168.88.0/24"],
+            "ttl_secs": 120
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{start1_body}");
+    let s1: Value = serde_json::from_str(&start1_body).unwrap();
+    let dc1 = s1["device_code"].as_str().unwrap().to_owned();
+    let uc1 = s1["user_code"].as_str().unwrap().to_owned();
+    assert_eq!(s1["reserved_overlay_ip"].as_str(), Some("10.70.0.3/32"));
+
+    // Poll while pending -> 400 authorization_pending.
+    let (st, _, poll_pend) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/device-flow/poll",
+        None,
+        None,
+        None,
+        Some(json!({ "device_code": dc1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let pend_json: Value = serde_json::from_str(&poll_pend).unwrap();
+    assert_eq!(pend_json["code"].as_str(), Some("authorization_pending"));
+
+    // 3. Viewer cannot list or approve Device Flow requests (403).
+    let (st, _, _) = send_req(
+        &h.app,
+        Method::GET,
+        "/api/v1/device-flow/requests",
+        Some(&view_cookie),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _) = send_req(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/device-flow/requests/{uc1}/approve"),
+        Some(&view_cookie),
+        Some(&view_csrf),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 4. Onboarding operator denies request #1 -> releases 10.70.0.3/32 immediately!
+    let (st, _, deny_body) = send_req(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/device-flow/requests/{uc1}/deny"),
+        Some(&onb_cookie),
+        Some(&onb_csrf),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{deny_body}");
+
+    let (st, _, poll_denied) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/device-flow/poll",
+        None,
+        None,
+        None,
+        Some(json!({ "device_code": dc1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(poll_denied.contains("access_denied"));
+
+    // 5. Start request #2 -> reuses released 10.70.0.3/32!
+    let (st, _, start2_body) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/device-flow/start",
+        None,
+        None,
+        None,
+        Some(json!({
+            "requested_name": "field-edge",
+            "node_type": "edge_node",
+            "exported_subnets": ["192.168.90.0/24"],
+            "ttl_secs": 300
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{start2_body}");
+    let s2: Value = serde_json::from_str(&start2_body).unwrap();
+    let dc2 = s2["device_code"].as_str().unwrap().to_owned();
+    let uc2 = s2["user_code"].as_str().unwrap().to_owned();
+    assert_eq!(s2["reserved_overlay_ip"].as_str(), Some("10.70.0.3/32"));
+
+    // Approve #2 as onboarding operator.
+    let (st, _, app_body) = send_req(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/device-flow/requests/{uc2}/approve"),
+        Some(&onb_cookie),
+        Some(&onb_csrf),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{app_body}");
+
+    // Poll #2 -> receives signed config.json + sync_token with Cache-Control: no-store.
+    let (st, headers, poll_ok) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/device-flow/poll",
+        None,
+        None,
+        None,
+        Some(json!({ "device_code": dc2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{poll_ok}");
+    assert!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("no-store")
+    );
+    let ok_json: Value = serde_json::from_str(&poll_ok).unwrap();
+    let env: SignedSyncEnvelope = serde_json::from_value(ok_json["signed_config"].clone()).unwrap();
+    pinned_vk
+        .verify_sync_envelope(&env, Some(h.clock.load(Ordering::SeqCst)))
+        .expect("Ed25519 signature must verify");
+    assert_eq!(env.node_name, "field-edge");
+    assert_eq!(env.config.local_tun_ip.as_deref(), Some("10.70.0.3/32"));
+
+    // Second poll (replay) -> 410 Gone!
+    let (st, _, _) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/device-flow/poll",
+        None,
+        None,
+        None,
+        Some(json!({ "device_code": dc2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::GONE);
+
+    // 6. Expiry test: start request #3 (reserves 10.70.0.4/32), advance clock past TTL -> cannot approve or poll & IP released.
+    let (st, _, start3_body) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/device-flow/start",
+        None,
+        None,
+        None,
+        Some(json!({ "requested_name": "expiring-node", "ttl_secs": 60 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let s3: Value = serde_json::from_str(&start3_body).unwrap();
+    let dc3 = s3["device_code"].as_str().unwrap().to_owned();
+    let uc3 = s3["user_code"].as_str().unwrap().to_owned();
+    assert_eq!(s3["reserved_overlay_ip"].as_str(), Some("10.70.0.4/32"));
+
+    h.clock.fetch_add(120, Ordering::SeqCst);
+
+    let (st, _, poll_exp) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/device-flow/poll",
+        None,
+        None,
+        None,
+        Some(json!({ "device_code": dc3 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert!(poll_exp.contains("expired_token"));
+
+    let (st, _, _) = send_req(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/device-flow/requests/{uc3}/approve"),
+        Some(&onb_cookie),
+        Some(&onb_csrf),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Request #4 reuses the expired request's released 10.70.0.4/32!
+    let (st, _, start4_body) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/device-flow/start",
+        None,
+        None,
+        None,
+        Some(json!({ "requested_name": "reused-slot-node", "ttl_secs": 300 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let s4: Value = serde_json::from_str(&start4_body).unwrap();
+    assert_eq!(s4["reserved_overlay_ip"].as_str(), Some("10.70.0.4/32"));
+}
+
+#[tokio::test]
+async fn m3_preauth_token_and_signed_sync_e2e_with_roles_and_disabled_node() {
+    let h = setup_m3_harness();
+    let (onb_cookie, onb_csrf) = login_as(&h.app, "onboarder", "synthetic-onboard-pass-1").await;
+    let (view_cookie, view_csrf) = login_as(&h.app, "viewer", "synthetic-viewer-pass-1").await;
+
+    let (_, _, pk_body) = send_req(
+        &h.app,
+        Method::GET,
+        "/api/v1/sync/public-key",
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let pk_json: Value = serde_json::from_str(&pk_body).unwrap();
+    let pinned_vk = HubVerifyingKey::from_hex(pk_json["public_key"].as_str().unwrap()).unwrap();
+
+    // Viewer cannot create enrollment tokens (403).
+    let (st, _, _) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/enrollment-tokens",
+        Some(&view_cookie),
+        Some(&view_csrf),
+        None,
+        Some(json!({ "node_type": "edge_node", "max_uses": 2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Onboarding operator creates scoped Pre-Auth token (edge_node, max_uses=2).
+    let (st, headers, tok_body) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/enrollment-tokens",
+        Some(&onb_cookie),
+        Some(&onb_csrf),
+        None,
+        Some(json!({
+            "node_type": "edge_node",
+            "max_uses": 2,
+            "ttl_secs": 3600,
+            "description": "Edge fleet batch"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{tok_body}");
+    assert!(
+        headers
+            .get(header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("no-store")
+    );
+    let tok_json: Value = serde_json::from_str(&tok_body).unwrap();
+    let raw_token = tok_json["token"].as_str().unwrap().to_owned();
+    let tok_id = tok_json["record"]["id"].as_str().unwrap().to_owned();
+
+    // Out-of-scope node_type rejected (403) without consuming a use.
+    let (st, _, _) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/enroll",
+        None,
+        None,
+        Some(&raw_token),
+        Some(json!({ "name": "wrong-scope", "node_type": "general_host" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Valid enrollment #1 succeeds & returns Ed25519 signed config + sync token.
+    let (st, _, enr1_body) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/enroll",
+        None,
+        None,
+        Some(&raw_token),
+        Some(json!({
+            "name": "edge-alpha",
+            "node_type": "edge_node",
+            "exported_subnets": ["192.168.71.0/24"],
+            "underlay_subnets": ["172.16.71.0/24"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{enr1_body}");
+    let enr1: Value = serde_json::from_str(&enr1_body).unwrap();
+    let node1_id = enr1["node"]["id"].as_str().unwrap().to_owned();
+    let sync_token1 = enr1["sync_token"].as_str().unwrap().to_owned();
+    let env1: SignedSyncEnvelope = serde_json::from_value(enr1["signed_config"].clone()).unwrap();
+    pinned_vk
+        .verify_sync_envelope(&env1, Some(h.clock.load(Ordering::SeqCst)))
+        .unwrap();
+
+    // Valid enrollment #2 succeeds -> exhausts max_uses=2.
+    let (st, _, _) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/enroll",
+        None,
+        None,
+        Some(&raw_token),
+        Some(json!({ "name": "edge-beta" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Enrollment #3 rejected as exhausted (403).
+    let (st, _, exh_body) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/enroll",
+        None,
+        None,
+        Some(&raw_token),
+        Some(json!({ "name": "edge-gamma" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(exh_body.contains("token_exhausted"));
+
+    // Viewer cannot revoke token (403); onboarding operator can revoke.
+    let (st, _, _) = send_req(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/enrollment-tokens/{tok_id}/revoke"),
+        Some(&view_cookie),
+        Some(&view_csrf),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _, _) = send_req(
+        &h.app,
+        Method::POST,
+        &format!("/api/v1/enrollment-tokens/{tok_id}/revoke"),
+        Some(&onb_cookie),
+        Some(&onb_csrf),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Signed config sync works with valid sync_token.
+    let (st, _, sync_body) = send_req(
+        &h.app,
+        Method::GET,
+        "/api/v1/sync/config",
+        None,
+        None,
+        Some(&sync_token1),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sync_body}");
+    let synced_env: SignedSyncEnvelope = serde_json::from_str(&sync_body).unwrap();
+    pinned_vk
+        .verify_sync_envelope(&synced_env, Some(h.clock.load(Ordering::SeqCst)))
+        .unwrap();
+
+    // Tampered envelope or wrong public key is strictly rejected.
+    let mut tampered = synced_env.clone();
+    tampered.config.local_tun_mtu = 1200;
+    assert!(pinned_vk.verify_sync_envelope(&tampered, None).is_err());
+    let wrong_vk = HubSigningKey::generate().verifying_key();
+    assert!(wrong_vk.verify_sync_envelope(&synced_env, None).is_err());
+
+    // Disabling/suspending the node immediately blocks /api/v1/sync/config (403 node_disabled).
+    {
+        let mut store = h.state.store.lock().unwrap();
+        store
+            .update_node(
+                &node1_id,
+                NodeUpdate {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+                h.clock.load(Ordering::SeqCst),
+            )
+            .unwrap();
+    }
+    let (st, _, dis_body) = send_req(
+        &h.app,
+        Method::GET,
+        "/api/v1/sync/config",
+        None,
+        None,
+        Some(&sync_token1),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert!(dis_body.contains("node_disabled"));
+
+    // Bilingual SSR console /console/onboarding renders cleanly for en & zh-CN and enforces RBAC UI visibility.
+    let (st, _, _) = send_req(
+        &h.app,
+        Method::GET,
+        "/console/onboarding",
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::SEE_OTHER);
+
+    let (st, _, en_html) = send_req(
+        &h.app,
+        Method::GET,
+        "/console/onboarding?lang=en",
+        Some(&onb_cookie),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(en_html.contains("Device Flow Requests (RFC 8628)"));
+    assert!(en_html.contains("data-create-enrtok-form"));
+    assert!(en_html.contains(&pinned_vk.to_hex()));
+
+    let (st, _, zh_viewer_html) = send_req(
+        &h.app,
+        Method::GET,
+        "/console/onboarding?lang=zh-CN",
+        Some(&view_cookie),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(zh_viewer_html.contains("节点接入与签名同步"));
+    assert!(!zh_viewer_html.contains("data-create-enrtok-form"));
+}
+
+#[tokio::test]
+async fn m3_subgrid_ctl_binary_e2e_enroll_and_signed_sync() {
+    // Build/locate the subgrid-ctl binary in the same target directory as subgrid-server test binary.
+    let exe = std::env::current_exe().unwrap();
+    let target_debug_dir = exe.parent().unwrap().parent().unwrap();
+    let ctl_bin = target_debug_dir.join("subgrid-ctl");
+    if !ctl_bin.exists() {
+        // Ensure binary is built if only subgrid-server tests were invoked directly.
+        let status = Command::new("cargo")
+            .args(["build", "-p", "subgrid-ctl"])
+            .status()
+            .expect("cargo build subgrid-ctl");
+        assert!(status.success());
+    }
+
+    // Start a real loopback HTTP server with wall-clock time so subgrid-ctl's now_unix() matches.
+    let cfg = AppConfig::builtin_default();
+    let mut store = Store::open_memory().unwrap();
+    let now = subgrid_store::now_unix();
+    store
+        .ensure_default_hub(
+            &cfg.default_hub.id,
+            &cfg.default_hub.display_name,
+            cfg.default_hub.local_id,
+            &cfg.default_hub.endpoint,
+            cfg.default_hub.listen_port,
+            &cfg.ipam.default_hub_subnet,
+            cfg.ipam.reserve_probe_slot,
+            cfg.default_hub.obfuscate,
+            now,
+        )
+        .unwrap();
+    let (_tok, raw_token) = store
+        .create_enrollment_token(
+            subgrid_store::onboarding::NewEnrollmentToken {
+                hub_id: cfg.default_hub.id.clone(),
+                node_type: subgrid_core::NodeType::EdgeNode,
+                lan_group_id: None,
+                description: "cli-e2e".to_owned(),
+                max_uses: 2,
+                ttl_secs: Some(3600),
+                created_by: "test".to_owned(),
+            },
+            now,
+        )
+        .unwrap();
+
+    let state = AppState::with_keys(
+        cfg,
+        store,
+        MasterKey::generate(),
+        HubSigningKey::generate(),
+        "0.1.0-test",
+    );
+    let hub_pubkey = state.signing_key.public_key_hex();
+    let app = build_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_url = format!("http://{addr}");
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp_dir: PathBuf =
+        std::env::temp_dir().join(format!("subgrid-m3-cli-e2e-{}-{}", std::process::id(), now));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let cfg_path = tmp_dir.join("config.json");
+    let state_path = tmp_dir.join("ctl.state.json");
+
+    // 1. Run real `subgrid-ctl enroll --token ...`
+    let enroll_out = tokio::task::spawn_blocking({
+        let ctl_bin = ctl_bin.clone();
+        let server_url = server_url.clone();
+        let raw_token = raw_token.clone();
+        let hub_pubkey = hub_pubkey.clone();
+        let cfg_path = cfg_path.clone();
+        let state_path = state_path.clone();
+        move || {
+            Command::new(&ctl_bin)
+                .args([
+                    "enroll",
+                    "--server",
+                    &server_url,
+                    "--name",
+                    "cli-edge-01",
+                    "--node-type",
+                    "edge_node",
+                    "--export",
+                    "192.168.120.0/24",
+                    "--token",
+                    &raw_token,
+                    "--hub-pubkey",
+                    &hub_pubkey,
+                    "--config",
+                    cfg_path.to_str().unwrap(),
+                    "--state",
+                    state_path.to_str().unwrap(),
+                ])
+                .output()
+                .expect("run subgrid-ctl enroll")
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        enroll_out.status.success(),
+        "subgrid-ctl enroll failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&enroll_out.stdout),
+        String::from_utf8_lossy(&enroll_out.stderr)
+    );
+    assert!(cfg_path.exists());
+    assert!(state_path.exists());
+    let enrolled_cfg_bytes = fs::read(&cfg_path).unwrap();
+    let enrolled_cfg_str = String::from_utf8_lossy(&enrolled_cfg_bytes);
+    assert!(enrolled_cfg_str.contains("10.70.0.3/32"));
+    assert!(enrolled_cfg_str.contains("192.168.120.0/24"));
+
+    // 2. Run real `subgrid-ctl sync --state ...` -> succeeds with verified Ed25519 signature.
+    let sync_ok = tokio::task::spawn_blocking({
+        let ctl_bin = ctl_bin.clone();
+        let state_path = state_path.clone();
+        move || {
+            Command::new(&ctl_bin)
+                .args(["sync", "--state", state_path.to_str().unwrap()])
+                .output()
+                .expect("run subgrid-ctl sync")
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        sync_ok.status.success(),
+        "subgrid-ctl sync failed: {}",
+        String::from_utf8_lossy(&sync_ok.stderr)
+    );
+
+    // 3. Run real `subgrid-ctl sync` with a WRONG pinned --hub-pubkey -> fails cleanly & leaves config.json untouched!
+    let wrong_pubkey = HubSigningKey::generate().public_key_hex();
+    let sync_bad = tokio::task::spawn_blocking({
+        let ctl_bin = ctl_bin.clone();
+        let state_path = state_path.clone();
+        move || {
+            Command::new(&ctl_bin)
+                .args([
+                    "sync",
+                    "--state",
+                    state_path.to_str().unwrap(),
+                    "--hub-pubkey",
+                    &wrong_pubkey,
+                ])
+                .output()
+                .expect("run subgrid-ctl sync with wrong key")
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!sync_bad.status.success());
+    assert_eq!(fs::read(&cfg_path).unwrap(), enrolled_cfg_bytes);
+
+    srv_handle.abort();
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

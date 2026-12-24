@@ -16,7 +16,7 @@ use subgrid_core::{
 pub const DEFAULT_BUNDLE_TTL_SECS: i64 = 3600;
 pub const DEFAULT_IP_QUARANTINE_SECS: i64 = 300;
 
-fn random_id(prefix: &str) -> String {
+pub(crate) fn random_id(prefix: &str) -> String {
     let mut bytes = [0u8; 12];
     OsRng.fill_bytes(&mut bytes);
     format!("{prefix}_{}", encode_hex(&bytes))
@@ -167,7 +167,7 @@ pub struct OfflineBundleRecord {
     pub created_at: i64,
 }
 
-fn validate_display_name(display_name: &str) -> Result<String, StoreError> {
+pub(crate) fn validate_display_name(display_name: &str) -> Result<String, StoreError> {
     let trimmed = display_name.trim();
     if trimmed.is_empty() || trimmed.len() > 128 {
         return Err(StoreError::InvalidInput(
@@ -177,7 +177,7 @@ fn validate_display_name(display_name: &str) -> Result<String, StoreError> {
     Ok(trimmed.to_owned())
 }
 
-fn validate_mtu(mtu: u16) -> Result<u16, StoreError> {
+pub(crate) fn validate_mtu(mtu: u16) -> Result<u16, StoreError> {
     if !(576..=1452).contains(&mtu) {
         return Err(StoreError::InvalidInput(
             "mtu must be between 576 and 1452".to_owned(),
@@ -186,7 +186,7 @@ fn validate_mtu(mtu: u16) -> Result<u16, StoreError> {
     Ok(mtu)
 }
 
-fn map_constraint_err(err: rusqlite::Error) -> StoreError {
+pub(crate) fn map_constraint_err(err: rusqlite::Error) -> StoreError {
     if let rusqlite::Error::SqliteFailure(inner, Some(ref msg)) = err
         && inner.code == rusqlite::ErrorCode::ConstraintViolation
     {
@@ -225,6 +225,36 @@ impl Store {
             .ok_or(StoreError::NotFound)
     }
 
+    pub(crate) fn get_hub_tx(
+        tx: &rusqlite::Transaction<'_>,
+        hub_id: &str,
+    ) -> Result<HubRecord, StoreError> {
+        tx.query_row(
+            "SELECT id, display_name, is_default, cluster_role, local_id, endpoint, listen_port,
+                    management_subnet, reserve_probe, obfuscate, config_revision, created_at
+             FROM hubs WHERE id = ?1",
+            params![hub_id],
+            |row| {
+                Ok(HubRecord {
+                    id: row.get(0)?,
+                    display_name: row.get(1)?,
+                    is_default: row.get::<_, i64>(2)? != 0,
+                    cluster_role: row.get(3)?,
+                    local_id: u16::try_from(row.get::<_, i64>(4)?).unwrap_or(1),
+                    endpoint: row.get(5)?,
+                    listen_port: u16::try_from(row.get::<_, i64>(6)?).unwrap_or(18020),
+                    management_subnet: row.get(7)?,
+                    reserve_probe: row.get::<_, i64>(8)? != 0,
+                    obfuscate: row.get::<_, i64>(9)? != 0,
+                    config_revision: row.get(10)?,
+                    created_at: row.get(11)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or(StoreError::NotFound)
+    }
+
     pub fn set_hub_config_revision(&self, hub_id: &str, revision: i64) -> Result<(), StoreError> {
         let changed = self.conn.execute(
             "UPDATE hubs SET config_revision = ?1 WHERE id = ?2",
@@ -245,7 +275,7 @@ impl Store {
         Ok(())
     }
 
-    fn load_exports_map(
+    pub(crate) fn load_exports_map_tx(
         tx: &rusqlite::Connection,
         hub_id: &str,
     ) -> Result<BTreeMap<String, Vec<String>>, StoreError> {
@@ -328,7 +358,7 @@ impl Store {
         let tx = self.conn.transaction()?;
 
         // Validate exports against management subnet and all existing hub exports.
-        let mut all_exports = Self::load_exports_map(&tx, &hub.id)?;
+        let mut all_exports = Self::load_exports_map_tx(&tx, &hub.id)?;
         let node_id = random_id("node");
         if !req.exports.is_empty() {
             all_exports.insert(node_id.clone(), req.exports.clone());
@@ -351,6 +381,19 @@ impl Store {
         {
             let mut stmt = tx.prepare(
                 "SELECT peer_id FROM ip_quarantine WHERE hub_id = ?1 AND release_after > ?2",
+            )?;
+            let ids = stmt.query_map(params![&hub.id, now], |r| r.get::<_, i64>(0))?;
+            for id in ids {
+                if let Ok(pid) = u16::try_from(id?) {
+                    alloc.mark_used(pid);
+                }
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "SELECT reserved_peer_id FROM device_flow_requests
+                 WHERE hub_id = ?1 AND state = 'pending' AND expires_at > ?2
+                   AND reserved_peer_id IS NOT NULL",
             )?;
             let ids = stmt.query_map(params![&hub.id, now], |r| r.get::<_, i64>(0))?;
             for id in ids {
@@ -561,7 +604,7 @@ impl Store {
 
         let tx = self.conn.transaction()?;
         if let Some(ref new_exports) = update.exports {
-            let mut all_exports = Self::load_exports_map(&tx, &hub.id)?;
+            let mut all_exports = Self::load_exports_map_tx(&tx, &hub.id)?;
             if new_exports.is_empty() {
                 all_exports.remove(node_id);
             } else {

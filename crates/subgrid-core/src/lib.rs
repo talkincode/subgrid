@@ -2,6 +2,7 @@
 //! authoritative IPAM allocation, node taxonomy, and Subnetra config generation.
 
 pub mod crypto;
+pub mod signing;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -286,6 +287,42 @@ impl HubAllocator {
             0
         }
     }
+}
+
+/// Validates host underlay subnets against the hub management subnet and existing
+/// hub exports. Any malformed CIDR or overlap with the overlay management subnet
+/// or exported LAN routes is rejected to prevent routing blackholes.
+pub fn validate_underlays(
+    management_subnet: Ipv4Cidr,
+    existing_exports: &[Ipv4Cidr],
+    raw_underlays: &[String],
+) -> Result<Vec<Ipv4Cidr>, CoreError> {
+    let mut parsed = Vec::with_capacity(raw_underlays.len());
+    for raw in raw_underlays {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cidr = Ipv4Cidr::parse_canonical(trimmed)?;
+        if cidr.overlaps(management_subnet) {
+            return Err(CoreError::SubnetOverlap {
+                a: cidr.to_string(),
+                b: management_subnet.to_string(),
+            });
+        }
+        for existing in existing_exports {
+            if cidr.overlaps(*existing) {
+                return Err(CoreError::SubnetOverlap {
+                    a: cidr.to_string(),
+                    b: existing.to_string(),
+                });
+            }
+        }
+        if !parsed.contains(&cidr) {
+            parsed.push(cidr);
+        }
+    }
+    Ok(parsed)
 }
 
 /// Validates exported LAN prefixes against management subnet, underlay prefixes,

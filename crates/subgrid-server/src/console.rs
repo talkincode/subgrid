@@ -7,6 +7,7 @@ use subgrid_store::auth::{AuditEvent, OperatorRecord, PasskeyRecord};
 use subgrid_store::nodes::{
     HubRecord, LanGroupRecord, NodeRecord, OfflineBundleRecord, ReloadSnapshotRecord,
 };
+use subgrid_store::onboarding::{DeviceFlowRequestRecord, EnrollmentTokenRecord};
 use subgrid_store::{DashboardSummary, OperatorCapability, OperatorLevel};
 
 pub const CSS: &str = include_str!("../assets/console/console.css");
@@ -80,27 +81,29 @@ fn render_shell(
         .map(|t| format!(r#"<meta name="subgrid-csrf" content="{}">"#, escape_html(t)))
         .unwrap_or_default();
 
-    let (nav_overview, nav_nodes, nav_hub, nav_ops, nav_audit, btn_theme, btn_logout) = match locale
-    {
-        Locale::En => (
-            "Overview",
-            "Nodes & LANs",
-            "Hub & Reload",
-            "Operators & Passkeys",
-            "Audit Trail",
-            "Theme",
-            "Sign out",
-        ),
-        Locale::ZhCn => (
-            "总览",
-            "节点与局域网组",
-            "Hub 与热重载",
-            "操作员与通行密钥",
-            "审计日志",
-            "主题",
-            "退出登录",
-        ),
-    };
+    let (nav_overview, nav_nodes, nav_hub, nav_onboard, nav_ops, nav_audit, btn_theme, btn_logout) =
+        match locale {
+            Locale::En => (
+                "Overview",
+                "Nodes & LANs",
+                "Hub & Reload",
+                "Onboarding",
+                "Operators & Passkeys",
+                "Audit Trail",
+                "Theme",
+                "Sign out",
+            ),
+            Locale::ZhCn => (
+                "总览",
+                "节点与局域网组",
+                "Hub 与热重载",
+                "接入管理",
+                "操作员与通行密钥",
+                "审计日志",
+                "主题",
+                "退出登录",
+            ),
+        };
 
     let nav_html = if let Some(op) = operator {
         let audit_link = if op.access().allows(OperatorCapability::Audit) {
@@ -120,6 +123,7 @@ fn render_shell(
               <a href="/console/?lang={lang}" class="sg-nav-link{ov_act}">{nav_overview}</a>
               <a href="/console/nodes?lang={lang}" class="sg-nav-link{nd_act}">{nav_nodes}</a>
               <a href="/console/hub?lang={lang}" class="sg-nav-link{hb_act}">{nav_hub}</a>
+              <a href="/console/onboarding?lang={lang}" class="sg-nav-link{ob_act}">{nav_onboard}</a>
               <a href="/console/operators?lang={lang}" class="sg-nav-link{op_act}">{nav_ops}</a>
               {audit_link}
             </nav>"#,
@@ -134,6 +138,11 @@ fn render_shell(
                 ""
             },
             hb_act = if active_nav == "hub" {
+                " is-active"
+            } else {
+                ""
+            },
+            ob_act = if active_nav == "onboarding" {
                 " is-active"
             } else {
                 ""
@@ -960,6 +969,238 @@ pub fn render_hub(
         version,
         "hub",
         Some(current),
+        Some(csrf_token),
+        &body,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_onboarding(
+    locale: Locale,
+    operator: &OperatorRecord,
+    csrf_token: &str,
+    requests: &[DeviceFlowRequestRecord],
+    tokens: &[EnrollmentTokenRecord],
+    lan_groups: &[LanGroupRecord],
+    signing_key_id: &str,
+    signing_public_key: &str,
+    version: &str,
+) -> String {
+    let can_onboard = operator.access().allows(OperatorCapability::Onboarding);
+    let (
+        title,
+        df_heading,
+        df_empty,
+        tok_heading,
+        tok_empty,
+        key_heading,
+        approve_lbl,
+        deny_lbl,
+        revoke_lbl,
+        create_tok_lbl,
+        ro_notice,
+    ) = match locale {
+        Locale::En => (
+            "Onboarding & Signed Sync",
+            "Device Flow Requests (RFC 8628)",
+            "No Device Flow requests yet.",
+            "Scoped Pre-Auth Enrollment Tokens",
+            "No enrollment tokens issued yet.",
+            "Hub Ed25519 Config Signing Key",
+            "Approve",
+            "Deny",
+            "Revoke",
+            "Issue Pre-Auth Token",
+            "Read-only view (Onboarding capability required to approve requests or manage tokens).",
+        ),
+        Locale::ZhCn => (
+            "节点接入与签名同步",
+            "Device Flow 零粘贴接入请求（RFC 8628）",
+            "暂无 Device Flow 接入请求。",
+            "作用域预授权令牌（Pre-Auth Tokens）",
+            "尚未签发预授权令牌。",
+            "Hub Ed25519 配置签名公钥",
+            "批准",
+            "拒绝",
+            "吊销",
+            "签发预授权令牌",
+            "只读视图（需要 Onboarding 权限才能审批请求或管理令牌）。",
+        ),
+    };
+
+    let df_rows = if requests.is_empty() {
+        format!(r#"<tr><td colspan="7" class="sg-muted">{df_empty}</td></tr>"#)
+    } else {
+        requests
+            .iter()
+            .map(|r| {
+                let actions = if can_onboard && r.state == "pending" {
+                    format!(
+                        r#"<button type="button" class="sg-btn sg-btn-sm" data-df-approve="{code}">{approve_lbl}</button>
+                           <button type="button" class="sg-btn sg-btn-sm" data-df-deny="{code}">{deny_lbl}</button>"#,
+                        code = escape_html(&r.user_code)
+                    )
+                } else {
+                    "—".to_owned()
+                };
+                format!(
+                    r#"<tr>
+                        <td><code>{}</code></td>
+                        <td>{}</td>
+                        <td>{}</td>
+                        <td><code>{}</code></td>
+                        <td><code>{}</code></td>
+                        <td>{}</td>
+                        <td>{actions}</td>
+                    </tr>"#,
+                    escape_html(&r.user_code),
+                    escape_html(&r.requested_name),
+                    escape_html(r.node_type.as_str()),
+                    escape_html(r.reserved_overlay_ip.as_deref().unwrap_or("-")),
+                    escape_html(&r.underlay_subnets.join(", ")),
+                    escape_html(&r.state),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("
+")
+    };
+
+    let group_options = lan_groups
+        .iter()
+        .map(|g| {
+            format!(
+                r#"<option value="{}">{}</option>"#,
+                escape_html(&g.id),
+                escape_html(&g.name)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+
+    let create_tok_form = if can_onboard {
+        format!(
+            r#"<form class="sg-form-inline" data-create-enrtok-form>
+                <select name="node_type" class="sg-input">
+                    <option value="general_host">general_host</option>
+                    <option value="network_device">network_device</option>
+                    <option value="edge_node">edge_node</option>
+                </select>
+                <input name="max_uses" type="number" min="1" max="10000" value="1" class="sg-input" placeholder="max_uses" required>
+                <input name="ttl_secs" type="number" min="60" max="2592000" value="86400" class="sg-input" placeholder="TTL (s)" required>
+                <select name="lan_group_id" class="sg-input">
+                    <option value="">(no LAN group scope)</option>
+                    {group_options}
+                </select>
+                <input name="description" type="text" maxlength="256" class="sg-input" placeholder="Description">
+                <button type="submit" class="sg-btn">{create_tok_lbl}</button>
+            </form>
+            <p class="sg-muted" data-enrtok-status></p>"#
+        )
+    } else {
+        format!(r#"<p class="sg-muted">{ro_notice}</p>"#)
+    };
+
+    let tok_rows = if tokens.is_empty() {
+        format!(r#"<tr><td colspan="7" class="sg-muted">{tok_empty}</td></tr>"#)
+    } else {
+        tokens
+            .iter()
+            .map(|t| {
+                let status = if t.revoked_at.is_some() {
+                    "revoked"
+                } else if t.used_count >= t.max_uses {
+                    "exhausted"
+                } else {
+                    "active"
+                };
+                let revoke_btn = if can_onboard && t.revoked_at.is_none() {
+                    format!(
+                        r#"<button type="button" class="sg-btn sg-btn-sm" data-revoke-enrtok="{}">{revoke_lbl}</button>"#,
+                        escape_html(&t.id)
+                    )
+                } else {
+                    "—".to_owned()
+                };
+                format!(
+                    r#"<tr>
+                        <td><code>{}</code></td>
+                        <td>{}</td>
+                        <td><code>{}</code></td>
+                        <td>{}/{}</td>
+                        <td>{}</td>
+                        <td>{}</td>
+                        <td>{revoke_btn}</td>
+                    </tr>"#,
+                    escape_html(&t.id),
+                    escape_html(t.node_type.as_str()),
+                    escape_html(t.lan_group_id.as_deref().unwrap_or("-")),
+                    t.used_count,
+                    t.max_uses,
+                    escape_html(&t.description),
+                    escape_html(status),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("
+")
+    };
+
+    let body = format!(
+        r#"<section class="sg-card">
+            <h2>{df_heading}</h2>
+            <p class="sg-muted" data-df-status></p>
+            <table class="sg-table">
+                <thead>
+                    <tr>
+                        <th>Code</th>
+                        <th>Node</th>
+                        <th>Type</th>
+                        <th>Reserved IP</th>
+                        <th>Underlay</th>
+                        <th>State</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody>{df_rows}</tbody>
+            </table>
+        </section>
+        <section class="sg-card">
+            <h2>{tok_heading}</h2>
+            {create_tok_form}
+            <table class="sg-table">
+                <thead>
+                    <tr>
+                        <th>ID</th>
+                        <th>Scope</th>
+                        <th>LAN Group</th>
+                        <th>Uses</th>
+                        <th>Description</th>
+                        <th>Status</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
+                <tbody>{tok_rows}</tbody>
+            </table>
+        </section>
+        <section class="sg-card">
+            <h2>{key_heading}</h2>
+            <p>Key ID: <code>{}</code></p>
+            <p>Public Key (Ed25519): <code>{}</code></p>
+        </section>"#,
+        escape_html(signing_key_id),
+        escape_html(signing_public_key),
+    );
+
+    render_shell(
+        title,
+        locale,
+        version,
+        "onboarding",
+        Some(operator),
         Some(csrf_token),
         &body,
     )

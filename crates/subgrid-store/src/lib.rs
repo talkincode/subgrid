@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod nodes;
+pub mod onboarding;
 
 use rusqlite::{Connection, Result as SqlResult, params};
 use serde::{Deserialize, Serialize};
@@ -13,7 +14,9 @@ pub const INITIAL_SCHEMA: &str = include_str!("../migrations/001_initial.sql");
 pub const M1_AUTH_SCHEMA: &str = include_str!("../migrations/002_m1_auth.sql");
 pub const M2_NODES_RELOAD_BUNDLES_SCHEMA: &str =
     include_str!("../migrations/003_m2_nodes_reload_bundles.sql");
-pub const LATEST_SCHEMA_VERSION: i64 = 3;
+pub const M3_ONBOARDING_SYNC_SCHEMA: &str =
+    include_str!("../migrations/004_m3_onboarding_sync.sql");
+pub const LATEST_SCHEMA_VERSION: i64 = 4;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -34,6 +37,16 @@ pub enum StoreError {
     Conflict(String),
     BundleExpired,
     BundleConsumed,
+    DeviceFlowPending,
+    DeviceFlowExpired,
+    DeviceFlowDenied,
+    DeviceFlowConsumed,
+    TokenInvalid,
+    TokenRevoked,
+    TokenExpired,
+    TokenExhausted,
+    TokenScopeMismatch(String),
+    NodeDisabled,
 }
 
 impl fmt::Display for StoreError {
@@ -62,6 +75,16 @@ impl fmt::Display for StoreError {
             Self::Conflict(msg) => write!(f, "conflict: {msg}"),
             Self::BundleExpired => f.write_str("offline bundle token expired"),
             Self::BundleConsumed => f.write_str("offline bundle token already consumed"),
+            Self::DeviceFlowPending => f.write_str("device authorization is still pending"),
+            Self::DeviceFlowExpired => f.write_str("device authorization request expired"),
+            Self::DeviceFlowDenied => f.write_str("device authorization request was denied"),
+            Self::DeviceFlowConsumed => f.write_str("device authorization code already consumed"),
+            Self::TokenInvalid => f.write_str("invalid token"),
+            Self::TokenRevoked => f.write_str("token has been revoked"),
+            Self::TokenExpired => f.write_str("token has expired"),
+            Self::TokenExhausted => f.write_str("token has reached its maximum uses"),
+            Self::TokenScopeMismatch(msg) => write!(f, "token scope mismatch: {msg}"),
+            Self::NodeDisabled => f.write_str("node is disabled or suspended"),
         }
     }
 }
@@ -207,6 +230,10 @@ impl Store {
         }
         if version == 2 {
             conn.execute_batch(M2_NODES_RELOAD_BUNDLES_SCHEMA)?;
+            version = 3;
+        }
+        if version == 3 {
+            conn.execute_batch(M3_ONBOARDING_SYNC_SCHEMA)?;
         }
         Ok(Self { conn })
     }

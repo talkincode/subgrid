@@ -5,6 +5,7 @@
 use crate::config::AppConfig;
 use crate::console::{self, Locale};
 use crate::http_m2;
+use crate::http_m3;
 use crate::webauthn::{self, StoredPasskeyMaterial};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use subgrid_core::crypto::MasterKey;
+use subgrid_core::signing::HubSigningKey;
 use subgrid_store::auth::{
     ActiveSession, ChallengePurpose, DEFAULT_CHALLENGE_TTL_SECS, DEFAULT_REVIEW_TTL_SECS,
     DEFAULT_STEP_UP_TTL_SECS, NewOperator, OperatorRecord, constant_time_eq_str,
@@ -31,25 +33,45 @@ pub struct AppState {
     pub cfg: AppConfig,
     pub store: Arc<Mutex<Store>>,
     pub master_key: MasterKey,
+    pub signing_key: HubSigningKey,
     pub version: &'static str,
     pub clock: ClockFn,
 }
 
 impl AppState {
+    #[allow(dead_code)]
     pub fn new(cfg: AppConfig, store: Store, version: &'static str) -> Self {
-        Self::with_master_key(cfg, store, MasterKey::generate(), version)
+        Self::with_keys(
+            cfg,
+            store,
+            MasterKey::generate(),
+            HubSigningKey::generate(),
+            version,
+        )
     }
 
+    #[allow(dead_code)]
     pub fn with_master_key(
         cfg: AppConfig,
         store: Store,
         master_key: MasterKey,
         version: &'static str,
     ) -> Self {
+        Self::with_keys(cfg, store, master_key, HubSigningKey::generate(), version)
+    }
+
+    pub fn with_keys(
+        cfg: AppConfig,
+        store: Store,
+        master_key: MasterKey,
+        signing_key: HubSigningKey,
+        version: &'static str,
+    ) -> Self {
         Self {
             cfg,
             store: Arc::new(Mutex::new(store)),
             master_key,
+            signing_key,
             version,
             clock: Arc::new(now_unix),
         }
@@ -61,6 +83,7 @@ impl AppState {
             cfg,
             store: Arc::new(Mutex::new(store)),
             master_key: MasterKey::generate(),
+            signing_key: HubSigningKey::generate(),
             version,
             clock,
         }
@@ -80,6 +103,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/console/", get(console_overview))
         .route("/console/nodes", get(http_m2::console_nodes))
         .route("/console/hub", get(http_m2::console_hub))
+        .route("/console/onboarding", get(http_m3::console_onboarding))
         .route("/console/operators", get(console_operators))
         .route("/console/audit", get(console_audit))
         .route("/console/assets/{*path}", get(console_asset))
@@ -152,6 +176,38 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/bundles/download/{token}",
             get(http_m2::api_bundles_download),
         )
+        // M3 RFC 8628 Device Flow, Scoped Pre-Auth Tokens & Ed25519 Signed Sync
+        .route(
+            "/api/v1/device-flow/start",
+            post(http_m3::api_device_flow_start),
+        )
+        .route(
+            "/api/v1/device-flow/poll",
+            post(http_m3::api_device_flow_poll),
+        )
+        .route(
+            "/api/v1/device-flow/requests",
+            get(http_m3::api_device_flow_list),
+        )
+        .route(
+            "/api/v1/device-flow/requests/{user_code}/approve",
+            post(http_m3::api_device_flow_approve),
+        )
+        .route(
+            "/api/v1/device-flow/requests/{user_code}/deny",
+            post(http_m3::api_device_flow_deny),
+        )
+        .route(
+            "/api/v1/enrollment-tokens",
+            get(http_m3::api_enrollment_tokens_list).post(http_m3::api_enrollment_tokens_create),
+        )
+        .route(
+            "/api/v1/enrollment-tokens/{id}/revoke",
+            post(http_m3::api_enrollment_tokens_revoke),
+        )
+        .route("/api/v1/enroll", post(http_m3::api_preauth_enroll))
+        .route("/api/v1/sync/public-key", get(http_m3::api_sync_public_key))
+        .route("/api/v1/sync/config", get(http_m3::api_sync_config))
         .with_state(state)
 }
 
@@ -244,6 +300,54 @@ impl ApiError {
                 StatusCode::GONE,
                 "bundle_consumed",
                 "offline bundle token has already been consumed",
+            ),
+            StoreError::DeviceFlowPending => Self::new(
+                StatusCode::BAD_REQUEST,
+                "authorization_pending",
+                "device authorization is still pending",
+            ),
+            StoreError::DeviceFlowExpired => Self::new(
+                StatusCode::BAD_REQUEST,
+                "expired_token",
+                "device authorization request has expired",
+            ),
+            StoreError::DeviceFlowDenied => Self::new(
+                StatusCode::FORBIDDEN,
+                "access_denied",
+                "device authorization request was denied",
+            ),
+            StoreError::DeviceFlowConsumed => Self::new(
+                StatusCode::GONE,
+                "device_flow_consumed",
+                "device authorization code has already been consumed",
+            ),
+            StoreError::TokenInvalid => Self::new(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "invalid authentication token",
+            ),
+            StoreError::TokenRevoked => Self::new(
+                StatusCode::UNAUTHORIZED,
+                "token_revoked",
+                "token has been revoked",
+            ),
+            StoreError::TokenExpired => Self::new(
+                StatusCode::UNAUTHORIZED,
+                "token_expired",
+                "token has expired",
+            ),
+            StoreError::TokenExhausted => Self::new(
+                StatusCode::FORBIDDEN,
+                "token_exhausted",
+                "enrollment token has reached its maximum uses",
+            ),
+            StoreError::TokenScopeMismatch(msg) => {
+                Self::new(StatusCode::FORBIDDEN, "token_scope_mismatch", msg)
+            }
+            StoreError::NodeDisabled => Self::new(
+                StatusCode::FORBIDDEN,
+                "node_disabled",
+                "node is disabled or suspended",
             ),
             StoreError::Sql(e) => {
                 let msg = e.to_string();

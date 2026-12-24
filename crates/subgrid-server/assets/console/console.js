@@ -347,4 +347,78 @@
       }
     });
   }
+
+  const dfStatus = document.querySelector("[data-df-status]");
+  document.querySelectorAll("[data-df-approve]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const code = btn.getAttribute("data-df-approve");
+      const res = await fetch("/api/v1/device-flow/requests/" + encodeURIComponent(code) + "/approve", {
+        method: "POST",
+        headers: { "X-CSRF-Token": csrfToken() },
+      });
+      if (res.ok) window.location.reload();
+      else if (dfStatus) {
+        const err = await res.json().catch(() => ({}));
+        dfStatus.textContent = err.error || "Failed to approve request";
+      }
+    });
+  });
+
+  document.querySelectorAll("[data-df-deny]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const code = btn.getAttribute("data-df-deny");
+      const res = await fetch("/api/v1/device-flow/requests/" + encodeURIComponent(code) + "/deny", {
+        method: "POST",
+        headers: { "X-CSRF-Token": csrfToken() },
+      });
+      if (res.ok) window.location.reload();
+      else if (dfStatus) {
+        const err = await res.json().catch(() => ({}));
+        dfStatus.textContent = err.error || "Failed to deny request";
+      }
+    });
+  });
+
+  const createEnrTokForm = document.querySelector("[data-create-enrtok-form]");
+  const enrTokStatus = document.querySelector("[data-enrtok-status]");
+  if (createEnrTokForm) {
+    createEnrTokForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(createEnrTokForm);
+      const lanGroup = String(fd.get("lan_group_id") || "").trim();
+      const res = await fetch("/api/v1/enrollment-tokens", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrfToken(),
+        },
+        body: JSON.stringify({
+          node_type: String(fd.get("node_type") || "general_host"),
+          max_uses: Number(fd.get("max_uses") || 1),
+          ttl_secs: Number(fd.get("ttl_secs") || 86400),
+          lan_group_id: lanGroup || null,
+          description: String(fd.get("description") || "").trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.token) {
+        if (enrTokStatus) {
+          enrTokStatus.textContent = "One-time token (copy now, shown once): " + data.token;
+        }
+      } else if (enrTokStatus) {
+        enrTokStatus.textContent = data.error || "Failed to issue token";
+      }
+    });
+  }
+
+  document.querySelectorAll("[data-revoke-enrtok]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-revoke-enrtok");
+      const res = await fetch("/api/v1/enrollment-tokens/" + encodeURIComponent(id) + "/revoke", {
+        method: "POST",
+        headers: { "X-CSRF-Token": csrfToken() },
+      });
+      if (res.ok) window.location.reload();
+    });
+  });
 })();

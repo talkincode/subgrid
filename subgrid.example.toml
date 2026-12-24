@@ -12,6 +12,8 @@ session_ttl_secs = 43200
 # tls_key = "/etc/subgrid/console.key"
 # External 256-bit master key file (must be mode 0400 or 0600) for PSK envelope encryption:
 # master_key_file = "/etc/subgrid/master.key"
+# External Ed25519 signing key file (must be mode 0400 or 0600) for signed config sync:
+# signing_key_file = "/etc/subgrid/signing.key"
 # WebAuthn Relying Party identity (defaults to "localhost" and derived origin):
 # rp_id = "subgrid.example.com"
 # rp_origin = "https://subgrid.example.com:8443"

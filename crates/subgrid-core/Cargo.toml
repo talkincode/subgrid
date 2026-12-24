@@ -1,6 +1,6 @@
 [package]
 name = "subgrid-core"
-description = "Authoritative RFC 1918 IPAM, node taxonomy, envelope encryption, and Subnetra config compiler"
+description = "Authoritative RFC 1918 IPAM, node taxonomy, envelope encryption, Ed25519 config signing, and Subnetra config compiler"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 chacha20poly1305 = "0.10"
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

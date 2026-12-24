@@ -29,6 +29,8 @@ pub struct ServerConfig {
     #[serde(default)]
     pub master_key_file: Option<String>,
     #[serde(default)]
+    pub signing_key_file: Option<String>,
+    #[serde(default)]
     pub rp_id: Option<String>,
     #[serde(default)]
     pub rp_origin: Option<String>,
@@ -125,6 +127,7 @@ impl AppConfig {
                 tls_cert: None,
                 tls_key: None,
                 master_key_file: None,
+                signing_key_file: None,
                 rp_id: None,
                 rp_origin: None,
                 session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
