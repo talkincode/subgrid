@@ -710,7 +710,7 @@ pub async fn console_cluster(
             Locale::ZhCn => "管理远端 Hub 集群与 SQLite 备份需要管理员（Admin）权限。",
         };
         let body = format!(
-            r#"<section class="sg-card"><h2>403</h2><p>{}</p></section>"#,
+            r#"<section class="sg-card"><h2>403</h2><p class="sg-muted">{}</p></section>"#,
             escape_html(msg)
         );
         return (
@@ -808,10 +808,11 @@ pub async fn console_cluster(
         let short_fp =
             &h.client_cert_fingerprint_sha256[..16.min(h.client_cert_fingerprint_sha256.len())];
         hub_rows.push_str(&format!(
-            r#"<tr><td>{}</td><td>{} / {}</td><td><span class="sg-badge">{}</span></td><td>e{} / r{}</td><td><code>{}…</code></td><td><button type="button" class="sg-btn sg-btn-danger" data-sg-delete-hub="{}" data-sg-hub-name="{}">{}</button></td></tr>"#,
+            r#"<tr><td><strong>{}</strong></td><td>{} / {}</td><td><span class="sg-badge {}">{}</span></td><td>e{} / r{}</td><td><code>{}…</code></td><td class="sg-cell-actions"><button type="button" class="sg-btn sg-btn-danger" data-sg-delete-hub="{}" data-sg-hub-name="{}">{}</button></td></tr>"#,
             escape_html(&h.name),
             escape_html(&h.cluster_role),
             escape_html(&h.ha_pattern),
+            crate::console::state_badge_class(&h.status),
             escape_html(&h.status),
             h.current_epoch,
             h.last_applied_revision,
@@ -853,37 +854,65 @@ pub async fn console_cluster(
         bkp_rows = format!(r#"<tr><td colspan="4">{empty}</td></tr>"#);
     }
 
+    let zh = locale == Locale::ZhCn;
+    let tt = |en: &'static str, cn: &'static str| if zh { cn } else { en };
     let body = format!(
-        r#"<section class="sg-card">
-  <h2>{epoch_h}</h2>
-  <p>Hub: <code>{hub_id}</code> · Epoch: <strong>{epoch_val}</strong> · Promoted by: <code>{epoch_by}</code></p>
-  <p>Ed25519 Signing Public Key: <code>{pubkey}</code></p>
-  <button type="button" class="sg-btn" data-sg-action="cluster-epoch-bump">{bump_btn}</button>
+        r#"{pagehead}
+<section class="sg-card">
+  <div class="sg-epoch-row">
+    <div>
+      <h2>{epoch_h}</h2>
+      <p class="sg-epoch-meta"><span>{l_hub} <code>{hub_id}</code></span><span>{l_epoch} <strong>{epoch_val}</strong></span><span>{l_by} <code>{epoch_by}</code></span></p>
+    </div>
+    <button type="button" class="sg-btn" data-sg-action="cluster-epoch-bump">{bump_btn}</button>
+  </div>
+  <p class="sg-keyline"><span class="sg-muted">{l_pub}</span> <code>{pubkey}</code></p>
 </section>
 <section class="sg-card">
   <h2>{hubs_h}</h2>
-  <table class="sg-table">
-    <thead><tr><th>{col_name}</th><th>{col_role}</th><th>{col_status}</th><th>{col_epoch}</th><th>{col_fp}</th><th>{col_actions}</th></tr></thead>
+  <div class="sg-table-wrap"><table class="sg-table">
+    <thead><tr><th>{col_name}</th><th>{col_role}</th><th>{col_status}</th><th>{col_epoch}</th><th>{col_fp}</th><th class="sg-th-actions">{col_actions}</th></tr></thead>
     <tbody>{hub_rows}</tbody>
-  </table>
-  <form class="sg-form" data-sg-form="cluster-hub-register">
-    <input name="name" placeholder="standby-tokyo" required>
-    <select name="cluster_role"><option value="standby">standby</option><option value="primary">primary</option><option value="shard">shard</option></select>
-    <select name="ha_pattern"><option value="pattern_a">pattern_a</option><option value="pattern_b">pattern_b</option></select>
-    <input name="client_cert_fingerprint_sha256" placeholder="64-hex SHA-256 cert fingerprint" required>
-    <input name="endpoint_url" placeholder="https://standby.example.net:9443">
-    <button type="submit" class="sg-btn">{reg_btn}</button>
-  </form>
+  </table></div>
 </section>
+<details class="sg-disclosure" id="register-hub">
+  <summary>{reg_btn}</summary>
+  <div class="sg-disclosure-body">
+  <form class="sg-form" data-sg-form="cluster-hub-register">
+    <div class="sg-form-grid">
+    <label>{col_name}<input name="name" placeholder="standby-tokyo" required></label>
+    <label>{l_role}<select name="cluster_role"><option value="standby">standby</option><option value="primary">primary</option><option value="shard">shard</option></select></label>
+    <label>{l_pattern}<select name="ha_pattern"><option value="pattern_a">pattern_a</option><option value="pattern_b">pattern_b</option></select></label>
+    <label>{col_fp}<input name="client_cert_fingerprint_sha256" placeholder="64-hex SHA-256 cert fingerprint" required></label>
+    <label>{l_endpoint}<input name="endpoint_url" placeholder="https://standby.example.net:9443"></label>
+    </div>
+    <div class="sg-form-actions sg-actions-end"><button type="submit" class="sg-btn sg-btn-primary">{reg_btn}</button></div>
+  </form>
+  </div>
+</details>
 <section class="sg-card">
-  <h2>{bkp_h}</h2>
-  <button type="button" class="sg-btn" data-sg-action="backup-create">{bkp_btn}</button>
-  <p id="cluster-status" class="sg-status sg-mt-sm" role="status"></p>
-  <table class="sg-table">
-    <thead><tr><th>{col_bkp_id}</th><th>{col_bkp_schema}</th><th>{col_bkp_sha}</th><th>{col_actions}</th></tr></thead>
+  <div class="sg-card-row"><h2>{bkp_h}</h2><button type="button" class="sg-btn" data-sg-action="backup-create">{bkp_btn}</button></div>
+  <p id="cluster-status" class="sg-status" role="status"></p>
+  <div class="sg-table-wrap"><table class="sg-table">
+    <thead><tr><th>{col_bkp_id}</th><th>{col_bkp_schema}</th><th>{col_bkp_sha}</th><th class="sg-th-actions">{col_actions}</th></tr></thead>
     <tbody>{bkp_rows}</tbody>
-  </table>
+  </table></div>
 </section>"#,
+        pagehead = crate::console::page_head(
+            title,
+            tt(
+                "Remote Hub cluster membership, the HA fencing epoch and verified SQLite online backups.",
+                "远端 Hub 集群成员、高可用栅栏 Epoch 与经校验的 SQLite 在线备份。"
+            ),
+            "",
+        ),
+        l_hub = "Hub",
+        l_epoch = "Epoch",
+        l_by = tt("Promoted by", "提升者"),
+        l_pub = tt("Ed25519 signing public key", "Ed25519 签名公钥"),
+        l_role = tt("Cluster role", "集群角色"),
+        l_pattern = tt("HA pattern", "高可用模式"),
+        l_endpoint = tt("Endpoint URL", "端点 URL"),
         hub_id = escape_html(hub_id),
         epoch_by = escape_html(epoch_by),
         pubkey = escape_html(&pubkey_hex),

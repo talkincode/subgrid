@@ -1,9 +1,9 @@
 name: CI
 
+# Local verification is primary; this workflow is manual-only (workflow_dispatch)
+# to avoid exhausting the GitHub Actions free quota (macOS runners bill at a high multiplier).
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read

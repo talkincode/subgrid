@@ -16,6 +16,7 @@ use subgrid_store::{DashboardSummary, OperatorCapability, OperatorLevel};
 pub const CSS: &str = include_str!("../assets/console/console.css");
 pub const JS: &str = include_str!("../assets/console/console.js");
 pub const LOGO_SVG: &str = include_str!("../assets/console/logo.svg");
+pub const FAVICON_SVG: &str = include_str!("../assets/console/favicon.svg");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Locale {
@@ -39,20 +40,28 @@ impl Locale {
             Self::ZhCn => "zh-CN",
         }
     }
+}
 
-    pub const fn toggle_code(self) -> &'static str {
-        match self {
-            Self::En => "zh-CN",
-            Self::ZhCn => "en",
+/// Map a free-form state string to a semantic badge modifier.
+pub(crate) fn state_badge_class(state: &str) -> &'static str {
+    match state.trim().to_ascii_lowercase().as_str() {
+        "online" | "active" | "ok" | "applied" | "enabled" | "approved" | "healthy" | "success"
+        | "succeeded" | "synced" | "verified" | "provisioned" => "sg-good",
+        "degraded" | "pending" | "suspended" | "stale" | "expired" | "exhausted" | "warn"
+        | "warning" | "rolled_back" | "syncing" => "sg-warn",
+        "offline" | "failed" | "error" | "denied" | "revoked" | "rejected" | "unreachable" => {
+            "sg-bad"
         }
+        _ => "",
     }
+}
 
-    pub const fn toggle_label(self) -> &'static str {
-        match self {
-            Self::En => "中文",
-            Self::ZhCn => "EN",
-        }
-    }
+fn state_badge(state: &str) -> String {
+    format!(
+        r#"<span class="sg-badge {}">{}</span>"#,
+        state_badge_class(state),
+        escape_html(state)
+    )
 }
 
 pub fn escape_html(input: &str) -> String {
@@ -80,176 +89,389 @@ pub(crate) fn render_shell(
     body: &str,
 ) -> String {
     let lang = locale.html_lang();
+    let zh = locale == Locale::ZhCn;
+    let t = |en: &'static str, cn: &'static str| if zh { cn } else { en };
     let csrf_meta = csrf_token
-        .map(|t| format!(r#"<meta name="subgrid-csrf" content="{}">"#, escape_html(t)))
+        .map(|tok| {
+            format!(
+                r#"<meta name="subgrid-csrf" content="{}">"#,
+                escape_html(tok)
+            )
+        })
         .unwrap_or_default();
+    let version = escape_html(version);
+    let title_esc = escape_html(title);
 
-    let (
-        nav_overview,
-        nav_nodes,
-        nav_hub,
-        nav_onboard,
-        nav_diag,
-        nav_ops,
-        nav_audit,
-        btn_theme,
-        btn_logout,
-    ) = match locale {
-        Locale::En => (
-            "Overview",
-            "Nodes & LANs",
-            "Hub & Reload",
-            "Onboarding",
-            "Diagnostics",
-            "Operators & Passkeys",
-            "Audit Trail",
-            "Theme",
-            "Sign out",
-        ),
-        Locale::ZhCn => (
-            "总览",
-            "节点与局域网组",
-            "Hub 与热重载",
-            "接入管理",
-            "链路诊断",
-            "操作员与通行密钥",
-            "审计日志",
-            "主题",
-            "退出登录",
-        ),
-    };
-
-    let nav_html = if let Some(op) = operator {
-        let diag_link = if op.access().allows(OperatorCapability::Diagnostics) {
-            format!(
-                r#"<a href="/console/diagnostics?lang={lang}" class="sg-nav-link{active}">{nav_diag}</a>"#,
-                active = if active_nav == "diagnostics" {
-                    " is-active"
-                } else {
-                    ""
-                },
-            )
-        } else {
-            String::new()
-        };
-        let nav_cluster = match locale {
-            Locale::En => "Cluster & Backup",
-            Locale::ZhCn => "集群与备份",
-        };
-        let cluster_link = if matches!(op.access().level(), subgrid_store::OperatorLevel::Admin) {
-            format!(
-                r#"<a href="/console/cluster?lang={lang}" class="sg-nav-link{active}">{nav_cluster}</a>"#,
-                active = if active_nav == "cluster" {
-                    " is-active"
-                } else {
-                    ""
-                },
-            )
-        } else {
-            String::new()
-        };
-        let audit_link = if op.access().allows(OperatorCapability::Audit) {
-            format!(
-                r#"<a href="/console/audit?lang={lang}" class="sg-nav-link{active}">{nav_audit}</a>"#,
-                active = if active_nav == "audit" {
-                    " is-active"
-                } else {
-                    ""
-                },
-            )
-        } else {
-            String::new()
-        };
-        format!(
-            r#"<nav class="sg-nav">
-              <a href="/console/?lang={lang}" class="sg-nav-link{ov_act}">{nav_overview}</a>
-              <a href="/console/nodes?lang={lang}" class="sg-nav-link{nd_act}">{nav_nodes}</a>
-              <a href="/console/hub?lang={lang}" class="sg-nav-link{hb_act}">{nav_hub}</a>
-              <a href="/console/onboarding?lang={lang}" class="sg-nav-link{ob_act}">{nav_onboard}</a>
-              {diag_link}
-              {cluster_link}
-              <a href="/console/operators?lang={lang}" class="sg-nav-link{op_act}">{nav_ops}</a>
-              {audit_link}
-            </nav>"#,
-            ov_act = if active_nav == "overview" {
-                " is-active"
-            } else {
-                ""
-            },
-            nd_act = if active_nav == "nodes" {
-                " is-active"
-            } else {
-                ""
-            },
-            hb_act = if active_nav == "hub" {
-                " is-active"
-            } else {
-                ""
-            },
-            ob_act = if active_nav == "onboarding" {
-                " is-active"
-            } else {
-                ""
-            },
-            op_act = if active_nav == "operators" {
-                " is-active"
-            } else {
-                ""
-            },
-        )
-    } else {
-        String::new()
-    };
-
-    let user_actions = if let Some(op) = operator {
-        format!(
-            r#"<span class="sg-badge">{user} · {role}</span>
-            <button type="button" class="sg-btn" data-logout-btn>{btn_logout}</button>"#,
-            user = escape_html(&op.username),
-            role = op.access_level.as_str(),
-        )
-    } else {
-        String::new()
-    };
-
-    let toggle_code = locale.toggle_code();
-    let toggle_label = locale.toggle_label();
-
-    format!(
+    let head = format!(
         r#"<!doctype html>
 <html lang="{lang}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   {csrf_meta}
-  <title>{title} — Subgrid</title>
-  <link rel="stylesheet" href="/console/assets/console.css">
-</head>
+  <title>{title_esc} — Subgrid</title>
+  <link rel="icon" href="/console/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/console/assets/console.css?v={version}">
+</head>"#
+    );
+
+    // Login / unauthenticated pages: centered entry card, no shell.
+    let Some(op) = operator else {
+        return format!(
+            r#"{head}
+<body class="sg-standalone-body">
+  <main class="sg-standalone">
+    {body}
+  </main>
+  <script src="/console/assets/console.js?v={version}" defer></script>
+</body>
+</html>"#
+        );
+    };
+
+    let nav = sidebar_nav(locale, active_nav, op);
+    let prefs = preferences_popover(locale, false);
+    let section = section_label(locale, active_nav);
+    let initial = op
+        .username
+        .chars()
+        .next()
+        .map(|c| escape_html(&c.to_uppercase().to_string()))
+        .unwrap_or_default();
+    let content = normalize_body(body);
+
+    format!(
+        r##"{head}
 <body>
+  <a href="#sg-main" class="sg-skip">{skip}</a>
   <div class="sg-shell">
-    <header class="sg-topbar">
-      <div class="sg-brand">
-        <img src="/console/assets/logo.svg" alt="Subgrid" width="24" height="24">
-        <div class="sg-brand-title">
-          <strong>Subgrid</strong>
-          <small>Subnetra NOC Console · v{version}</small>
-        </div>
+    <aside class="sg-sidebar" aria-label="{navigation}">
+      <div class="sg-sidebar-head">
+        <a class="sg-brand" href="/console/?lang={lang}">{mark}<strong>Subgrid</strong><span class="sg-brand-tag">v{version}</span></a>
       </div>
-      {nav_html}
-      <div class="sg-actions">
-        {user_actions}
-        <a class="sg-btn" href="?lang={toggle_code}">{toggle_label}</a>
-        <button type="button" class="sg-btn" data-theme-toggle>{btn_theme}</button>
+      {nav}
+      <p class="sg-sidefoot"><span>{footer}</span><code>v{version}</code></p>
+    </aside>
+    <header class="sg-top">
+      <div class="sg-top-start">
+        <details class="sg-mobile-nav"><summary aria-label="{menu}">{icon_menu}</summary>{nav}</details>
+        <nav class="sg-location" aria-label="{breadcrumb}">
+          <span class="sg-mobile-brand">{mobile_mark}<span>Subgrid</span></span>
+          <span class="sg-desktop-location">{section}</span><span class="sg-sep" aria-hidden="true">{chevron}</span><strong>{title_esc}</strong>
+        </nav>
+      </div>
+      <div class="sg-session">
+        <span class="sg-account-chip" title="{user}"><span class="sg-avatar" aria-hidden="true">{initial}</span><span class="sg-account-name">{user}</span><span class="sg-role">{role}</span></span>
+        <span class="sg-top-divider" aria-hidden="true"></span>
+        {prefs}
+        <button type="button" class="sg-logout" data-logout-btn title="{logout}">{icon_logout}<span>{logout}</span></button>
       </div>
     </header>
-    {body}
+    <main class="sg-main" id="sg-main">
+      {content}
+    </main>
   </div>
-  <script src="/console/assets/console.js" defer></script>
+  <script src="/console/assets/console.js?v={version}" defer></script>
 </body>
-</html>"#,
-        title = escape_html(title),
-        version = escape_html(version),
+</html>"##,
+        skip = t("Skip to content", "跳到主要内容"),
+        navigation = t("Console navigation", "控制台导航"),
+        footer = t("Subnetra NOC console", "Subnetra 运维控制台"),
+        menu = t("Menu", "菜单"),
+        breadcrumb = t("Breadcrumb", "面包屑导航"),
+        logout = t("Sign out", "退出登录"),
+        mark = BRAND_MARK,
+        mobile_mark = BRAND_MARK_MOBILE,
+        icon_menu = ICON_MENU,
+        chevron = ICON_CHEVRON_RIGHT,
+        icon_logout = ICON_LOGOUT,
+        user = escape_html(&op.username),
+        role = op.access_level.as_str(),
     )
+}
+
+/// Hub-and-spoke brand mark, inline so it stays crisp on the dark header.
+const BRAND_MARK: &str = r##"<svg class="sg-mark" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="0.75" y="0.75" width="30.5" height="30.5" rx="8" fill="#ffffff" fill-opacity="0.1" stroke="#ffffff" stroke-opacity="0.28" stroke-width="1.5"/><path d="M16 16 8.5 8.5M16 16l7.5-7.5M16 16l-7.5 7.5M16 16l7.5 7.5" stroke="#ffffff" stroke-opacity="0.7" stroke-width="1.8" stroke-linecap="round"/><rect x="5" y="5" width="7" height="7" rx="2" fill="#ffffff"/><rect x="20" y="5" width="7" height="7" rx="2" fill="#ffffff" fill-opacity="0.8"/><rect x="5" y="20" width="7" height="7" rx="2" fill="#ffffff" fill-opacity="0.8"/><rect x="20" y="20" width="7" height="7" rx="2" fill="#ffffff"/><circle cx="16" cy="16" r="4.2" fill="#0e2c3a"/><circle cx="16" cy="16" r="2.5" fill="#ffffff"/></svg>"##;
+const BRAND_MARK_MOBILE: &str = r##"<svg class="sg-mobile-mark" viewBox="0 0 32 32" fill="none" aria-hidden="true"><path d="M16 16 8.5 8.5M16 16l7.5-7.5M16 16l-7.5 7.5M16 16l7.5 7.5" stroke="#ffffff" stroke-opacity="0.7" stroke-width="1.8" stroke-linecap="round"/><rect x="5" y="5" width="7" height="7" rx="2" fill="#ffffff"/><rect x="20" y="5" width="7" height="7" rx="2" fill="#ffffff" fill-opacity="0.8"/><rect x="5" y="20" width="7" height="7" rx="2" fill="#ffffff" fill-opacity="0.8"/><rect x="20" y="20" width="7" height="7" rx="2" fill="#ffffff"/><circle cx="16" cy="16" r="4.2" fill="#0e2c3a"/><circle cx="16" cy="16" r="2.5" fill="#ffffff"/></svg>"##;
+/// Coloured tile mark for the light entry card.
+pub(crate) const BRAND_MARK_TILE: &str = r##"<svg class="sg-mark" viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#0e7490"/><path d="M16 16 8.5 8.5M16 16l7.5-7.5M16 16l-7.5 7.5M16 16l7.5 7.5" stroke="#ffffff" stroke-opacity="0.72" stroke-width="1.8" stroke-linecap="round"/><rect x="5" y="5" width="7" height="7" rx="2" fill="#ffffff"/><rect x="20" y="5" width="7" height="7" rx="2" fill="#ffffff" fill-opacity="0.82"/><rect x="5" y="20" width="7" height="7" rx="2" fill="#ffffff" fill-opacity="0.82"/><rect x="20" y="20" width="7" height="7" rx="2" fill="#ffffff"/><circle cx="16" cy="16" r="4.2" fill="#0e7490"/><circle cx="16" cy="16" r="2.6" fill="#ffffff"/></svg>"##;
+
+const ICON_MENU: &str = r#"<svg class="sg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>"#;
+const ICON_CHEVRON_RIGHT: &str = r#"<svg class="sg-icon sg-icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 6.5L15 12l-5.5 5.5"/></svg>"#;
+const ICON_CHEVRON_DOWN: &str = r#"<svg class="sg-icon sg-icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 9.5L12 15l5.5-5.5"/></svg>"#;
+const ICON_PREFERENCES: &str = r#"<svg class="sg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5a13 13 0 0 1 0 17M12 3.5a13 13 0 0 0 0 17"/></svg>"#;
+const ICON_LOGOUT: &str = r#"<svg class="sg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4.5H6A1.5 1.5 0 0 0 4.5 6v12A1.5 1.5 0 0 0 6 19.5h4M15.5 16l4-4-4-4M19.5 12H9.5"/></svg>"#;
+
+fn nav_icon(key: &str) -> &'static str {
+    match key {
+        "overview" => concat!(
+            r#"<svg class="sg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">"#,
+            r#"<rect x="3.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.5"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.5"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.5"/>"#,
+            "</svg>"
+        ),
+        "topology" => concat!(
+            r#"<svg class="sg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">"#,
+            r#"<circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18.5" r="2.5"/><circle cx="19" cy="18.5" r="2.5"/><path d="M10.8 7.2 6.2 16.3M13.2 7.2l4.6 9.1M7.5 18.5h9"/>"#,
+            "</svg>"
+        ),
+        "nodes" => concat!(
+            r#"<svg class="sg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">"#,
+            r#"<rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M2 19.5h20"/>"#,
+            "</svg>"
+        ),
+        "hub" => concat!(
+            r#"<svg class="sg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">"#,
+            r#"<rect x="3.5" y="4" width="17" height="6" rx="1.5"/><rect x="3.5" y="14" width="17" height="6" rx="1.5"/><path d="M7.5 7h.01M7.5 17h.01M12 10v4"/>"#,
+            "</svg>"
+        ),
+        "onboarding" => concat!(
+            r#"<svg class="sg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">"#,
+            r#"<circle cx="8.5" cy="15.5" r="4.5"/><path d="M12 12l8-8m-3 3l2.5 2.5M15.5 8.5L18 11"/>"#,
+            "</svg>"
+        ),
+        "diagnostics" => concat!(
+            r#"<svg class="sg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">"#,
+            r#"<path d="M3 12h4l2.5-6 4.5 12 2.5-6H21"/>"#,
+            "</svg>"
+        ),
+        "cluster" => concat!(
+            r#"<svg class="sg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">"#,
+            r#"<ellipse cx="12" cy="5.5" rx="7.5" ry="2.5"/><path d="M4.5 5.5v13c0 1.4 3.4 2.5 7.5 2.5s7.5-1.1 7.5-2.5v-13M4.5 12c0 1.4 3.4 2.5 7.5 2.5s7.5-1.1 7.5-2.5"/>"#,
+            "</svg>"
+        ),
+        "audit" => concat!(
+            r#"<svg class="sg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">"#,
+            r#"<path d="M6 3.5h9l3.5 3.5V20a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 20V5A1.5 1.5 0 0 1 6 3.5Z"/><path d="M8.5 11h7M8.5 15h5"/>"#,
+            "</svg>"
+        ),
+        _ => concat!(
+            r#"<svg class="sg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">"#,
+            r#"<circle cx="9.5" cy="8.5" r="3.25"/><path d="M3.5 19.5a6 6 0 0 1 12 0"/><path d="M16.5 6.5a2.75 2.75 0 0 1 0 5.2M18 19.5a4.5 4.5 0 0 0-2.5-4"/>"#,
+            "</svg>"
+        ),
+    }
+}
+
+fn section_label(locale: Locale, active: &str) -> &'static str {
+    let zh = locale == Locale::ZhCn;
+    match active {
+        "overview" | "topology" => {
+            if zh {
+                "总览"
+            } else {
+                "Overview"
+            }
+        }
+        "nodes" | "hub" | "onboarding" => {
+            if zh {
+                "网络"
+            } else {
+                "Network"
+            }
+        }
+        "diagnostics" | "cluster" | "audit" => {
+            if zh {
+                "运维"
+            } else {
+                "Operations"
+            }
+        }
+        "operators" => {
+            if zh {
+                "权限"
+            } else {
+                "Access"
+            }
+        }
+        _ => "Subgrid",
+    }
+}
+
+fn nav_link(lang: &str, href: &str, key: &str, label: &str, active: &str) -> String {
+    let current = if key == active {
+        r#" aria-current="page""#
+    } else {
+        ""
+    };
+    format!(
+        r#"<a href="{href}?lang={lang}"{current}><span class="sg-glyph" aria-hidden="true">{icon}</span><span>{label}</span></a>"#,
+        icon = nav_icon(key),
+    )
+}
+
+fn sidebar_nav(locale: Locale, active: &str, op: &OperatorRecord) -> String {
+    let zh = locale == Locale::ZhCn;
+    let t = |en: &'static str, cn: &'static str| if zh { cn } else { en };
+    let lang = locale.html_lang();
+    let mut out = String::from(r#"<nav class="sg-nav">"#);
+    let group = |label: &str, links: String| {
+        if links.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<div class="sg-navgroup"><span class="sg-nav-label">{label}</span>{links}</div>"#
+            )
+        }
+    };
+    let can_diag = op.access().allows(OperatorCapability::Diagnostics);
+    let mut overview = nav_link(
+        lang,
+        "/console/",
+        "overview",
+        t("Dashboard", "仪表盘"),
+        active,
+    );
+    if can_diag {
+        overview.push_str(&nav_link(
+            lang,
+            "/console/topology",
+            "topology",
+            t("Topology", "网络拓扑"),
+            active,
+        ));
+    }
+    out.push_str(&group(t("Overview", "总览"), overview));
+
+    let mut network = nav_link(
+        lang,
+        "/console/nodes",
+        "nodes",
+        t("Nodes &amp; LANs", "节点与局域网组"),
+        active,
+    );
+    network.push_str(&nav_link(
+        lang,
+        "/console/hub",
+        "hub",
+        t("Hub &amp; Reload", "Hub 与热重载"),
+        active,
+    ));
+    network.push_str(&nav_link(
+        lang,
+        "/console/onboarding",
+        "onboarding",
+        t("Onboarding", "接入管理"),
+        active,
+    ));
+    out.push_str(&group(t("Network", "网络"), network));
+
+    let mut ops = String::new();
+    if can_diag {
+        ops.push_str(&nav_link(
+            lang,
+            "/console/diagnostics",
+            "diagnostics",
+            t("Diagnostics", "链路诊断"),
+            active,
+        ));
+    }
+    if matches!(op.access().level(), OperatorLevel::Admin) {
+        ops.push_str(&nav_link(
+            lang,
+            "/console/cluster",
+            "cluster",
+            t("Cluster &amp; Backup", "集群与备份"),
+            active,
+        ));
+    }
+    if op.access().allows(OperatorCapability::Audit) {
+        ops.push_str(&nav_link(
+            lang,
+            "/console/audit",
+            "audit",
+            t("Audit Log", "审计日志"),
+            active,
+        ));
+    }
+    out.push_str(&group(t("Operations", "运维"), ops));
+    out.push_str(&group(
+        t("Access", "权限"),
+        nav_link(
+            lang,
+            "/console/operators",
+            "operators",
+            t("Operators &amp; Keys", "操作员与密钥"),
+            active,
+        ),
+    ));
+    out.push_str("</nav>");
+    out
+}
+
+/// Zero-JS preferences popover: theme (System / Light / Dark) and language.
+fn preferences_popover(locale: Locale, entry: bool) -> String {
+    let zh = locale == Locale::ZhCn;
+    let t = |en: &'static str, cn: &'static str| if zh { cn } else { en };
+    let label = if entry {
+        String::new()
+    } else {
+        format!(
+            r#"<span class="sg-top-action-label">{}</span>"#,
+            t("Preferences", "偏好设置")
+        )
+    };
+    let cls = if entry { "" } else { " sg-top-action" };
+    let cur = |is: bool| if is { r#" aria-current="true""# } else { "" };
+    format!(
+        r#"<details class="sg-preferences">
+    <summary class="sg-preferences-trigger{cls}" aria-label="{prefs}">{icon}{label}{chevron}</summary>
+    <div class="sg-preferences-panel">
+      <div class="sg-pref-group"><span class="sg-pref-label" id="sg-pref-theme">{theme}</span>
+        <div class="sg-segmented" role="group" aria-labelledby="sg-pref-theme">
+          <button type="button" data-theme-choice="system" aria-pressed="true">{system}</button>
+          <button type="button" data-theme-choice="light" aria-pressed="false">{light}</button>
+          <button type="button" data-theme-choice="dark" aria-pressed="false">{dark}</button>
+        </div>
+      </div>
+      <div class="sg-pref-group"><span class="sg-pref-label" id="sg-pref-lang">{language}</span>
+        <div class="sg-segmented" role="group" aria-labelledby="sg-pref-lang">
+          <a href="?lang=en" hreflang="en" lang="en" data-lang-choice="en"{en_cur}>English</a>
+          <a href="?lang=zh-CN" hreflang="zh-CN" lang="zh-CN" data-lang-choice="zh-CN"{zh_cur}>简体中文</a>
+        </div>
+      </div>
+    </div>
+  </details>"#,
+        prefs = t("Preferences", "偏好设置"),
+        icon = ICON_PREFERENCES,
+        chevron = ICON_CHEVRON_DOWN,
+        theme = t("Theme", "主题"),
+        system = t("System", "跟随系统"),
+        light = t("Light", "浅色"),
+        dark = t("Dark", "深色"),
+        language = t("Language", "语言"),
+        en_cur = cur(!zh),
+        zh_cur = cur(zh),
+    )
+}
+
+/// Page bodies historically either wrap themselves in an outer main element or emit
+/// bare sections. The shell now owns the main element, so unwrap an outer main.
+fn normalize_body(body: &str) -> String {
+    let trimmed = body.trim();
+    if let Some(rest) = trimmed.strip_prefix(r#"<main class="sg-main"#)
+        && let Some(open_end) = rest.find('>')
+    {
+        let inner = rest[open_end + 1..].trim_end();
+        let inner = inner.strip_suffix("</main>").unwrap_or(inner);
+        return inner.trim().to_owned();
+    }
+    trimmed.to_owned()
+}
+
+/// Standard page header row: title, one-line muted subtitle, optional actions.
+pub(crate) fn page_head(title: &str, subtitle: &str, actions: &str) -> String {
+    let sub = if subtitle.is_empty() {
+        String::new()
+    } else {
+        format!("<p>{subtitle}</p>")
+    };
+    let acts = if actions.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<div class="sg-actions">{actions}</div>"#)
+    };
+    format!(r#"<header class="sg-pagehead"><div><h1>{title}</h1>{sub}</div>{acts}</header>"#)
 }
 
 pub fn render_login(
@@ -296,19 +518,20 @@ pub fn render_login(
         String::new()
     };
 
+    let (or_lbl, product) = match locale {
+        Locale::En => ("or", "Subnetra NOC console"),
+        Locale::ZhCn => ("或", "Subnetra 运维控制台"),
+    };
     let body = format!(
-        r#"<main class="sg-main sg-auth-wrap">
-      <section class="sg-panel sg-auth-card">
-        <div class="sg-panel-head">
-          <h2>{heading}</h2>
-          <span class="sg-badge">{tls_badge}</span>
-        </div>
-        <p class="sg-muted">{sub}</p>
+        r#"<section class="sg-panel sg-entry" aria-labelledby="sg-entry-title">
+        <div class="sg-entry-top"><a class="sg-brand" href="/console/login?lang={lang}">{mark}<strong>Subgrid</strong></a>{prefs}</div>
+        <h1 id="sg-entry-title">{heading}</h1>
+        <p class="sg-lead">{sub}</p>
         {notice}
         <form class="sg-form" data-login-form>
           <label class="sg-field">
             <span>{user_lbl}</span>
-            <input type="text" name="username" autocomplete="username webauthn" required>
+            <input type="text" name="username" autocomplete="username webauthn" required autofocus>
           </label>
           <label class="sg-field">
             <span>{pass_lbl}</span>
@@ -316,12 +539,16 @@ pub fn render_login(
           </label>
           <div class="sg-form-actions">
             <button type="submit" class="sg-btn sg-btn-primary">{sign_in}</button>
+            <div class="sg-divider"><span>{or_lbl}</span></div>
             <button type="button" class="sg-btn" data-passkey-login-btn>{passkey_btn}</button>
           </div>
-          <p class="sg-status" data-auth-status aria-live="polite"></p>
+          <p class="sg-status" data-auth-status role="alert" aria-live="polite"></p>
         </form>
-      </section>
-    </main>"#
+        <div class="sg-entry-foot"><span>{product}</span><span class="sg-badge">{tls_badge}</span></div>
+      </section>"#,
+        lang = locale.html_lang(),
+        mark = BRAND_MARK_TILE,
+        prefs = preferences_popover(locale, true),
     );
 
     render_shell(heading, locale, version, "login", None, None, &body)
@@ -372,7 +599,7 @@ pub fn render_overview(
                     "sg-warn"
                 };
                 format!(
-                    r#"<li><div><span class="sg-code">{action}</span><small>{actor} → {tt}:{tid} · {detail}</small></div><span class="sg-badge {badge}">{outcome}</span></li>"#,
+                    r#"<li><div class="sg-audit-item"><div class="sg-audit-line"><span class="sg-code sg-audit-action">{action}</span><span class="sg-badge {badge}">{outcome}</span></div><small><span class="sg-code">{actor}</span> → {tt}:<span class="sg-code">{tid}</span></small><small class="sg-audit-detail">{detail}</small></div></li>"#,
                     action = escape_html(&ev.action),
                     actor = escape_html(&ev.actor_id),
                     tt = escape_html(&ev.target_type),
@@ -386,23 +613,26 @@ pub fn render_overview(
 ")
     };
 
+    let lang = locale.html_lang();
+    let zh = locale == Locale::ZhCn;
+    let tt = |en: &'static str, cn: &'static str| if zh { cn } else { en };
     let body = format!(
-        r#"<main class="sg-main">
-      <section class="sg-kpi-grid">
+        r#"{pagehead}
+      <section class="sg-kpi-grid" aria-label="{kpi_aria}">
         <article class="sg-kpi">
           <div class="sg-kpi-label">{kpi_hubs}</div>
           <div class="sg-kpi-value">{hubs}</div>
-          <div class="sg-kpi-meta">{hub_id} · {subnet}</div>
+          <div class="sg-kpi-meta"><span class="sg-code">{hub_id}</span> · <span class="sg-code">{subnet}</span></div>
         </article>
         <article class="sg-kpi">
           <div class="sg-kpi-label">{kpi_nodes}</div>
           <div class="sg-kpi-value">{online} / {nodes}</div>
-          <div class="sg-kpi-meta">Pending Device Flow: {pending_df}</div>
+          <div class="sg-kpi-meta">{pending_lbl}: {pending_df}</div>
         </article>
         <article class="sg-kpi">
           <div class="sg-kpi-label">{kpi_ops}</div>
           <div class="sg-kpi-value">{ops} / {pks}</div>
-          <div class="sg-kpi-meta">Role: {role} (rev {rev})</div>
+          <div class="sg-kpi-meta">{role_lbl}: {role} (rev {rev})</div>
         </article>
         <article class="sg-kpi">
           <div class="sg-kpi-label">{kpi_audit}</div>
@@ -415,26 +645,49 @@ pub fn render_overview(
         <section class="sg-panel">
           <div class="sg-panel-head">
             <h2>{hub_title}</h2>
-            <span class="sg-badge sg-good">{tls_mode}</span>
+            <span class="sg-badge {tls_cls}">{tls_mode}</span>
           </div>
-          <ul class="sg-list">
-            <li><div><strong>{hub_name}</strong><small>{endpoint}</small></div><span class="sg-code">id={local_id}</span></li>
-            <li><div><strong>Authoritative Supernet</strong><small>RFC 1918 only (CGNAT rejected)</small></div><span class="sg-code">{supernet}</span></li>
-            <li><div><strong>UDS Control Socket</strong><small>0600 local data-plane boundary</small></div><span class="sg-code">{uds}</span></li>
-          </ul>
+          <dl class="sg-facts">
+            <dt>{hub_lbl}</dt><dd><strong>{hub_name}</strong><br><span class="sg-code sg-muted">{endpoint}</span> · <span class="sg-code">id={local_id}</span></dd>
+            <dt>{supernet_lbl}</dt><dd><span class="sg-code">{supernet}</span><br><small class="sg-muted">{supernet_note}</small></dd>
+            <dt>{uds_lbl}</dt><dd><span class="sg-code">{uds}</span><br><small class="sg-muted">{uds_note}</small></dd>
+          </dl>
         </section>
 
         <section class="sg-panel">
           <div class="sg-panel-head">
             <h2>{sec_title}</h2>
-            <span class="sg-muted">Latest 8</span>
+            <span class="sg-muted">{latest}</span>
           </div>
-          <ul class="sg-list">
+          <ul class="sg-list sg-audit-list">
             {audit_rows}
           </ul>
         </section>
-      </div>
-    </main>"#,
+      </div>"#,
+        pagehead = page_head(
+            title,
+            tt(
+                "Control-plane health, managed nodes and recent security activity at a glance.",
+                "一览控制面健康状况、受管节点与近期安全活动。"
+            ),
+            &format!(
+                r#"<a class="sg-btn" href="/console/nodes?lang={lang}">{n}</a><a class="sg-btn sg-btn-primary" href="/console/hub?lang={lang}">{h}</a>"#,
+                n = tt("Manage nodes", "管理节点"),
+                h = tt("Hub &amp; reload", "Hub 与热重载"),
+            ),
+        ),
+        kpi_aria = tt("Summary", "摘要"),
+        pending_lbl = tt("Pending Device Flow", "待审批 Device Flow"),
+        role_lbl = tt("Role", "角色"),
+        hub_lbl = tt("Hub", "Hub"),
+        supernet_lbl = tt("Authoritative supernet", "权威超网"),
+        supernet_note = tt(
+            "RFC 1918 only (CGNAT rejected)",
+            "仅限 RFC 1918（拒绝 CGNAT）"
+        ),
+        uds_lbl = tt("UDS control socket", "UDS 控制套接字"),
+        uds_note = tt("0600 local data-plane boundary", "0600 本机数据面边界"),
+        latest = tt("Latest 8", "最近 8 条"),
         hubs = summary.hub_count,
         hub_id = escape_html(&cfg.default_hub.id),
         subnet = escape_html(&cfg.ipam.default_hub_subnet),
@@ -450,6 +703,11 @@ pub fn render_overview(
             "TLS 1.3"
         } else {
             "Loopback HTTP"
+        },
+        tls_cls = if cfg.server.tls_enabled() {
+            "sg-good"
+        } else {
+            "sg-info"
         },
         hub_name = escape_html(&cfg.default_hub.display_name),
         endpoint = escape_html(&cfg.default_hub.endpoint),
@@ -630,63 +888,74 @@ pub fn render_nodes(
     let can_profile = current.access().allows(OperatorCapability::NodeProfile);
     let can_route = current.access().allows(OperatorCapability::Routing);
 
+    let zh = locale == Locale::ZhCn;
+    let tt = |en: &'static str, cn: &'static str| if zh { cn } else { en };
     let node_rows = if nodes.is_empty() {
-        r#"<li><span class="sg-muted">No nodes provisioned yet.</span></li>"#.to_owned()
+        format!(
+            r#"<tr><td colspan="8" class="sg-empty">{}</td></tr>"#,
+            tt("No nodes provisioned yet.", "尚未创建任何节点。")
+        )
     } else {
         nodes
             .iter()
             .map(|n| {
-                let exports_text = if n.exports.is_empty() {
-                    "—".to_owned()
-                } else {
-                    n.exports.join(", ")
-                };
                 let badge = if n.status == "suspended" {
                     "sg-warn"
                 } else {
                     "sg-good"
                 };
-                let actions = format!(
-                    "{bundle_btns}{toggle_btn}{del_btn}",
-                    bundle_btns = if can_onboard && n.status != "suspended" {
-                        format!(
-                            r#"<button type="button" class="sg-btn" data-issue-bundle="{id}" data-bundle-format="routeros_rsc">.rsc</button>
-                               <button type="button" class="sg-btn" data-issue-bundle="{id}" data-bundle-format="json">.json</button>
-                               <button type="button" class="sg-btn" data-issue-bundle="{id}" data-bundle-format="openwrt">OpenWrt</button>
-                               <button type="button" class="sg-btn" data-issue-bundle="{id}" data-bundle-format="linux-systemd">systemd</button>"#,
-                            id = escape_html(&n.id)
-                        )
+                let bundle_btns = if can_onboard && n.status != "suspended" {
+                    format!(
+                        r#"<span class="sg-bundle-group" role="group" aria-label="{lbl}"><span class="sg-bundle-label">{lbl}</span><button type="button" class="sg-btn" data-issue-bundle="{id}" data-bundle-format="routeros_rsc">.rsc</button><button type="button" class="sg-btn" data-issue-bundle="{id}" data-bundle-format="json">.json</button><button type="button" class="sg-btn" data-issue-bundle="{id}" data-bundle-format="openwrt">OpenWrt</button><button type="button" class="sg-btn" data-issue-bundle="{id}" data-bundle-format="linux-systemd">systemd</button></span>"#,
+                        id = escape_html(&n.id),
+                        lbl = tt("Bundle", "离线包"),
+                    )
+                } else {
+                    String::new()
+                };
+                let toggle_btn = if can_profile {
+                    let next_enabled = if n.status == "suspended" { "true" } else { "false" };
+                    let label = if n.status == "suspended" {
+                        tt("Enable", "启用")
                     } else {
-                        String::new()
-                    },
-                    toggle_btn = if can_profile {
-                        let next_enabled = if n.status == "suspended" { "true" } else { "false" };
-                        let label = if n.status == "suspended" { "Enable" } else { "Suspend" };
-                        format!(
-                            r#"<button type="button" class="sg-btn" data-toggle-node="{id}" data-next-enabled="{next_enabled}">{label}</button>"#,
-                            id = escape_html(&n.id)
-                        )
-                    } else {
-                        String::new()
-                    },
-                    del_btn = if can_profile {
-                        format!(
-                            r#"<button type="button" class="sg-btn" data-delete-node="{id}">Delete</button>"#,
-                            id = escape_html(&n.id)
-                        )
-                    } else {
-                        String::new()
-                    },
-                );
+                        tt("Suspend", "暂停")
+                    };
+                    format!(
+                        r#"<button type="button" class="sg-btn" data-toggle-node="{id}" data-next-enabled="{next_enabled}">{label}</button>"#,
+                        id = escape_html(&n.id)
+                    )
+                } else {
+                    String::new()
+                };
+                let del_btn = if can_profile {
+                    format!(
+                        r#"<button type="button" class="sg-btn sg-btn-danger" data-delete-node="{id}">{label}</button>"#,
+                        id = escape_html(&n.id),
+                        label = tt("Delete", "删除"),
+                    )
+                } else {
+                    String::new()
+                };
+                let exports_html = if n.exports.is_empty() {
+                    r#"<span class="sg-muted">—</span>"#.to_owned()
+                } else {
+                    n.exports
+                        .iter()
+                        .map(|c| format!(r#"<span class="sg-pill-code">{}</span>"#, escape_html(c)))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
                 format!(
-                    r#"<li>
-                      <div>
-                        <span class="sg-code">#{pid} {name}</span>
-                        <span class="sg-badge {badge}">{status}</span>
-                        <small>{dname} · {ntype} · {ip} · MTU {mtu} · exports: {exports}</small>
-                      </div>
-                      <div class="sg-actions">{actions}</div>
-                    </li>"#,
+                    r#"<tr>
+                      <td class="sg-num sg-code sg-muted">{pid}</td>
+                      <td><strong>{name}</strong><small class="sg-cell-sub">{dname}</small></td>
+                      <td><span class="sg-type">{ntype}</span></td>
+                      <td><span class="sg-pill-code">{ip}</span></td>
+                      <td class="sg-num">{mtu}</td>
+                      <td><div class="sg-pill-row">{exports_html}</div></td>
+                      <td><span class="sg-badge {badge}">{status}</span></td>
+                      <td class="sg-cell-actions"><div class="sg-actions sg-actions-end">{bundle_btns}{toggle_btn}{del_btn}</div></td>
+                    </tr>"#,
                     pid = n.peer_id,
                     name = escape_html(&n.name),
                     status = escape_html(&n.status),
@@ -694,7 +963,6 @@ pub fn render_nodes(
                     ntype = n.node_type.as_str(),
                     ip = escape_html(&n.overlay_ip),
                     mtu = n.mtu,
-                    exports = escape_html(&exports_text),
                 )
             })
             .collect::<Vec<_>>()
@@ -703,48 +971,65 @@ pub fn render_nodes(
 
     let create_node_panel = if can_onboard {
         format!(
-            r#"<section class="sg-panel">
-          <div class="sg-panel-head">
-            <h2>{add_node_title}</h2>
-            <span class="sg-muted">{subnet}</span>
-          </div>
+            r#"<details class="sg-disclosure" id="provision-node">
+          <summary>{add_node_title}<span class="sg-muted">{subnet}</span></summary>
+          <div class="sg-disclosure-body">
           <form class="sg-form" data-create-node-form>
-            <input name="name" placeholder="node-name (e.g. bj-office-gw)" required>
-            <input name="display_name" placeholder="Display Name" required>
-            <select name="node_type">
-              <option value="general_host">general_host</option>
-              <option value="network_device">network_device</option>
-              <option value="edge_node">edge_node</option>
-            </select>
-            <input name="exports" placeholder="Exported RFC1918 CIDRs (comma-separated, optional)">
-            <button type="submit" class="sg-btn sg-btn-primary">{btn_add}</button>
+            <div class="sg-form-grid">
+              <label>{l_name}<input name="name" placeholder="node-name (e.g. bj-office-gw)" required></label>
+              <label>{l_display}<input name="display_name" placeholder="Display Name" required></label>
+              <label>{l_type}<select name="node_type">
+                <option value="general_host">general_host</option>
+                <option value="network_device">network_device</option>
+                <option value="edge_node">edge_node</option>
+              </select></label>
+              <label>{l_exports}<input name="exports" placeholder="192.168.10.0/24, 192.168.11.0/24"></label>
+            </div>
+            <div class="sg-form-actions sg-actions-end"><button type="submit" class="sg-btn sg-btn-primary">{btn_add}</button></div>
           </form>
           <p class="sg-status" data-node-status aria-live="polite"></p>
-        </section>"#,
+          </div>
+        </details>"#,
             subnet = escape_html(&cfg.ipam.default_hub_subnet),
+            l_name = tt("Node name", "节点名称"),
+            l_display = tt("Display name", "显示名"),
+            l_type = tt("Node type", "节点类型"),
+            l_exports = tt(
+                "Exported RFC 1918 CIDRs (comma-separated, optional)",
+                "导出的 RFC 1918 网段（逗号分隔，可选）"
+            ),
         )
     } else {
         String::new()
     };
 
     let group_rows = if groups.is_empty() {
-        r#"<li><span class="sg-muted">No LAN groups configured.</span></li>"#.to_owned()
+        format!(
+            r#"<tr><td colspan="3" class="sg-empty">{}</td></tr>"#,
+            tt("No LAN groups configured.", "尚未配置局域网互通组。")
+        )
     } else {
         groups
             .iter()
             .map(|g| {
                 let del_btn = if can_route {
                     format!(
-                        r#"<button type="button" class="sg-btn" data-delete-group="{id}">Delete</button>"#,
-                        id = escape_html(&g.id)
+                        r#"<button type="button" class="sg-btn sg-btn-danger" data-delete-group="{id}">{label}</button>"#,
+                        id = escape_html(&g.id),
+                        label = tt("Delete", "删除"),
                     )
                 } else {
                     String::new()
                 };
                 format!(
-                    r#"<li><div><span class="sg-code">{name}</span><small>members: {members}</small></div><div>{del_btn}</div></li>"#,
+                    r#"<tr><td><strong class="sg-code">{name}</strong></td><td><div class="sg-pill-row">{members}</div></td><td class="sg-cell-actions"><div class="sg-actions sg-actions-end">{del_btn}</div></td></tr>"#,
                     name = escape_html(&g.name),
-                    members = escape_html(&g.member_names.join(", ")),
+                    members = g
+                        .member_names
+                        .iter()
+                        .map(|m| format!(r#"<span class="sg-pill-code">{}</span>"#, escape_html(m)))
+                        .collect::<Vec<_>>()
+                        .join(" "),
                 )
             })
             .collect::<Vec<_>>()
@@ -753,47 +1038,81 @@ pub fn render_nodes(
 
     let create_group_panel = if can_route {
         format!(
-            r#"<section class="sg-panel">
-          <div class="sg-panel-head">
-            <h2>{add_group_title}</h2>
-            <span class="sg-muted">Symmetric routed_hub ACL</span>
-          </div>
+            r#"<details class="sg-disclosure" id="create-group">
+          <summary>{add_group_title}<span class="sg-muted">Symmetric routed_hub ACL</span></summary>
+          <div class="sg-disclosure-body">
           <form class="sg-form" data-create-group-form>
-            <input name="name" placeholder="group-name (e.g. office-mesh)" required>
-            <input name="member_node_ids" placeholder="Node IDs (comma-separated, >= 2)" required>
-            <button type="submit" class="sg-btn sg-btn-primary">{btn_group}</button>
+            <div class="sg-form-grid">
+              <label>{l_gname}<input name="name" placeholder="group-name (e.g. office-mesh)" required></label>
+              <label>{l_members}<input name="member_node_ids" placeholder="Node IDs (comma-separated, >= 2)" required></label>
+            </div>
+            <div class="sg-form-actions sg-actions-end"><button type="submit" class="sg-btn sg-btn-primary">{btn_group}</button></div>
           </form>
           <p class="sg-status" data-group-status aria-live="polite"></p>
-        </section>"#
+          </div>
+        </details>"#,
+            l_gname = tt("Group name", "互通组名称"),
+            l_members = tt(
+                "Member node IDs (comma-separated, >= 2)",
+                "成员节点 ID（逗号分隔，至少 2 个）"
+            ),
         )
     } else {
         String::new()
     };
+    let suspended = nodes.iter().filter(|n| n.status == "suspended").count();
+    let exported: usize = nodes.iter().map(|n| n.exports.len()).sum();
 
     let body = format!(
-        r#"<main class="sg-main">
-      <div class="sg-split">
-        <section class="sg-panel">
+        r#"{pagehead}
+      <section class="sg-kpi-grid sg-kpi-3">
+        <article class="sg-kpi"><div class="sg-kpi-label">{k_nodes}</div><div class="sg-kpi-value">{node_count}</div><div class="sg-kpi-meta">{k_suspended}: {suspended}</div></article>
+        <article class="sg-kpi"><div class="sg-kpi-label">{groups_title}</div><div class="sg-kpi-value">{group_count}</div><div class="sg-kpi-meta">Symmetric routed_hub ACL</div></article>
+        <article class="sg-kpi"><div class="sg-kpi-label">{k_exports}</div><div class="sg-kpi-value">{exported}</div><div class="sg-kpi-meta">{subnet}</div></article>
+      </section>
+      {create_node_panel}
+      <section class="sg-panel">
           <div class="sg-panel-head">
             <h2>{nodes_title}</h2>
             <span class="sg-muted">{node_count} nodes · Rename/retype preserves IP &amp; PSK</span>
           </div>
-          <ul class="sg-list">{node_rows}</ul>
+          <div class="sg-table-wrap"><table class="sg-table sg-nodes-table">
+            <thead><tr><th class="sg-num">#</th><th>{h_node}</th><th>{h_type}</th><th>{h_ip}</th><th class="sg-num">MTU</th><th>{h_exports}</th><th>{h_status}</th><th class="sg-th-actions">{h_actions}</th></tr></thead>
+            <tbody>{node_rows}</tbody>
+          </table></div>
           <p class="sg-status" data-bundle-status aria-live="polite"></p>
-        </section>
-        {create_node_panel}
-      </div>
-      <div class="sg-split">
-        <section class="sg-panel">
+      </section>
+      {create_group_panel}
+      <section class="sg-panel">
           <div class="sg-panel-head">
             <h2>{groups_title}</h2>
             <span class="sg-muted">{group_count} groups</span>
           </div>
-          <ul class="sg-list">{group_rows}</ul>
-        </section>
-        {create_group_panel}
-      </div>
-    </main>"#,
+          <div class="sg-table-wrap"><table class="sg-table">
+            <thead><tr><th>{h_group}</th><th>{h_members}</th><th class="sg-th-actions">{h_actions}</th></tr></thead>
+            <tbody>{group_rows}</tbody>
+          </table></div>
+      </section>"#,
+        pagehead = page_head(
+            title,
+            tt(
+                "Provision spoke nodes, issue one-time offline bundles and group LANs for symmetric routing.",
+                "创建分支节点、签发一次性离线配置包，并将局域网编组实现对称互通。"
+            ),
+            "",
+        ),
+        k_nodes = tt("Managed nodes", "受管节点"),
+        k_suspended = tt("Suspended", "已暂停"),
+        k_exports = tt("Exported LAN CIDRs", "导出局域网网段"),
+        subnet = escape_html(&cfg.ipam.default_hub_subnet),
+        h_node = tt("Node", "节点"),
+        h_type = tt("Type", "类型"),
+        h_ip = tt("Overlay IP", "Overlay IP"),
+        h_exports = tt("Exported LANs", "导出局域网"),
+        h_status = tt("Status", "状态"),
+        h_actions = tt("Actions", "操作"),
+        h_group = tt("Group", "互通组"),
+        h_members = tt("Members", "成员"),
         node_count = nodes.len(),
         group_count = groups.len(),
     );
@@ -855,14 +1174,21 @@ pub fn render_hub(
         String::new()
     };
 
+    let zh = locale == Locale::ZhCn;
+    let tt = |en: &'static str, cn: &'static str| if zh { cn } else { en };
     let snap_rows = if snapshots.is_empty() {
-        r#"<li><span class="sg-muted">No reload snapshots recorded yet.</span></li>"#.to_owned()
+        format!(
+            r#"<li><span class="sg-muted">{}</span></li>"#,
+            tt("No reload snapshots recorded yet.", "尚无重载快照记录。")
+        )
     } else {
         snapshots
             .iter()
             .map(|s| {
                 let badge = if s.status == "applied" {
                     "sg-good"
+                } else if s.status == "rolled_back" {
+                    "sg-bad"
                 } else {
                     "sg-warn"
                 };
@@ -886,25 +1212,30 @@ pub fn render_hub(
     };
 
     let bundle_rows = if bundles.is_empty() {
-        r#"<li><span class="sg-muted">No offline bundles issued yet.</span></li>"#.to_owned()
+        format!(
+            r#"<li><span class="sg-muted">{}</span></li>"#,
+            tt("No offline bundles issued yet.", "尚未签发离线配置包。")
+        )
     } else {
         bundles
             .iter()
             .map(|b| {
                 let (state_label, badge) = if b.consumed_at.is_some() {
-                    ("consumed", "sg-muted")
+                    (tt("consumed", "已使用"), "")
                 } else if now >= b.expires_at {
-                    ("expired", "sg-warn")
+                    (tt("expired", "已过期"), "sg-warn")
                 } else {
-                    ("active", "sg-good")
+                    (tt("active", "有效"), "sg-good")
                 };
                 format!(
-                    r#"<li><div><span class="sg-code">{node} · {fmt}</span><small>id={id} · by {actor} · exp={exp}</small></div><span class="sg-badge {badge}">{state_label}</span></li>"#,
+                    r#"<li><div><span class="sg-code">{node}</span> <span class="sg-type">{fmt}</span><small><span class="sg-code">{id}</span> · {by} {actor} · {expires} {exp}</small></div><span class="sg-badge {badge}">{state_label}</span></li>"#,
+                    by = tt("by", "签发人"),
+                    expires = tt("expires", "过期"),
+                    exp = escape_html(&fmt_ts(b.expires_at)),
                     node = escape_html(&b.node_name),
                     fmt = b.format.as_str(),
                     id = escape_html(&b.id),
                     actor = escape_html(&b.created_by),
-                    exp = b.expires_at,
                 )
             })
             .collect::<Vec<_>>()
@@ -912,35 +1243,51 @@ pub fn render_hub(
     };
 
     let body = format!(
-        r#"<main class="sg-main">
+        r#"{pagehead}
       <section class="sg-panel">
         <div class="sg-panel-head">
           <h2>{hub_title}</h2>
           {reload_action}
         </div>
-        <ul class="sg-list">
-          <li><div><span class="sg-code">{hub_id}</span><small>config={cfg_path} · uds={uds}</small></div><span class="sg-badge sg-good">rev {rev} · {role}</span></li>
-          <li><div><span class="sg-code">Candidate Preview</span><small>{peers} active peers · sha256:{sha_short}…</small></div><span class="sg-badge">zero plaintext PSK in SQLite</span></li>
-        </ul>
+        <dl class="sg-facts sg-facts-hub">
+          <dt>Hub</dt><dd><span class="sg-code">{hub_id}</span> <span class="sg-badge sg-good">rev {rev} · {role}</span></dd>
+          <dt>{l_cfg}</dt><dd><span class="sg-code">{cfg_path}</span></dd>
+          <dt>{l_uds}</dt><dd><span class="sg-code">{uds}</span></dd>
+          <dt>{l_preview}</dt><dd>{peers} {l_peers} · <span class="sg-code">sha256:{sha_short}…</span> <span class="sg-badge sg-info">{l_nopsk}</span></dd>
+        </dl>
         <p class="sg-status" data-hub-reload-status aria-live="polite"></p>
       </section>
       <div class="sg-split">
         <section class="sg-panel">
           <div class="sg-panel-head">
             <h2>{snap_title}</h2>
-            <span class="sg-muted">{snap_count} records</span>
+            <span class="sg-muted">{snap_count} {l_records}</span>
           </div>
           <ul class="sg-list">{snap_rows}</ul>
         </section>
         <section class="sg-panel">
           <div class="sg-panel-head">
             <h2>{bundle_title}</h2>
-            <span class="sg-muted">{bundle_count} issued</span>
+            <span class="sg-muted">{bundle_count} {l_issued}</span>
           </div>
           <ul class="sg-list">{bundle_rows}</ul>
         </section>
-      </div>
-    </main>"#,
+      </div>"#,
+        pagehead = page_head(
+            title,
+            tt(
+                "Compile the candidate Hub config, validate it with subnetrad --check and reload atomically with rollback.",
+                "编译候选 Hub 配置，经 subnetrad --check 校验后原子热重载，失败自动回滚。"
+            ),
+            "",
+        ),
+        l_cfg = tt("Config file", "配置文件"),
+        l_uds = tt("UDS control socket", "UDS 控制套接字"),
+        l_preview = tt("Candidate preview", "候选配置预览"),
+        l_peers = tt("active peers", "个活动对等体"),
+        l_nopsk = tt("zero plaintext PSK in SQLite", "SQLite 中无明文 PSK"),
+        l_records = tt("records", "条记录"),
+        l_issued = tt("issued", "个已签发"),
         hub_id = escape_html(&cfg.default_hub.id),
         cfg_path = escape_html(&cfg.default_hub.config_path),
         uds = escape_html(&cfg.default_hub.uds_socket),
@@ -1021,8 +1368,8 @@ pub fn render_onboarding(
             .map(|r| {
                 let actions = if can_onboard && r.state == "pending" {
                     format!(
-                        r#"<button type="button" class="sg-btn sg-btn-sm" data-df-approve="{code}">{approve_lbl}</button>
-                           <button type="button" class="sg-btn sg-btn-sm" data-df-deny="{code}">{deny_lbl}</button>"#,
+                        r#"<button type="button" class="sg-btn sg-btn-sm sg-btn-primary" data-df-approve="{code}">{approve_lbl}</button>
+                           <button type="button" class="sg-btn sg-btn-sm sg-btn-danger" data-df-deny="{code}">{deny_lbl}</button>"#,
                         code = escape_html(&r.user_code)
                     )
                 } else {
@@ -1031,19 +1378,19 @@ pub fn render_onboarding(
                 format!(
                     r#"<tr>
                         <td><code>{}</code></td>
-                        <td>{}</td>
-                        <td>{}</td>
+                        <td><strong>{}</strong></td>
+                        <td><span class="sg-type">{}</span></td>
                         <td><code>{}</code></td>
                         <td><code>{}</code></td>
                         <td>{}</td>
-                        <td>{actions}</td>
+                        <td class="sg-cell-actions">{actions}</td>
                     </tr>"#,
                     escape_html(&r.user_code),
                     escape_html(&r.requested_name),
                     escape_html(r.node_type.as_str()),
                     escape_html(r.reserved_overlay_ip.as_deref().unwrap_or("-")),
                     escape_html(&r.underlay_subnets.join(", ")),
-                    escape_html(&r.state),
+                    state_badge(&r.state),
                 )
             })
             .collect::<Vec<_>>()
@@ -1066,27 +1413,42 @@ pub fn render_onboarding(
 ",
         );
 
+    let zh = locale == Locale::ZhCn;
+    let tt = |en: &'static str, cn: &'static str| if zh { cn } else { en };
     let create_tok_form = if can_onboard {
         format!(
-            r#"<form class="sg-form-inline" data-create-enrtok-form>
-                <select name="node_type" class="sg-input">
+            r#"<details class="sg-disclosure" id="issue-token">
+              <summary>{create_tok_lbl}</summary>
+              <div class="sg-disclosure-body">
+              <form class="sg-form" data-create-enrtok-form>
+                <div class="sg-form-grid sg-form-grid-5">
+                <label>{l_type}<select name="node_type" class="sg-input">
                     <option value="general_host">general_host</option>
                     <option value="network_device">network_device</option>
                     <option value="edge_node">edge_node</option>
-                </select>
-                <input name="max_uses" type="number" min="1" max="10000" value="1" class="sg-input" placeholder="max_uses" required>
-                <input name="ttl_secs" type="number" min="60" max="2592000" value="86400" class="sg-input" placeholder="TTL (s)" required>
-                <select name="lan_group_id" class="sg-input">
-                    <option value="">(no LAN group scope)</option>
+                </select></label>
+                <label>{l_uses}<input name="max_uses" type="number" min="1" max="10000" value="1" class="sg-input" placeholder="max_uses" required></label>
+                <label>{l_ttl}<input name="ttl_secs" type="number" min="60" max="2592000" value="86400" class="sg-input" placeholder="TTL (s)" required></label>
+                <label>{l_group}<select name="lan_group_id" class="sg-input">
+                    <option value="">{l_nogroup}</option>
                     {group_options}
-                </select>
-                <input name="description" type="text" maxlength="256" class="sg-input" placeholder="Description">
-                <button type="submit" class="sg-btn">{create_tok_lbl}</button>
-            </form>
-            <p class="sg-muted" data-enrtok-status></p>"#
+                </select></label>
+                <label>{l_desc}<input name="description" type="text" maxlength="256" class="sg-input" placeholder="{l_desc}"></label>
+                </div>
+                <div class="sg-form-actions sg-actions-end"><button type="submit" class="sg-btn sg-btn-primary">{create_tok_lbl}</button></div>
+              </form>
+              <p class="sg-status" data-enrtok-status aria-live="polite"></p>
+              </div>
+            </details>"#,
+            l_type = tt("Node type", "节点类型"),
+            l_uses = tt("Max uses", "最大使用次数"),
+            l_ttl = tt("TTL (seconds)", "有效期（秒）"),
+            l_group = tt("LAN group scope", "局域网组范围"),
+            l_nogroup = tt("(no LAN group scope)", "（不限局域网组）"),
+            l_desc = tt("Description", "描述"),
         )
     } else {
-        format!(r#"<p class="sg-muted">{ro_notice}</p>"#)
+        format!(r#"<p class="sg-notice">{ro_notice}</p>"#)
     };
 
     let tok_rows = if tokens.is_empty() {
@@ -1102,9 +1464,10 @@ pub fn render_onboarding(
                 } else {
                     "active"
                 };
+                let status_html = state_badge(status);
                 let revoke_btn = if can_onboard && t.revoked_at.is_none() {
                     format!(
-                        r#"<button type="button" class="sg-btn sg-btn-sm" data-revoke-enrtok="{}">{revoke_lbl}</button>"#,
+                        r#"<button type="button" class="sg-btn sg-btn-sm sg-btn-danger" data-revoke-enrtok="{}">{revoke_lbl}</button>"#,
                         escape_html(&t.id)
                     )
                 } else {
@@ -1113,12 +1476,12 @@ pub fn render_onboarding(
                 format!(
                     r#"<tr>
                         <td><code>{}</code></td>
-                        <td>{}</td>
                         <td><code>{}</code></td>
-                        <td>{}/{}</td>
+                        <td><code>{}</code></td>
+                        <td class="sg-num">{}/{}</td>
                         <td>{}</td>
-                        <td>{}</td>
-                        <td>{revoke_btn}</td>
+                        <td>{status_html}</td>
+                        <td class="sg-cell-actions">{revoke_btn}</td>
                     </tr>"#,
                     escape_html(&t.id),
                     escape_html(t.node_type.as_str()),
@@ -1126,7 +1489,6 @@ pub fn render_onboarding(
                     t.used_count,
                     t.max_uses,
                     escape_html(&t.description),
-                    escape_html(status),
                 )
             })
             .collect::<Vec<_>>()
@@ -1134,50 +1496,92 @@ pub fn render_onboarding(
 ")
     };
 
+    let pending = requests.iter().filter(|r| r.state == "pending").count();
+    let active_tokens = tokens
+        .iter()
+        .filter(|t| t.revoked_at.is_none() && t.used_count < t.max_uses)
+        .count();
     let body = format!(
-        r#"<section class="sg-card">
+        r#"{pagehead}
+        <section class="sg-kpi-grid sg-kpi-3">
+            <article class="sg-kpi"><div class="sg-kpi-label">{k_pending}</div><div class="sg-kpi-value">{pending}</div><div class="sg-kpi-meta">{k_requests}: {req_total}</div></article>
+            <article class="sg-kpi"><div class="sg-kpi-label">{k_active_tokens}</div><div class="sg-kpi-value">{active_tokens}</div><div class="sg-kpi-meta">{k_tokens}: {tok_total}</div></article>
+            <article class="sg-kpi"><div class="sg-kpi-label">{k_key}</div><div class="sg-kpi-value sg-kpi-code">{key_short}</div><div class="sg-kpi-meta">Ed25519</div></article>
+        </section>
+        <section class="sg-card">
             <h2>{df_heading}</h2>
-            <p class="sg-muted" data-df-status></p>
-            <table class="sg-table">
+            <p class="sg-status" data-df-status aria-live="polite"></p>
+            <div class="sg-table-wrap"><table class="sg-table">
                 <thead>
                     <tr>
-                        <th>Code</th>
-                        <th>Node</th>
-                        <th>Type</th>
-                        <th>Reserved IP</th>
-                        <th>Underlay</th>
-                        <th>State</th>
-                        <th>Actions</th>
+                        <th>{h_code}</th>
+                        <th>{h_node}</th>
+                        <th>{h_type}</th>
+                        <th>{h_ip}</th>
+                        <th>{h_underlay}</th>
+                        <th>{h_state}</th>
+                        <th class="sg-th-actions">{h_actions}</th>
                     </tr>
                 </thead>
                 <tbody>{df_rows}</tbody>
-            </table>
+            </table></div>
         </section>
+        {create_tok_form}
         <section class="sg-card">
             <h2>{tok_heading}</h2>
-            {create_tok_form}
-            <table class="sg-table">
+            <div class="sg-table-wrap"><table class="sg-table">
                 <thead>
                     <tr>
                         <th>ID</th>
-                        <th>Scope</th>
-                        <th>LAN Group</th>
-                        <th>Uses</th>
-                        <th>Description</th>
-                        <th>Status</th>
-                        <th>Actions</th>
+                        <th>{h_scope}</th>
+                        <th>{h_group}</th>
+                        <th class="sg-num">{h_uses}</th>
+                        <th>{h_desc}</th>
+                        <th>{h_status}</th>
+                        <th class="sg-th-actions">{h_actions}</th>
                     </tr>
                 </thead>
                 <tbody>{tok_rows}</tbody>
-            </table>
+            </table></div>
         </section>
         <section class="sg-card">
             <h2>{key_heading}</h2>
-            <p>Key ID: <code>{}</code></p>
-            <p>Public Key (Ed25519): <code>{}</code></p>
+            <dl class="sg-facts">
+              <dt>Key ID</dt><dd><code>{key_id}</code></dd>
+              <dt>{l_pub}</dt><dd><code>{pub_key}</code></dd>
+            </dl>
         </section>"#,
-        escape_html(signing_key_id),
-        escape_html(signing_public_key),
+        pagehead = page_head(
+            title,
+            tt(
+                "Approve RFC 8628 device requests, issue scoped pre-auth tokens and pin the Hub signing key.",
+                "审批 RFC 8628 设备接入请求、签发作用域预授权令牌，并核对 Hub 签名公钥。"
+            ),
+            "",
+        ),
+        k_pending = tt("Pending requests", "待审批请求"),
+        k_requests = tt("Total requests", "请求总数"),
+        req_total = requests.len(),
+        k_active_tokens = tt("Active pre-auth tokens", "有效预授权令牌"),
+        k_tokens = tt("Issued", "已签发"),
+        tok_total = tokens.len(),
+        k_key = tt("Signing key ID", "签名密钥 ID"),
+        key_short = escape_html(signing_key_id),
+        h_code = tt("Code", "代码"),
+        h_node = tt("Node", "节点"),
+        h_type = tt("Type", "类型"),
+        h_ip = tt("Reserved IP", "预留 IP"),
+        h_underlay = tt("Underlay", "底层网段"),
+        h_state = tt("State", "状态"),
+        h_actions = tt("Actions", "操作"),
+        h_scope = tt("Scope", "作用域"),
+        h_group = tt("LAN group", "局域网组"),
+        h_uses = tt("Uses", "使用次数"),
+        h_desc = tt("Description", "描述"),
+        h_status = tt("Status", "状态"),
+        l_pub = tt("Public key (Ed25519)", "公钥（Ed25519）"),
+        key_id = escape_html(signing_key_id),
+        pub_key = escape_html(signing_public_key),
     );
 
     render_shell(
@@ -1284,27 +1688,27 @@ pub fn render_diagnostics_page(
 
                 format!(
                     r#"<tr>
-                        <td><strong>{}</strong><br><code>{}</code></td>
-                        <td><span class="sg-badge">{}</span></td>
+                        <td><strong>{}</strong><small class="sg-cell-sub"><code>{}</code></small></td>
+                        <td>{}</td>
                         <td><code>{}</code></td>
-                        <td>{}</td>
-                        <td><code>{}</code><br><span class="sg-muted">{}</span></td>
-                        <td>{}</td>
-                        <td>
-                            <form class="sg-form-inline" data-probe-form="{}">
-                                <select name="mode" class="sg-input">
+                        <td class="sg-num">{}</td>
+                        <td><code>{}</code><small class="sg-cell-sub">{}</small></td>
+                        <td class="sg-explain">{}</td>
+                        <td class="sg-cell-actions">
+                            <form class="sg-form-inline sg-probe-form" data-probe-form="{}">
+                                <select name="mode" class="sg-input" aria-label="Probe mode">
                                     <option value="tcp">TCP</option>
                                     <option value="pmtu">PMTU</option>
                                     <option value="icmp">ICMP</option>
                                 </select>
-                                <input name="port" type="number" min="1" max="65535" value="443" class="sg-input sg-input-sm" placeholder="Port">
+                                <input name="port" type="number" min="1" max="65535" value="443" class="sg-input sg-input-sm" placeholder="Port" aria-label="Port">
                                 <button type="submit" class="sg-btn sg-btn-sm">{run_probe_lbl}</button>
                             </form>
                         </td>
                     </tr>"#,
                     escape_html(&item.node.name),
                     escape_html(&item.node.overlay_ip),
-                    escape_html(item.liveness_state.as_str()),
+                    state_badge(item.liveness_state.as_str()),
                     escape_html(item.root_cause.as_str()),
                     escape_html(&age_str),
                     escape_html(&traffic_str),
@@ -1333,8 +1737,8 @@ pub fn render_diagnostics_page(
                     r#"<tr>
                         <td><code>{}</code></td>
                         <td><code>{}</code></td>
+                        <td><span class="sg-type">{}</span></td>
                         <td>{}</td>
-                        <td><span class="sg-badge">{}</span></td>
                         <td><code>{}</code></td>
                         <td><code>{}</code></td>
                         <td>{}</td>
@@ -1342,7 +1746,7 @@ pub fn render_diagnostics_page(
                     escape_html(&p.node_id),
                     escape_html(&p.target_ip),
                     escape_html(p.probe_kind.as_str()),
-                    escape_html(p.status.as_str()),
+                    state_badge(p.status.as_str()),
                     escape_html(&metric),
                     escape_html(p.root_cause_hint.as_str()),
                     escape_html(&p.detail),
@@ -1357,64 +1761,84 @@ pub fn render_diagnostics_page(
         Locale::ZhCn => ("实时网络拓扑", "打开拓扑页面"),
     };
     let lang = locale.html_lang();
+    let zh = locale == Locale::ZhCn;
+    let tt = |en: &'static str, cn: &'static str| if zh { cn } else { en };
+    let poll_action =
+        format!(r#"<button type="button" class="sg-btn" data-diag-poll-btn>{poll_btn}</button>"#);
     let body = format!(
-        r#"<section class="sg-card sg-topology-card">
-            <h2>{topo_heading} <a class="sg-muted sg-topo-pagelink" href="/console/topology?lang={lang}">{topo_link}</a></h2>
-            {topology_svg}
+        r#"{pagehead}
+        <section class="sg-grid" aria-label="{summary_heading}">
+            <div class="sg-stat sg-stat-online"><span class="sg-stat-label">{lbl_online}</span><strong>{c_online}</strong></div>
+            <div class="sg-stat sg-stat-degraded"><span class="sg-stat-label">{lbl_degraded}</span><strong>{c_degraded}</strong></div>
+            <div class="sg-stat sg-stat-offline"><span class="sg-stat-label">{lbl_offline}</span><strong>{c_offline}</strong></div>
+            <div class="sg-stat"><span class="sg-stat-label">{lbl_unknown}</span><strong>{c_unknown}</strong></div>
         </section>
-        {alerts_panel}
-        <section class="sg-card">
-            <h2>{summary_heading} (<code>{}</code>)</h2>
-            <div class="sg-grid">
-                <div class="sg-stat"><span class="sg-stat-label">{lbl_online}</span><strong>{}</strong></div>
-                <div class="sg-stat"><span class="sg-stat-label">{lbl_degraded}</span><strong>{}</strong></div>
-                <div class="sg-stat"><span class="sg-stat-label">{lbl_offline}</span><strong>{}</strong></div>
-                <div class="sg-stat"><span class="sg-stat-label">{lbl_unknown}</span><strong>{}</strong></div>
-            </div>
-            <div class="sg-mt-sm">
-                <button type="button" class="sg-btn" data-diag-poll-btn>{poll_btn}</button>
-                <span class="sg-muted" data-diag-status></span>
-            </div>
+        <section class="sg-card sg-topology-card">
+            <h2>{topo_heading} <a class="sg-muted sg-topo-pagelink" href="/console/topology?lang={lang}">{topo_link} →</a></h2>
+            {topology_svg}
         </section>
         <section class="sg-card">
             <h2>{peers_heading}</h2>
-            <table class="sg-table">
+            <p class="sg-muted sg-card-sub">{summary_heading} · Hub <code>{hub}</code> <span class="sg-status" data-diag-status aria-live="polite"></span></p>
+            <div class="sg-table-wrap"><table class="sg-table">
                 <thead>
                     <tr>
-                        <th>Node / Overlay IP</th>
-                        <th>Liveness</th>
-                        <th>Root Cause</th>
-                        <th>Last Seen</th>
-                        <th>Traffic &amp; Drop Deltas</th>
-                        <th>Explanation</th>
-                        <th>Active Probe</th>
+                        <th>{h_node}</th>
+                        <th>{h_live}</th>
+                        <th>{h_cause}</th>
+                        <th class="sg-num">{h_seen}</th>
+                        <th>{h_traffic}</th>
+                        <th>{h_explain}</th>
+                        <th>{h_probe}</th>
                     </tr>
                 </thead>
                 <tbody>{peer_rows}</tbody>
-            </table>
+            </table></div>
         </section>
+        {alerts_panel}
         <section class="sg-card">
             <h2>{probes_heading}</h2>
-            <table class="sg-table">
+            <div class="sg-table-wrap"><table class="sg-table">
                 <thead>
                     <tr>
-                        <th>Node ID</th>
-                        <th>Target IP</th>
-                        <th>Mode</th>
-                        <th>Status</th>
+                        <th>{h_nodeid}</th>
+                        <th>{h_target}</th>
+                        <th>{h_mode}</th>
+                        <th>{h_status}</th>
                         <th>RTT / PMTU</th>
-                        <th>Hint</th>
-                        <th>Detail</th>
+                        <th>{h_hint}</th>
+                        <th>{h_detail}</th>
                     </tr>
                 </thead>
                 <tbody>{probe_rows}</tbody>
-            </table>
+            </table></div>
         </section>"#,
-        escape_html(hub_id),
-        counts.online,
-        counts.degraded,
-        counts.offline,
-        counts.unknown,
+        pagehead = page_head(
+            title,
+            tt(
+                "Passive liveness from the Hub UDS, drop-counter root causes, isolated active probes and webhook alerts.",
+                "基于 Hub UDS 的被动探活、丢包计数根因分类、隔离主动探测与 Webhook 告警。"
+            ),
+            &poll_action,
+        ),
+        hub = escape_html(hub_id),
+        h_node = tt("Node / Overlay IP", "节点 / Overlay IP"),
+        h_live = tt("Liveness", "在线状态"),
+        h_cause = tt("Root cause", "根因"),
+        h_seen = tt("Last seen", "最近可见"),
+        h_traffic = tt("Traffic &amp; drop deltas", "流量与丢包增量"),
+        h_explain = tt("Explanation", "说明"),
+        h_probe = tt("Active probe", "主动探测"),
+        h_nodeid = tt("Node ID", "节点 ID"),
+        h_target = tt("Target IP", "目标 IP"),
+        h_mode = tt("Mode", "模式"),
+        h_status = tt("Status", "状态"),
+        h_hint = tt("Hint", "提示"),
+        h_detail = tt("Detail", "详情"),
+        c_online = counts.online,
+        c_degraded = counts.degraded,
+        c_offline = counts.offline,
+        c_unknown = counts.unknown,
     );
 
     render_shell(
@@ -1471,13 +1895,13 @@ pub fn render_audit_browser(
             .map(|ev| {
                 let badge = if ev.outcome == "ok" { "sg-good" } else { "sg-warn" };
                 format!(
-                    r#"<tr><td class="sg-code">#{id}</td><td><time datetime="{iso}">{iso}</time></td><td class="sg-code">{actor}</td><td class="sg-code">{action}</td><td>{tt}:<span class="sg-code">{tid}</span></td><td><span class="sg-badge {badge}">{outcome}</span></td><td>{detail}</td></tr>"#,
+                    r#"<tr><td class="sg-code sg-muted sg-nowrap">#{id}</td><td class="sg-nowrap"><time datetime="{iso}">{iso}</time></td><td class="sg-code sg-actor">{actor}</td><td class="sg-nowrap"><span class="sg-code">{action}</span></td><td class="sg-target">{tt}:<wbr><span class="sg-code">{tid_wbr}</span></td><td><span class="sg-badge {badge}">{outcome}</span></td><td class="sg-detail">{detail}</td></tr>"#,
                     id = ev.id,
                     iso = format_utc_iso(ev.created_at),
                     actor = escape_html(&ev.actor_id),
                     action = escape_html(&ev.action),
                     tt = escape_html(&ev.target_type),
-                    tid = escape_html(&ev.target_id),
+                    tid_wbr = escape_html(&ev.target_id).replace('_', "_<wbr>"),
                     outcome = escape_html(&ev.outcome),
                     detail = escape_html(&ev.detail),
                 )
@@ -1520,39 +1944,46 @@ pub fn render_audit_browser(
     let export_qs_csv = audit_query_string(q, lang, offset, limit, Some("csv"));
 
     let body = format!(
-        r#"<main class="sg-main">
+        r#"{pagehead}
       <section class="sg-panel">
         <div class="sg-panel-head">
           <h2>{title}</h2>
           <span class="sg-muted">{showing} {shown_from}–{shown_to} / {total}</span>
         </div>
         {error_html}
-        <form class="sg-form" method="get" action="/console/audit">
+        <form class="sg-filter" method="get" action="/console/audit">
           <input type="hidden" name="lang" value="{lang}">
-          <label>{lbl_action} <input type="text" name="action_prefix" maxlength="64" value="{v_prefix}" placeholder="node."></label>
-          <label>{lbl_actor} <input type="text" name="actor" maxlength="64" value="{v_actor}"></label>
-          <label>{lbl_target} <input type="text" name="target_type" maxlength="32" value="{v_target}" placeholder="node"></label>
-          <label>{lbl_since} <input type="text" name="since" maxlength="32" value="{v_since}" placeholder="2026-12-01"></label>
-          <label>{lbl_until} <input type="text" name="until" maxlength="32" value="{v_until}" placeholder="2026-12-31"></label>
-          <label>{lbl_limit} <input type="number" name="limit" min="1" max="500" value="{limit}"></label>
+          <label>{lbl_action}<input type="text" name="action_prefix" maxlength="64" value="{v_prefix}" placeholder="node."></label>
+          <label>{lbl_actor}<input type="text" name="actor" maxlength="64" value="{v_actor}"></label>
+          <label>{lbl_target}<input type="text" name="target_type" maxlength="32" value="{v_target}" placeholder="node"></label>
+          <label>{lbl_since}<input type="text" name="since" maxlength="32" value="{v_since}" placeholder="2026-12-01"></label>
+          <label>{lbl_until}<input type="text" name="until" maxlength="32" value="{v_until}" placeholder="2026-12-31"></label>
+          <label class="sg-filter-limit">{lbl_limit}<input type="number" name="limit" min="1" max="500" value="{limit}"></label>
           <div class="sg-form-actions">
-            <button type="submit" class="sg-btn sg-btn-primary">{btn_filter}</button>
-            <a class="sg-btn" href="/console/audit?lang={lang}">{btn_reset}</a>
             <a class="sg-btn" href="/api/v1/audit?{export_qs_json}">{btn_json}</a>
             <a class="sg-btn" href="/api/v1/audit?{export_qs_csv}">{btn_csv}</a>
+            <a class="sg-btn" href="/console/audit?lang={lang}">{btn_reset}</a>
+            <button type="submit" class="sg-btn sg-btn-primary">{btn_filter}</button>
           </div>
         </form>
         <div class="sg-table-wrap">
-          <table class="sg-table">
+          <table class="sg-table sg-audit-table">
             <thead><tr><th>#</th><th>{col_time}</th><th>{lbl_actor}</th><th>{col_action}</th><th>{col_target}</th><th>{col_outcome}</th><th>{col_detail}</th></tr></thead>
             <tbody>
             {rows}
             </tbody>
           </table>
         </div>
-        <div class="sg-form-actions">{prev_link} {next_link}</div>
-      </section>
-    </main>"#,
+        <div class="sg-pagination">{prev_link} {next_link}</div>
+      </section>"#,
+        pagehead = page_head(
+            title,
+            t(
+                "Tamper-evident record of operator, node and system actions. Filter, page and export as JSON or CSV.",
+                "操作员、节点与系统操作的审计记录，支持筛选、分页，并可导出 JSON 或 CSV。"
+            ),
+            "",
+        ),
         showing = t("Showing", "显示"),
         lbl_action = t("Action prefix", "动作前缀"),
         lbl_actor = t("Actor", "操作者"),
@@ -1715,17 +2146,23 @@ pub fn render_operators_admin(
             <thead><tr><th>{h_user}</th><th>{h_role}</th><th>{h_caps}</th><th>{h_status}</th><th>{h_pk}</th><th>{h_sess}</th><th>{h_created} / {h_updated}</th><th>{h_actions}</th></tr></thead>
             <tbody>{rows}</tbody>
           </table></div>
-          <form class="sg-form" data-op-create>
-            <h3>{create_title}</h3>
-            <label>{h_user} <input name="username" required minlength="3" maxlength="64" autocomplete="off"></label>
-            <label>{h_display} <input name="display_name" maxlength="128" autocomplete="off"></label>
-            <label>{h_password} <input name="password" type="password" required minlength="10" autocomplete="new-password"></label>
-            <label>{h_role} <select name="access_level"><option value="viewer">viewer</option><option value="operator" selected>operator</option><option value="admin">admin</option></select></label>
-            <label>{h_caps} <input name="capabilities" type="number" min="0" max="63" value="0"></label>
-            <button type="submit" class="sg-btn sg-btn-primary">{create_btn}</button>
-          </form>
           <p class="sg-status" data-op-admin-status aria-live="polite"></p>
-        </section>"#,
+        </section>
+        <details class="sg-disclosure" id="create-operator">
+          <summary>{create_title}</summary>
+          <div class="sg-disclosure-body">
+          <form class="sg-form" data-op-create>
+            <div class="sg-form-grid">
+            <label>{h_user}<input name="username" required minlength="3" maxlength="64" autocomplete="off"></label>
+            <label>{h_display}<input name="display_name" maxlength="128" autocomplete="off"></label>
+            <label>{h_password}<input name="password" type="password" required minlength="10" autocomplete="new-password"></label>
+            <label>{h_role}<select name="access_level"><option value="viewer">viewer</option><option value="operator" selected>operator</option><option value="admin">admin</option></select></label>
+            <label>{h_caps}<input name="capabilities" type="number" min="0" max="63" value="0"></label>
+            </div>
+            <div class="sg-form-actions sg-actions-end"><button type="submit" class="sg-btn sg-btn-primary">{create_btn}</button></div>
+          </form>
+          </div>
+        </details>"#,
             title = t("Operators (Admin)", "操作员（管理员）"),
             review_note = t(
                 "Mutations require two-step review confirmation",
@@ -1817,7 +2254,8 @@ pub fn render_operators_admin(
     };
 
     let body = format!(
-        r#"<main class="sg-main">
+        r#"{pagehead}
+      {operators_panel}
       <section class="sg-panel">
         <div class="sg-panel-head">
           <h2>{my_pk_title}</h2>
@@ -1826,7 +2264,6 @@ pub fn render_operators_admin(
         <ul class="sg-list">{pk_rows}</ul>
         <p class="sg-status" data-passkey-status aria-live="polite"></p>
       </section>
-      {operators_panel}
       <section class="sg-panel">
         <div class="sg-panel-head"><h2>{sessions_title}</h2></div>
         <div class="sg-table-wrap"><table class="sg-table">
@@ -1870,6 +2307,14 @@ pub fn render_operators_admin(
         h_expires = t("Expires (UTC)", "过期时间（UTC）"),
         h_label = t("Label", "标签"),
         h_actions = t("Actions", "操作"),
+        pagehead = page_head(
+            t("Operators &amp; Passkeys", "操作员与通行密钥"),
+            t(
+                "Manage console operators, active sessions, WebAuthn passkeys and review key status.",
+                "管理控制台操作员、活动会话、WebAuthn 通行密钥，并查看密钥状态。"
+            ),
+            "",
+        ),
         key_status_panel = match key_status.filter(|_| admin) {
             Some(ks) => render_key_status_panel(locale, ks),
             None => String::new(),
@@ -2066,8 +2511,7 @@ pub fn render_alerts_panel(
     };
     format!(
         r#"<section class="sg-card sg-alerts-card">
-            <h2>{heading}</h2>
-            <p>{status_html}</p>
+            <div class="sg-alert-row"><h2>{heading}</h2><div class="sg-alert-status">{status_html}</div></div>
             {flash_html}
             {button}
         </section>"#
@@ -2087,18 +2531,28 @@ pub fn render_topology_page(
         Locale::ZhCn => ("网络拓扑", "返回链路诊断"),
     };
     let lang = locale.html_lang();
+    let zh = locale == Locale::ZhCn;
     let body = format!(
-        r#"<section class="sg-card sg-topology-card">
-            <h2>{title}</h2>
+        r#"{pagehead}
+        <section class="sg-card sg-topology-card">
             {topology_svg}
-            <p class="sg-mt-sm"><a href="/console/diagnostics?lang={lang}">{back}</a> · <a href="/api/v1/topology"><code>GET /api/v1/topology</code></a></p>
-        </section>"#
+            <p class="sg-card-foot"><a href="/api/v1/topology"><code>GET /api/v1/topology</code></a></p>
+        </section>"#,
+        pagehead = page_head(
+            title,
+            if zh {
+                "本地 Hub、远端 Hub 与受管节点的实时连接关系；连线与状态条颜色表示在线状态。"
+            } else {
+                "Live relationships between the local Hub, remote Hubs and managed nodes; link and bar colours show liveness."
+            },
+            &format!(r#"<a class="sg-btn" href="/console/diagnostics?lang={lang}">← {back}</a>"#),
+        ),
     );
     render_shell(
         title,
         locale,
         version,
-        "diagnostics",
+        "topology",
         Some(operator),
         Some(csrf_token),
         &body,

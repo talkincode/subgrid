@@ -31,7 +31,7 @@ pub struct NodeDiagnosticSummary {
     pub latest_probe: Option<ProbeRunRecord>,
 }
 
-fn build_overview_items(
+pub(crate) fn build_overview_items(
     state: &AppState,
 ) -> Result<
     (

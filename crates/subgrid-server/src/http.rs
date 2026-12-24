@@ -732,6 +732,11 @@ async fn console_asset(AxumPath(path): AxumPath<String>) -> Response {
         "logo.svg" => {
             ([(header::CONTENT_TYPE, "image/svg+xml")], console::LOGO_SVG).into_response()
         }
+        "favicon.svg" => (
+            [(header::CONTENT_TYPE, "image/svg+xml")],
+            console::FAVICON_SVG,
+        )
+            .into_response(),
         _ => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
 }
@@ -768,7 +773,7 @@ async fn console_overview(
     };
     let locale = Locale::parse(q.lang.as_deref(), &state.cfg.server.default_locale);
     let store = state.store.lock().expect("store lock");
-    let summary = store
+    let mut summary = store
         .dashboard_summary()
         .unwrap_or(subgrid_store::DashboardSummary {
             hub_count: 0,
@@ -785,6 +790,12 @@ async fn console_overview(
     } else {
         Vec::new()
     };
+    // "Online" reflects passive liveness (same source as Diagnostics/Topology),
+    // not the provisioning status column.
+    drop(store);
+    if let Ok((_, counts, _)) = crate::http_m4::build_overview_items(&state) {
+        summary.online_nodes = counts.online as i64;
+    }
     Html(console::render_overview(
         &state.cfg,
         &summary,

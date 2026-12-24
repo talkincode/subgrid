@@ -27,14 +27,53 @@
     // Ignore storage errors.
   }
 
+  const themeChoices = document.querySelectorAll("[data-theme-choice]");
+
+  function currentTheme() {
+    const value = root.getAttribute("data-theme");
+    return value === "light" || value === "dark" ? value : "system";
+  }
+
+  function syncThemeChoices() {
+    const current = currentTheme();
+    themeChoices.forEach((btn) => {
+      btn.setAttribute("aria-pressed", btn.getAttribute("data-theme-choice") === current ? "true" : "false");
+    });
+  }
+
+  themeChoices.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      applyTheme(btn.getAttribute("data-theme-choice") || "system");
+      syncThemeChoices();
+    });
+  });
+  syncThemeChoices();
+
+  // Legacy single-button toggle (kept for compatibility).
   if (toggle) {
     toggle.addEventListener("click", () => {
       const current = root.getAttribute("data-theme");
       if (current === "dark") applyTheme("light");
       else if (current === "light") applyTheme("system");
       else applyTheme("dark");
+      syncThemeChoices();
     });
   }
+
+  // Close <details> popovers (preferences, mobile nav) on outside click or Escape.
+  document.addEventListener("click", (e) => {
+    document.querySelectorAll("details.sg-preferences[open], details.sg-mobile-nav[open]").forEach((d) => {
+      if (!d.contains(e.target)) d.removeAttribute("open");
+    });
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    document.querySelectorAll("details.sg-preferences[open], details.sg-mobile-nav[open]").forEach((d) => {
+      d.removeAttribute("open");
+      const summary = d.querySelector("summary");
+      if (summary) summary.focus();
+    });
+  });
 
   function csrfToken() {
     const el = document.querySelector('meta[name="subgrid-csrf"]');
@@ -733,4 +772,15 @@
       }
     });
   }
+
+  // Language links keep the current path and other query parameters (filters, paging).
+  document.querySelectorAll("[data-lang-choice]").forEach((a) => {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set("lang", a.getAttribute("data-lang-choice") || "en");
+      a.setAttribute("href", url.pathname + url.search + url.hash);
+    } catch {
+      // Keep the server-rendered href.
+    }
+  });
 })();
