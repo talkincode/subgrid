@@ -46,6 +46,8 @@ pub struct AppState {
     pub background_stats: Arc<crate::scheduler::BackgroundStats>,
     /// Optional static bearer token accepted by `GET /metrics` from non-loopback scrapers.
     pub metrics_bearer_token: Option<Arc<String>>,
+    /// Webhook alert dispatcher (v0.2 Wave 4); unconfigured dispatchers are no-ops.
+    pub alerts: Arc<crate::alerts::AlertDispatcher>,
     #[cfg(test)]
     pub probe_loopback_target_for_tests: bool,
 }
@@ -79,7 +81,7 @@ impl AppState {
         signing_key: HubSigningKey,
         version: &'static str,
     ) -> Self {
-        Self {
+        let mut state = Self {
             cfg,
             store: Arc::new(Mutex::new(store)),
             master_key,
@@ -90,14 +92,20 @@ impl AppState {
             rate_limiter: RateLimiter::default_limiter(),
             background_stats: Arc::new(crate::scheduler::BackgroundStats::default()),
             metrics_bearer_token: None,
+            alerts: Arc::new(crate::alerts::AlertDispatcher::default()),
             #[cfg(test)]
             probe_loopback_target_for_tests: false,
-        }
+        };
+        state.alerts = Arc::new(crate::alerts::AlertDispatcher::from_config(
+            &state.cfg.server,
+            None,
+        ));
+        state
     }
 
     #[cfg(test)]
     pub fn with_clock(cfg: AppConfig, store: Store, version: &'static str, clock: ClockFn) -> Self {
-        Self {
+        let mut state = Self {
             cfg,
             store: Arc::new(Mutex::new(store)),
             master_key: MasterKey::generate(),
@@ -108,9 +116,15 @@ impl AppState {
             rate_limiter: RateLimiter::default_limiter(),
             background_stats: Arc::new(crate::scheduler::BackgroundStats::default()),
             metrics_bearer_token: None,
+            alerts: Arc::new(crate::alerts::AlertDispatcher::default()),
             #[cfg(test)]
             probe_loopback_target_for_tests: false,
-        }
+        };
+        state.alerts = Arc::new(crate::alerts::AlertDispatcher::from_config(
+            &state.cfg.server,
+            None,
+        ));
+        state
     }
 
     pub fn now(&self) -> i64 {
@@ -131,6 +145,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/console/hub", get(http_m2::console_hub))
         .route("/console/onboarding", get(http_m3::console_onboarding))
         .route("/console/diagnostics", get(http_m4::console_diagnostics))
+        .route(
+            "/console/topology",
+            get(crate::http_wave4::console_topology),
+        )
+        .route(
+            "/console/diagnostics/alerts/test",
+            post(crate::http_wave4::console_alerts_test),
+        )
+        .route("/api/v1/topology", get(crate::http_wave4::api_topology))
+        .route(
+            "/api/v1/alerts/test",
+            post(crate::http_wave4::api_alerts_test),
+        )
         .route("/console/cluster", get(http_m5::console_cluster))
         .route(
             "/console/operators",

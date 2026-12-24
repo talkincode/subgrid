@@ -129,6 +129,12 @@ scripts/dev-local.sh --reset    # 先清空 .dev-local/ 工作目录
   `key_id`、重叠期状态以及各节点 `psk_version` 分布。
 - OpenWrt 与 Linux systemd 一次性离线包脚本支持通过环境变量 `SUBNETRAD_BIN` 与 `TUN_DEV` 覆盖默认路径/设备名。
   CI（`.github/workflows/ci.yml`）在 Ubuntu 与 macOS 上运行 fmt、clippy（`-D warnings`）与测试。
+- **实时 SVG 拓扑：** `/console/diagnostics`（顶部）与 `/console/topology` 以纯服务端渲染的内联 SVG
+  展示本地 Hub、已注册的远程 Hub 与受管节点，连线颜色表示实时在线状态，并附中英双语图例。
+  `GET /api/v1/topology` 以 JSON 返回同一拓扑图，供外部工具使用。
+- **Webhook 告警：** 配置 `server.alert_webhook_url`（可选 `alert_webhook_secret_path` 启用 HMAC-SHA256
+  签名，以及 `alert_cooldown_secs` 冷却时间）后，对等体在线状态变化与 Hub 重载回滚时会推送告警；
+  可通过 `POST /api/v1/alerts/test` 或 `/console/diagnostics` 上的**发送测试告警**按钮验证投递。详见运维手册。
 
 ## 生产部署与文档索引
 

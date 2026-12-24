@@ -378,3 +378,65 @@ scrape_configs:
 - Both scripts accept optional environment overrides at the top: `SUBNETRAD_BIN=/path/to/subnetrad`
   (default: `subnetrad` from `PATH`, else `/usr/bin/subnetrad` on OpenWrt or `/usr/local/bin/subnetrad`
   on Linux) and `TUN_DEV=<name>` (default `subnetra0`), so custom layouts need no script edits.
+
+## 15. Live SVG Topology & Webhook Alerting
+
+`/console/diagnostics` shows a pure server-rendered inline SVG topology (also at
+`/console/topology`), and `GET /api/v1/topology` returns the structured graph
+(`hub`, `remote_hubs`, `nodes`, `edges`, `counts`) to operators with the Diagnostics capability.
+
+### Enabling webhook alerts
+
+```sh
+openssl rand -hex 32 | sudo tee /etc/subgrid/alert-webhook.secret >/dev/null
+sudo chown subgrid:subgrid /etc/subgrid/alert-webhook.secret
+sudo chmod 0400 /etc/subgrid/alert-webhook.secret
+```
+
+```toml
+[server]
+alert_webhook_url = "https://hooks.example.com/subgrid"
+alert_webhook_secret_path = "/etc/subgrid/alert-webhook.secret"   # optional; enables signing
+alert_cooldown_secs = 300                                         # 0 disables cooldown
+```
+
+The same keys may be given in an `[alerts]` table (`webhook_url`, `webhook_secret_path`,
+`cooldown_secs`), which overrides the `server.alert_*` keys. Only `http://` and `https://` URLs
+are accepted; the secret file must be a regular file with mode `0400`/`0600` and at least 16
+trimmed characters, otherwise the server refuses to start. Restart after changing these settings.
+
+Events:
+
+- `peer.liveness.changed` — detected by passive diagnostics polling for `online -> degraded`,
+  `online -> offline`, `degraded -> offline`, and recoveries `offline|degraded -> online`. Payload
+  includes `node_id`, `node_name`, `peer_id`, `previous_state`, `new_state`, `root_cause_hint`.
+- `hub.reload.rolled_back` — an atomic Hub reload failed after the swap and rolled back to `.prev`
+  (`rollback_ok` reports whether the rollback itself succeeded).
+- `alert.test` — sent by `POST /api/v1/alerts/test` or the **Send Test Alert** button.
+
+Every delivery is an HTTP `POST` with `Content-Type: application/json`, a 5-second timeout, and no
+redirect following. Repeated alerts with the same `(event_type, subject)` inside the cooldown are
+suppressed (in-memory, at most 1024 keys). Results are audited as `alert.webhook.sent`,
+`alert.webhook.failed`, or `alert.webhook.test`. When signed, requests carry
+`X-Subgrid-Timestamp: <unix seconds>` and `X-Subgrid-Signature-256: sha256=<hex>`, where the HMAC is
+computed over `"<timestamp>.<raw request body>"`. Reject timestamps older than a few minutes to
+limit replay.
+
+### Verifying signatures (receiver side)
+
+```python
+import hashlib, hmac, time
+
+def verify(secret: bytes, headers, raw_body: bytes, max_skew_secs: int = 300) -> bool:
+    ts = headers.get("X-Subgrid-Timestamp", "")
+    sig = headers.get("X-Subgrid-Signature-256", "")
+    if not ts.isdigit() or abs(time.time() - int(ts)) > max_skew_secs:
+        return False
+    expected = "sha256=" + hmac.new(secret, ts.encode() + b"." + raw_body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, sig)
+```
+
+```sh
+# Send a test alert (session cookie + CSRF token of an Admin or Diagnostics operator):
+curl -sS -X POST -b "subgrid_session=$SESSION" -H "X-CSRF-Token: $CSRF"   https://subgrid.example.com:8443/api/v1/alerts/test
+```

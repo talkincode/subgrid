@@ -527,6 +527,21 @@ pub async fn api_hub_reload(
         now,
     )
     .await
+    .inspect_err(|err| {
+        if let reload::ReloadError::ReloadRolledBack {
+            reason,
+            rollback_ok,
+        } = err
+        {
+            crate::alerts::notify_reload_rolled_back(
+                &state,
+                &state.cfg.default_hub.id,
+                &session.operator.id,
+                reason,
+                *rollback_ok,
+            );
+        }
+    })
     .map_err(map_reload_err)?;
 
     Ok(Json(json!({ "ok": true, "reload": outcome })).into_response())
@@ -756,6 +771,21 @@ pub async fn execute_m2_review(
                 now,
             )
             .await
+            .inspect_err(|err| {
+                if let reload::ReloadError::ReloadRolledBack {
+                    reason,
+                    rollback_ok,
+                } = err
+                {
+                    crate::alerts::notify_reload_rolled_back(
+                        state,
+                        &state.cfg.default_hub.id,
+                        &session.operator.id,
+                        reason,
+                        *rollback_ok,
+                    );
+                }
+            })
             .map_err(map_reload_err)?;
             Ok(
                 Json(json!({ "ok": true, "action": review.action, "reload": outcome }))

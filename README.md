@@ -132,6 +132,14 @@ answering `reload`, `status --json`, `policy`, and `save` with evolving peer tel
   `/console/operators`.
 - OpenWrt and Linux systemd offline bundle scripts accept `SUBNETRAD_BIN` and `TUN_DEV` environment
   overrides. CI (`.github/workflows/ci.yml`) runs fmt, clippy (`-D warnings`), and tests on Ubuntu and macOS.
+- **Live SVG topology:** `/console/diagnostics` (top section) and `/console/topology` render a
+  pure server-side inline SVG map of the local Hub, registered remote Hubs, and managed nodes,
+  with links coloured by live liveness and a bilingual legend. `GET /api/v1/topology` returns the
+  same graph as JSON for external tools.
+- **Webhook alerting:** set `server.alert_webhook_url` (optionally `alert_webhook_secret_path` for
+  HMAC-SHA256 signatures and `alert_cooldown_secs`) to receive alerts on peer liveness transitions
+  and Hub reload rollbacks; `POST /api/v1/alerts/test` or the **Send Test Alert** button on
+  `/console/diagnostics` verifies delivery. See the operations runbook.
 
 ## Production Deployment & Documentation
 

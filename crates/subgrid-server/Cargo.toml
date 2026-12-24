@@ -16,6 +16,7 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "server", "service"] }
 p256 = { version = "0.13", features = ["ecdsa"] }
 rand = "0.8"
+ring = "0.17.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }

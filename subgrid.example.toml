@@ -38,6 +38,21 @@ diagnostics_retention_days = 30
 # non-loopback clients (Authorization: Bearer <token>). Must be mode 0400 or 0600 and
 # contain at least 16 characters. Loopback clients and Diagnostics operators never need it.
 # metrics_bearer_token_path = "/etc/subgrid/metrics.token"
+# Webhook alerting (v0.2 Wave 4). Optional outbound HTTP(S) POST alerts for peer liveness
+# transitions (online->degraded/offline, degraded->offline, recovery to online) detected by
+# passive diagnostics polling, and for Hub reload rollbacks. Only http:// or https:// URLs.
+# alert_webhook_url = "https://hooks.example.com/subgrid"
+# Optional HMAC-SHA256 signing secret file (mode 0400 or 0600, >= 16 characters). When set,
+# deliveries carry X-Subgrid-Timestamp and X-Subgrid-Signature-256: sha256=<hex> over
+# "<timestamp>.<raw_json_body>".
+# alert_webhook_secret_path = "/etc/subgrid/alert-webhook.secret"
+# Minimum seconds between repeated alerts for the same (event_type, subject); 0 disables.
+alert_cooldown_secs = 300
+# The same settings may alternatively be given in an [alerts] table (overrides server.alert_*):
+# [alerts]
+# webhook_url = "https://hooks.example.com/subgrid"
+# webhook_secret_path = "/etc/subgrid/alert-webhook.secret"
+# cooldown_secs = 300
 
 [ipam]
 supernet = "10.70.0.0/16"

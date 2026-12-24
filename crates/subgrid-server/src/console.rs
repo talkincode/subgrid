@@ -1201,6 +1201,8 @@ pub fn render_diagnostics_page(
     items: &[NodeDiagnosticSummary],
     recent_probes: &[ProbeRunRecord],
     version: &str,
+    topology_svg: &str,
+    alerts_panel: &str,
 ) -> String {
     let (
         title,
@@ -1350,8 +1352,18 @@ pub fn render_diagnostics_page(
             .join("\n")
     };
 
+    let (topo_heading, topo_link) = match locale {
+        Locale::En => ("Live Network Topology", "Open topology page"),
+        Locale::ZhCn => ("实时网络拓扑", "打开拓扑页面"),
+    };
+    let lang = locale.html_lang();
     let body = format!(
-        r#"<section class="sg-card">
+        r#"<section class="sg-card sg-topology-card">
+            <h2>{topo_heading} <a class="sg-muted sg-topo-pagelink" href="/console/topology?lang={lang}">{topo_link}</a></h2>
+            {topology_svg}
+        </section>
+        {alerts_panel}
+        <section class="sg-card">
             <h2>{summary_heading} (<code>{}</code>)</h2>
             <div class="sg-grid">
                 <div class="sg-stat"><span class="sg-stat-label">{lbl_online}</span><strong>{}</strong></div>
@@ -1962,5 +1974,133 @@ pub fn render_key_status_panel(locale: Locale, ks: &crate::http_v02::KeyStatus) 
             "Read-only. Master-key rotation is offline (subgrid-server --rotate-master-key, server stopped); signing-key rollovers are audited as key.signing.rollover_detected.",
             "只读。主密钥轮换需离线执行（先停止服务，再运行 subgrid-server --rotate-master-key）；签名密钥更替会记录为 key.signing.rollover_detected 审计事件。"
         ),
+    )
+}
+
+/// v0.2 Wave 4: webhook alerting status panel with a progressive-enhancement test button.
+pub fn render_alerts_panel(
+    locale: Locale,
+    csrf_token: &str,
+    configured: bool,
+    signed: bool,
+    target: Option<&str>,
+    cooldown_secs: u64,
+    flash: Option<&str>,
+) -> String {
+    let (
+        heading,
+        configured_lbl,
+        not_configured_lbl,
+        signed_lbl,
+        unsigned_lbl,
+        cooldown_lbl,
+        test_lbl,
+        hint,
+    ) = match locale {
+        Locale::En => (
+            "Webhook Alerting",
+            "Configured",
+            "Not configured",
+            "HMAC-SHA256 signed",
+            "unsigned",
+            "Cooldown",
+            "Send Test Alert",
+            "Set server.alert_webhook_url in subgrid.toml to enable webhook alerts.",
+        ),
+        Locale::ZhCn => (
+            "Webhook 告警",
+            "已配置",
+            "未配置",
+            "HMAC-SHA256 签名",
+            "未签名",
+            "冷却时间",
+            "发送测试告警",
+            "在 subgrid.toml 中设置 server.alert_webhook_url 以启用 Webhook 告警。",
+        ),
+    };
+    let lang = locale.html_lang();
+    let flash_html = match flash {
+        Some("sent") => {
+            let m = match locale {
+                Locale::En => "Test alert delivered successfully.",
+                Locale::ZhCn => "测试告警已成功送达。",
+            };
+            format!(r#"<p class="sg-alert-flash sg-good-text" data-alert-flash="sent">{m}</p>"#)
+        }
+        Some("failed") => {
+            let m = match locale {
+                Locale::En => "Test alert delivery failed; see the audit trail for details.",
+                Locale::ZhCn => "测试告警发送失败；详情请查看审计日志。",
+            };
+            format!(r#"<p class="sg-alert-flash sg-bad-text" data-alert-flash="failed">{m}</p>"#)
+        }
+        Some("not_configured") => {
+            format!(
+                r#"<p class="sg-alert-flash sg-muted" data-alert-flash="not_configured">{not_configured_lbl}</p>"#
+            )
+        }
+        _ => String::new(),
+    };
+    let status_html = if configured {
+        format!(
+            r#"<span class="sg-badge sg-good" data-alert-status="configured">{configured_lbl}</span> <code>{}</code> · <span class="sg-muted">{}</span> · <span class="sg-muted">{cooldown_lbl}: {cooldown_secs}s</span>"#,
+            escape_html(target.unwrap_or("")),
+            if signed { signed_lbl } else { unsigned_lbl },
+        )
+    } else {
+        format!(
+            r#"<span class="sg-badge" data-alert-status="not_configured">{not_configured_lbl}</span> <span class="sg-muted">{hint}</span>"#
+        )
+    };
+    let button = if configured {
+        format!(
+            r#"<form class="sg-form-inline sg-mt-sm" method="post" action="/console/diagnostics/alerts/test?lang={lang}" data-alert-test-form>
+                <input type="hidden" name="csrf_token" value="{}">
+                <button type="submit" class="sg-btn">{test_lbl}</button>
+                <span class="sg-muted" data-alert-test-status></span>
+            </form>"#,
+            escape_html(csrf_token),
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<section class="sg-card sg-alerts-card">
+            <h2>{heading}</h2>
+            <p>{status_html}</p>
+            {flash_html}
+            {button}
+        </section>"#
+    )
+}
+
+/// v0.2 Wave 4: dedicated topology page.
+pub fn render_topology_page(
+    locale: Locale,
+    operator: &OperatorRecord,
+    csrf_token: &str,
+    topology_svg: &str,
+    version: &str,
+) -> String {
+    let (title, back) = match locale {
+        Locale::En => ("Network Topology", "Back to diagnostics"),
+        Locale::ZhCn => ("网络拓扑", "返回链路诊断"),
+    };
+    let lang = locale.html_lang();
+    let body = format!(
+        r#"<section class="sg-card sg-topology-card">
+            <h2>{title}</h2>
+            {topology_svg}
+            <p class="sg-mt-sm"><a href="/console/diagnostics?lang={lang}">{back}</a> · <a href="/api/v1/topology"><code>GET /api/v1/topology</code></a></p>
+        </section>"#
+    );
+    render_shell(
+        title,
+        locale,
+        version,
+        "diagnostics",
+        Some(operator),
+        Some(csrf_token),
+        &body,
     )
 }

@@ -10,7 +10,7 @@
 use crate::console::{self, Locale};
 use crate::diagnostics::{DiagnosticsCounts, collect_passive_diagnostics, run_isolated_probe};
 use crate::http::{ApiError, AppState, require_capability, require_session, verify_csrf};
-use crate::http_m2::ConsoleLangQuery;
+
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -253,7 +253,7 @@ pub async fn api_diagnostics_node_probe(
 pub async fn console_diagnostics(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(q): Query<ConsoleLangQuery>,
+    Query(q): Query<crate::http_wave4::ConsoleAlertTestQuery>,
 ) -> Response {
     let session = match require_session(&state, &headers) {
         Ok(s) => s,
@@ -290,6 +290,15 @@ pub async fn console_diagnostics(
         &items,
         &recent_probes,
         state.version,
+        &crate::topology::build_topology(&state)
+            .map(|g| crate::topology::render_topology_svg(&g, locale))
+            .unwrap_or_default(),
+        &crate::http_wave4::alerts_panel_html(
+            &state,
+            locale,
+            &session.csrf_token,
+            q.alert.as_deref(),
+        ),
     ))
     .into_response()
 }

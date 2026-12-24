@@ -296,3 +296,33 @@ a:not([class*="sg-button"]):hover { text-decoration: underline; text-underline-o
 /* v0.2 Wave 2: compact inline forms inside operator tables */
 .sg-inline-form { display: inline-flex; gap: 0.35rem; align-items: center; flex-wrap: wrap; }
 .sg-inline-form input[type="number"] { width: 4.5rem; }
+
+/* v0.2 Wave 4: live SVG topology & webhook alert panel */
+.sg-topology { display: block; max-width: 960px; height: auto; margin: 0 auto; font-family: inherit; }
+.sg-topology-card h2 .sg-topo-pagelink { font-size: 12px; font-weight: normal; margin-left: 8px; }
+.sg-topo-bg { fill: var(--sg-soft); }
+.sg-topo-edge { stroke-width: 2.5; }
+.sg-topo-cluster { stroke-dasharray: 7 5; }
+.sg-topo-online { stroke: var(--sg-good); }
+.sg-topo-degraded { stroke: var(--sg-warn); }
+.sg-topo-offline { stroke: var(--sg-bad); }
+.sg-topo-unknown { stroke: var(--sg-muted); }
+.sg-topo-fill-online { fill: var(--sg-good); }
+.sg-topo-fill-degraded { fill: var(--sg-warn); }
+.sg-topo-fill-offline { fill: var(--sg-bad); }
+.sg-topo-fill-unknown { fill: var(--sg-muted); }
+.sg-topo-hub-ring { fill: var(--sg-accent-fill); stroke: var(--sg-accent); stroke-width: 3; }
+.sg-topo-hub-core { fill: var(--sg-panel); stroke: var(--sg-line-strong); stroke-width: 1; }
+.sg-topo-hub-label { fill: var(--sg-text); font-size: 12px; font-weight: 600; }
+.sg-topo-hub-sub { fill: var(--sg-muted); font-size: 10px; }
+.sg-topo-node-dot { stroke: var(--sg-panel); stroke-width: 2; }
+.sg-topo-node-type { fill: #ffffff; font-size: 11px; font-weight: 600; }
+.sg-topo-label { fill: var(--sg-text); font-size: 12px; font-weight: 600; }
+.sg-topo-sub { fill: var(--sg-muted); font-size: 10px; }
+.sg-topo-remote-box { stroke: var(--sg-panel); stroke-width: 2; }
+.sg-topo-remote-label { fill: #ffffff; font-size: 12px; font-weight: 600; }
+.sg-topo-empty { fill: var(--sg-muted); font-size: 13px; }
+.sg-topo-legend-title { fill: var(--sg-text); font-size: 12px; font-weight: 600; }
+.sg-topo-legend-text { fill: var(--sg-muted); font-size: 11px; }
+.sg-good-text { color: var(--sg-good); }
+.sg-bad-text { color: var(--sg-bad); }

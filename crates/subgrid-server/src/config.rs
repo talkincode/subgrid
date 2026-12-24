@@ -10,6 +10,9 @@ use subgrid_store::auth::DEFAULT_SESSION_TTL_SECS;
 #[derive(Clone, Debug, Deserialize)]
 pub struct AppConfig {
     pub server: ServerConfig,
+    /// Optional `[alerts]` table; its values override the equivalent `server.alert_*` keys.
+    #[serde(default)]
+    pub alerts: Option<AlertsConfig>,
     pub ipam: IpamConfig,
     pub default_hub: HubConfig,
 }
@@ -63,6 +66,26 @@ pub struct ServerConfig {
     /// non-loopback clients. Must be mode `0400`/`0600` and hold >= 16 characters.
     #[serde(default)]
     pub metrics_bearer_token_path: Option<String>,
+    /// Optional webhook URL (`http://` or `https://`) for outbound alerts.
+    #[serde(default)]
+    pub alert_webhook_url: Option<String>,
+    /// Optional HMAC-SHA256 signing secret file (`0400`/`0600`, >= 16 chars) for webhook alerts.
+    #[serde(default)]
+    pub alert_webhook_secret_path: Option<String>,
+    /// Cooldown in seconds per `(event_type, subject)` alert key (0 disables cooldown).
+    #[serde(default = "default_alert_cooldown")]
+    pub alert_cooldown_secs: u64,
+}
+
+/// Optional `[alerts]` configuration table (alternative to the `server.alert_*` keys).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct AlertsConfig {
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub webhook_secret_path: Option<String>,
+    #[serde(default)]
+    pub cooldown_secs: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -100,6 +123,14 @@ fn default_theme() -> String {
 fn default_true() -> bool {
     true
 }
+pub const DEFAULT_ALERT_COOLDOWN_SECS: u64 = 300;
+/// Upper bound for the alert cooldown (7 days).
+pub const MAX_ALERT_COOLDOWN_SECS: u64 = 7 * 24 * 3600;
+
+fn default_alert_cooldown() -> u64 {
+    DEFAULT_ALERT_COOLDOWN_SECS
+}
+
 pub const DEFAULT_DIAGNOSTICS_POLL_INTERVAL_SECS: u64 = 30;
 pub const DEFAULT_HYGIENE_SWEEP_INTERVAL_SECS: u64 = 300;
 pub const DEFAULT_DIAGNOSTICS_RETENTION_DAYS: u32 = 30;
@@ -178,7 +209,9 @@ impl AppConfig {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
         let raw = fs::read_to_string(path.as_ref())
             .map_err(|e| format!("failed to read config {}: {e}", path.as_ref().display()))?;
-        let cfg: Self = toml::from_str(&raw).map_err(|e| format!("invalid TOML config: {e}"))?;
+        let mut cfg: Self =
+            toml::from_str(&raw).map_err(|e| format!("invalid TOML config: {e}"))?;
+        cfg.merge_alerts_table();
         cfg.validate()?;
         Ok(cfg)
     }
@@ -207,7 +240,11 @@ impl AppConfig {
                 hygiene_sweep_interval_secs: default_hygiene_sweep_interval(),
                 diagnostics_retention_days: default_diagnostics_retention_days(),
                 metrics_bearer_token_path: None,
+                alert_webhook_url: None,
+                alert_webhook_secret_path: None,
+                alert_cooldown_secs: DEFAULT_ALERT_COOLDOWN_SECS,
             },
+            alerts: None,
             ipam: IpamConfig {
                 supernet: "10.70.0.0/16".to_owned(),
                 default_hub_subnet: "10.70.0.0/24".to_owned(),
@@ -228,7 +265,40 @@ impl AppConfig {
         }
     }
 
+    /// Apply the optional `[alerts]` table over the `server.alert_*` keys.
+    fn merge_alerts_table(&mut self) {
+        let Some(alerts) = self.alerts.clone() else {
+            return;
+        };
+        if alerts.webhook_url.is_some() {
+            self.server.alert_webhook_url = alerts.webhook_url;
+        }
+        if alerts.webhook_secret_path.is_some() {
+            self.server.alert_webhook_secret_path = alerts.webhook_secret_path;
+        }
+        if let Some(c) = alerts.cooldown_secs {
+            self.server.alert_cooldown_secs = c;
+        }
+    }
+
+    /// Effective webhook URL, if configured and non-empty.
+    pub fn alert_webhook_url(&self) -> Option<&str> {
+        self.server
+            .alert_webhook_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(url) = self.alert_webhook_url() {
+            crate::alerts::validate_webhook_url(url).map_err(|e| format!("server.{e}"))?;
+        }
+        if self.server.alert_cooldown_secs > MAX_ALERT_COOLDOWN_SECS {
+            return Err(format!(
+                "alert cooldown must be between 0 and {MAX_ALERT_COOLDOWN_SECS} seconds"
+            ));
+        }
         let supernet = Ipv4Cidr::parse_rfc1918(&self.ipam.supernet).map_err(|e| e.to_string())?;
         let hub_subnet =
             Ipv4Cidr::parse_rfc1918(&self.ipam.default_hub_subnet).map_err(|e| e.to_string())?;

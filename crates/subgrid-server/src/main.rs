@@ -1,6 +1,7 @@
 //! Subgrid server entry point: `--version`, `--self-check`, `--bootstrap-admin`, `--backup-once`,
 //! and the M1 TLS 1.3 / loopback HTTP control-plane console server.
 
+mod alerts;
 mod config;
 mod console;
 mod diagnostics;
@@ -11,12 +12,14 @@ mod http_m4;
 mod http_m5;
 mod http_operators;
 mod http_v02;
+mod http_wave4;
 mod lockfile;
 mod reload;
 mod scheduler;
 mod security;
 #[cfg(test)]
 mod tests_hardening;
+
 #[cfg(test)]
 mod tests_m1;
 #[cfg(test)]
@@ -33,7 +36,10 @@ mod tests_v02;
 mod tests_wave2;
 #[cfg(test)]
 mod tests_wave3;
+#[cfg(test)]
+mod tests_wave4;
 mod tls;
+mod topology;
 mod uds;
 mod webauthn;
 
@@ -55,6 +61,15 @@ use subgrid_store::{ALL_CAPABILITIES, OperatorLevel, Store, now_unix};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
+
+fn cfg_alert_secret_path(state: &AppState) -> Option<String> {
+    state
+        .cfg
+        .server
+        .alert_webhook_secret_path
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+}
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -428,6 +443,24 @@ async fn run_server(cfg: AppConfig) -> Result<(), String> {
     let mut app_state = AppState::with_keys(cfg, store, master_key, signing_key, VERSION);
     app_state.previous_signing_key = previous_signing_key;
     app_state.metrics_bearer_token = metrics_bearer_token;
+    let alert_secret = match cfg_alert_secret_path(&app_state) {
+        Some(path) => Some(alerts::load_alert_secret(&path)?),
+        None => None,
+    };
+    if app_state.cfg.alert_webhook_url().is_some() {
+        app_state.alerts = std::sync::Arc::new(alerts::AlertDispatcher::from_config(
+            &app_state.cfg.server,
+            alert_secret,
+        ));
+        println!(
+            "webhook alerting enabled (signed={})",
+            app_state.alerts.is_signed()
+        );
+    } else if alert_secret.is_some() {
+        eprintln!(
+            "warning: server.alert_webhook_secret_path is set but no alert_webhook_url is configured; webhook alerting disabled"
+        );
+    }
     let app = build_router(app_state.clone());
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let background = scheduler::spawn_background_tasks(app_state.clone(), shutdown_rx.clone());

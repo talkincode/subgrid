@@ -711,4 +711,26 @@
     });
   })();
 
+  const alertTestForm = document.querySelector("[data-alert-test-form]");
+  if (alertTestForm) {
+    alertTestForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const status = alertTestForm.querySelector("[data-alert-test-status]");
+      if (status) status.textContent = "…";
+      try {
+        const res = await fetch("/api/v1/alerts/test", {
+          method: "POST",
+          headers: { "X-CSRF-Token": csrfToken() },
+        });
+        const data = await res.json().catch(() => ({}));
+        if (status) {
+          status.textContent = res.ok
+            ? `ok (HTTP ${data.http_status || ""})`
+            : data.message || data.error || `HTTP ${res.status}`;
+        }
+      } catch {
+        if (status) status.textContent = "network error";
+      }
+    });
+  }
 })();

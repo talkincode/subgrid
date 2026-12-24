@@ -66,15 +66,30 @@ pub async fn collect_passive_diagnostics(
 ) -> Result<PassivePollReport, String> {
     let socket_path = Path::new(&state.cfg.default_hub.uds_socket);
     let status = uds_status(socket_path, UDS_POLL_TIMEOUT).await?;
-    ingest_hub_status(state, hub_id, &status, now)
+    let mut transitions = Vec::new();
+    let report = ingest_hub_status_tracked(state, hub_id, &status, now, &mut transitions)?;
+    crate::alerts::notify_peer_transitions(state, hub_id, transitions);
+    Ok(report)
 }
 
 /// Pure store-backed ingestion of a parsed `SubnetraStatus` payload.
+#[allow(dead_code)]
 pub fn ingest_hub_status(
     state: &AppState,
     hub_id: &str,
     status: &SubnetraStatus,
     now: i64,
+) -> Result<PassivePollReport, String> {
+    let mut ignored = Vec::new();
+    ingest_hub_status_tracked(state, hub_id, status, now, &mut ignored)
+}
+
+fn ingest_hub_status_tracked(
+    state: &AppState,
+    hub_id: &str,
+    status: &SubnetraStatus,
+    now: i64,
+    transitions: &mut Vec<crate::alerts::PeerTransition>,
 ) -> Result<PassivePollReport, String> {
     let peer_map: BTreeMap<u32, &SubnetraPeerStatus> =
         status.peers.iter().map(|p| (p.id, p)).collect();
@@ -139,6 +154,18 @@ pub fn ingest_hub_status(
         let rec = store
             .record_telemetry_snapshot(hub_id, Some(&node.id), &sample, &assessment)
             .map_err(|e| format!("failed to persist telemetry snapshot: {e}"))?;
+        if let Some(previous_state) = prev.as_ref().map(|m| m.previous_state)
+            && crate::alerts::is_alertable_transition(previous_state, rec.liveness_state)
+        {
+            transitions.push(crate::alerts::PeerTransition {
+                node_id: node.id.clone(),
+                node_name: node.name.clone(),
+                peer_id: u32::from(node.peer_id),
+                previous_state,
+                new_state: rec.liveness_state,
+                root_cause: rec.root_cause,
+            });
+        }
         snapshots.push(rec);
     }
 

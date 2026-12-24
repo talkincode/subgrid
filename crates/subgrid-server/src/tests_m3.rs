@@ -112,6 +112,7 @@ fn setup_m3_harness() -> TestHarness {
         rate_limiter: crate::security::RateLimiter::default_limiter(),
         background_stats: std::sync::Arc::new(crate::scheduler::BackgroundStats::default()),
         metrics_bearer_token: None,
+        alerts: Arc::new(crate::alerts::AlertDispatcher::default()),
         probe_loopback_target_for_tests: false,
     };
     let app = build_router(state.clone());
