@@ -8,6 +8,7 @@ mod http;
 mod http_m2;
 mod http_m3;
 mod http_m4;
+mod http_m5;
 mod reload;
 #[cfg(test)]
 mod tests_m1;
@@ -17,6 +18,8 @@ mod tests_m2;
 mod tests_m3;
 #[cfg(test)]
 mod tests_m4;
+#[cfg(test)]
+mod tests_m5;
 mod tls;
 mod uds;
 mod webauthn;
@@ -64,6 +67,13 @@ fn run_self_check(cfg: &AppConfig) -> Result<(), String> {
     }
     if let (Some(cert), Some(key)) = (&cfg.server.tls_cert, &cfg.server.tls_key) {
         tls::load_tls13_acceptor(cert, key)?;
+    }
+    if let (Some(cert), Some(key), Some(ca)) = (
+        &cfg.server.cluster_tls_cert_file,
+        &cfg.server.cluster_tls_key_file,
+        &cfg.server.cluster_ca_file,
+    ) {
+        tls::load_tls13_mtls_acceptor(cert, key, ca)?;
     }
     let store = Store::open_memory().map_err(|e| format!("sqlite init failed: {e}"))?;
     let schema_version = store
@@ -173,6 +183,17 @@ async fn run_server(cfg: AppConfig) -> Result<(), String> {
         (Some(cert), Some(key)) => Some(tls::load_tls13_acceptor(cert, key)?),
         _ => None,
     };
+    let cluster_mtls = match (
+        cfg.server.cluster_mtls_bind,
+        &cfg.server.cluster_tls_cert_file,
+        &cfg.server.cluster_tls_key_file,
+        &cfg.server.cluster_ca_file,
+    ) {
+        (Some(mtls_bind), Some(cert), Some(key), Some(ca)) => {
+            Some((mtls_bind, tls::load_tls13_mtls_acceptor(cert, key, ca)?))
+        }
+        _ => None,
+    };
 
     let bind = cfg.server.console_bind;
     let scheme = if tls_acceptor.is_some() {
@@ -195,6 +216,19 @@ async fn run_server(cfg: AppConfig) -> Result<(), String> {
         signing_key,
         VERSION,
     ));
+    if let Some((mtls_bind, mtls_acceptor)) = cluster_mtls {
+        let mtls_listener = TcpListener::bind(mtls_bind)
+            .await
+            .map_err(|e| format!("failed to bind cluster mTLS {mtls_bind}: {e}"))?;
+        let mtls_app = app.clone();
+        println!("subgrid-server v{VERSION} cluster mTLS listening on https://{mtls_bind}");
+        tokio::spawn(async move {
+            if let Err(err) = tls::serve_tls13_mtls(mtls_listener, mtls_acceptor, mtls_app).await {
+                eprintln!("cluster mTLS listener exited: {err}");
+            }
+        });
+    }
+
     let listener = TcpListener::bind(bind)
         .await
         .map_err(|e| format!("failed to bind {bind}: {e}"))?;

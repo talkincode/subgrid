@@ -1,6 +1,7 @@
 //! Core domain logic for Subgrid: canonical RFC 1918 CIDR validation,
 //! authoritative IPAM allocation, node taxonomy, and Subnetra config generation.
 
+pub mod cluster;
 pub mod crypto;
 pub mod diagnostics;
 pub mod signing;
@@ -38,6 +39,7 @@ pub enum CoreError {
     DuplicatePsk,
     UnknownGroupMember(String),
     Crypto(String),
+    Validation(String),
 }
 
 impl fmt::Display for CoreError {
@@ -58,6 +60,7 @@ impl fmt::Display for CoreError {
             Self::DuplicatePsk => write!(f, "duplicate PSK detected across peer links"),
             Self::UnknownGroupMember(v) => write!(f, "unknown member in lan_groups: {v}"),
             Self::Crypto(v) => write!(f, "crypto error: {v}"),
+            Self::Validation(v) => write!(f, "validation error: {v}"),
         }
     }
 }

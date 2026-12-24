@@ -32,6 +32,7 @@ tower = { version = "0.5", features = ["util"] }
 [dev-dependencies]
 http-body-util = "0.1"
 rcgen = "0.13"
+subgrid-hub-agent = { path = "../subgrid-hub-agent" }
 
 [lints]
 workspace = true

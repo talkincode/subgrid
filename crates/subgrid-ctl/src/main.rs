@@ -27,6 +27,8 @@ const USAGE: &str = "\
 subgrid-ctl — client onboarding and signed config sync for Subgrid
 
 Usage:
+  subgrid-ctl backup-verify --db PATH --manifest PATH --public-key HEX [--allow-stale]
+  subgrid-ctl restore --backup-db PATH --manifest PATH --target-db PATH --public-key HEX [--allow-stale]
   subgrid-ctl doctor [--config PATH]
       Read-only host preflight (TUN, permissions, default config, platform)
   subgrid-ctl enroll --server URL --name NAME [OPTIONS]
@@ -788,6 +790,119 @@ fn run_doctor(args: &[String]) -> i32 {
     0
 }
 
+fn run_backup_verify(args: &[String]) -> Result<(), String> {
+    let mut db_path: Option<PathBuf> = None;
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut public_key: Option<String> = None;
+    let mut allow_stale = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--db" => {
+                i += 1;
+                db_path = Some(PathBuf::from(args.get(i).ok_or("--db requires a path")?));
+            }
+            "--manifest" => {
+                i += 1;
+                manifest_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--manifest requires a path")?,
+                ));
+            }
+            "--public-key" => {
+                i += 1;
+                public_key = Some(
+                    args.get(i)
+                        .ok_or("--public-key requires 64 hex chars")?
+                        .clone(),
+                );
+            }
+            "--allow-stale" => allow_stale = true,
+            other => return Err(format!("unknown argument for backup-verify: {other}")),
+        }
+        i += 1;
+    }
+
+    let db = db_path.ok_or("--db is required")?;
+    let manifest = manifest_path.ok_or("--manifest is required")?;
+    let pk_hex = public_key.ok_or("--public-key is required")?;
+    let vk = HubVerifyingKey::from_hex(&pk_hex).map_err(|e| e.to_string())?;
+
+    let report = subgrid_store::backup::verify_backup_files(
+        &db,
+        &manifest,
+        &vk,
+        subgrid_store::LATEST_SCHEMA_VERSION,
+        None,
+        None,
+        allow_stale,
+    )
+    .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    );
+    Ok(())
+}
+
+fn run_restore(args: &[String]) -> Result<(), String> {
+    let mut backup_db: Option<PathBuf> = None;
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut target_db: Option<PathBuf> = None;
+    let mut public_key: Option<String> = None;
+    let mut allow_stale = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--backup-db" => {
+                i += 1;
+                backup_db = Some(PathBuf::from(
+                    args.get(i).ok_or("--backup-db requires a path")?,
+                ));
+            }
+            "--manifest" => {
+                i += 1;
+                manifest_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--manifest requires a path")?,
+                ));
+            }
+            "--target-db" => {
+                i += 1;
+                target_db = Some(PathBuf::from(
+                    args.get(i).ok_or("--target-db requires a path")?,
+                ));
+            }
+            "--public-key" => {
+                i += 1;
+                public_key = Some(
+                    args.get(i)
+                        .ok_or("--public-key requires 64 hex chars")?
+                        .clone(),
+                );
+            }
+            "--allow-stale" => allow_stale = true,
+            other => return Err(format!("unknown argument for restore: {other}")),
+        }
+        i += 1;
+    }
+
+    let bkp = backup_db.ok_or("--backup-db is required")?;
+    let manifest = manifest_path.ok_or("--manifest is required")?;
+    let target = target_db.ok_or("--target-db is required")?;
+    let pk_hex = public_key.ok_or("--public-key is required")?;
+    let vk = HubVerifyingKey::from_hex(&pk_hex).map_err(|e| e.to_string())?;
+
+    let report =
+        subgrid_store::backup::restore_verified_backup(&bkp, &manifest, &target, &vk, allow_stale)
+            .map_err(|e| e.to_string())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_default()
+    );
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -815,8 +930,24 @@ async fn main() -> ExitCode {
                 1
             }
         },
+        Some("backup-verify") => match run_backup_verify(&args[1..]) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("subgrid-ctl backup-verify error: {err}");
+                1
+            }
+        },
+        Some("restore") => match run_restore(&args[1..]) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("subgrid-ctl restore error: {err}");
+                1
+            }
+        },
         Some("hub-agent") => {
-            eprintln!("subgrid-ctl: `hub-agent` is planned for M5.");
+            eprintln!(
+                "subgrid-ctl: use the dedicated `subgrid-hub-agent` binary for remote Hub mTLS sync."
+            );
             2
         }
         Some(other) => {

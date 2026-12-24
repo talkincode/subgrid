@@ -465,4 +465,62 @@
       }
     });
   });
+
+  const clusterRegForm = document.querySelector('[data-sg-form="cluster-hub-register"]');
+  if (clusterRegForm) {
+    clusterRegForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(clusterRegForm);
+      const res = await fetch("/api/v1/cluster/hubs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken() },
+        body: JSON.stringify({
+          name: String(fd.get("name") || "").trim(),
+          cluster_role: String(fd.get("cluster_role") || "standby"),
+          ha_pattern: String(fd.get("ha_pattern") || "pattern_a"),
+          client_cert_fingerprint_sha256: String(fd.get("client_cert_fingerprint_sha256") || "").trim(),
+          endpoint_url: String(fd.get("endpoint_url") || "").trim(),
+        }),
+      });
+      if (res.ok) window.location.reload();
+      else alert("Register remote hub failed: " + ((await res.json().catch(() => ({}))).error || res.status));
+    });
+  }
+
+  const bumpBtn = document.querySelector('[data-sg-action="cluster-epoch-bump"]');
+  if (bumpBtn) {
+    bumpBtn.addEventListener("click", async () => {
+      const r1 = await fetch("/api/v1/cluster/epoch/bump", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken() },
+        body: JSON.stringify({}),
+      });
+      const d1 = await r1.json().catch(() => ({}));
+      if (!r1.ok || !d1.review_token) {
+        alert("Epoch bump review failed: " + (d1.error || r1.status));
+        return;
+      }
+      if (!window.confirm(d1.summary || "Confirm HA cluster epoch bump?")) return;
+      const r2 = await fetch("/api/v1/reviews/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken() },
+        body: JSON.stringify({ review_token: d1.review_token }),
+      });
+      if (r2.ok) window.location.reload();
+      else alert("Epoch bump confirm failed: " + ((await r2.json().catch(() => ({}))).error || r2.status));
+    });
+  }
+
+  const bkpBtn = document.querySelector('[data-sg-action="backup-create"]');
+  if (bkpBtn) {
+    bkpBtn.addEventListener("click", async () => {
+      const res = await fetch("/api/v1/backups", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken() },
+        body: JSON.stringify({}),
+      });
+      if (res.ok) window.location.reload();
+      else alert("Online backup failed: " + ((await res.json().catch(() => ({}))).error || res.status));
+    });
+  }
 })();

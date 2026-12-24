@@ -36,6 +36,16 @@ pub struct ServerConfig {
     pub rp_origin: Option<String>,
     #[serde(default = "default_session_ttl")]
     pub session_ttl_secs: i64,
+    #[serde(default)]
+    pub cluster_mtls_bind: Option<SocketAddr>,
+    #[serde(default)]
+    pub cluster_ca_file: Option<String>,
+    #[serde(default)]
+    pub cluster_tls_cert_file: Option<String>,
+    #[serde(default)]
+    pub cluster_tls_key_file: Option<String>,
+    #[serde(default)]
+    pub backup_dir: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -91,6 +101,25 @@ impl ServerConfig {
         self.tls_cert.is_some() && self.tls_key.is_some()
     }
 
+    pub fn cluster_mtls_enabled(&self) -> bool {
+        self.cluster_mtls_bind.is_some()
+            && self.cluster_ca_file.is_some()
+            && self.cluster_tls_cert_file.is_some()
+            && self.cluster_tls_key_file.is_some()
+    }
+
+    pub fn effective_backup_dir(&self) -> std::path::PathBuf {
+        if let Some(dir) = self.backup_dir.as_ref().filter(|s| !s.trim().is_empty()) {
+            return std::path::PathBuf::from(dir);
+        }
+        let db_path = Path::new(&self.database);
+        db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("backups"))
+            .unwrap_or_else(|| std::path::PathBuf::from("data/backups"))
+    }
+
     pub fn effective_rp_id(&self) -> String {
         self.rp_id
             .clone()
@@ -136,6 +165,11 @@ impl AppConfig {
                 rp_id: None,
                 rp_origin: None,
                 session_ttl_secs: DEFAULT_SESSION_TTL_SECS,
+                cluster_mtls_bind: None,
+                cluster_ca_file: None,
+                cluster_tls_cert_file: None,
+                cluster_tls_key_file: None,
+                backup_dir: None,
             },
             ipam: IpamConfig {
                 supernet: "10.70.0.0/16".to_owned(),
@@ -171,6 +205,12 @@ impl AppConfig {
         }
         if self.server.tls_cert.is_some() != self.server.tls_key.is_some() {
             return Err("server.tls_cert and server.tls_key must both be set together".to_owned());
+        }
+        if self.server.cluster_mtls_bind.is_some() && !self.server.cluster_mtls_enabled() {
+            return Err(
+                "cluster_mtls_bind requires cluster_ca_file, cluster_tls_cert_file, and cluster_tls_key_file"
+                    .to_owned(),
+            );
         }
         if !self.server.console_bind.ip().is_loopback() && !self.server.tls_enabled() {
             return Err(

@@ -70,7 +70,7 @@ pub fn escape_html(input: &str) -> String {
     out
 }
 
-fn render_shell(
+pub(crate) fn render_shell(
     title: &str,
     locale: Locale,
     version: &str,
@@ -132,6 +132,22 @@ fn render_shell(
         } else {
             String::new()
         };
+        let nav_cluster = match locale {
+            Locale::En => "Cluster & Backup",
+            Locale::ZhCn => "集群与备份",
+        };
+        let cluster_link = if matches!(op.access().level(), subgrid_store::OperatorLevel::Admin) {
+            format!(
+                r#"<a href="/console/cluster?lang={lang}" class="sg-nav-link{active}">{nav_cluster}</a>"#,
+                active = if active_nav == "cluster" {
+                    " is-active"
+                } else {
+                    ""
+                },
+            )
+        } else {
+            String::new()
+        };
         let audit_link = if op.access().allows(OperatorCapability::Audit) {
             format!(
                 r#"<a href="/console/audit?lang={lang}" class="sg-nav-link{active}">{nav_audit}</a>"#,
@@ -151,6 +167,7 @@ fn render_shell(
               <a href="/console/hub?lang={lang}" class="sg-nav-link{hb_act}">{nav_hub}</a>
               <a href="/console/onboarding?lang={lang}" class="sg-nav-link{ob_act}">{nav_onboard}</a>
               {diag_link}
+              {cluster_link}
               <a href="/console/operators?lang={lang}" class="sg-nav-link{op_act}">{nav_ops}</a>
               {audit_link}
             </nav>"#,

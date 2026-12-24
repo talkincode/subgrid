@@ -1145,6 +1145,23 @@ dependencies = [
  "serde",
  "serde_json",
  "subgrid-core",
+ "subgrid-store",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "subgrid-hub-agent"
+version = "0.1.0-dev.1"
+dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "rustls-pemfile",
+ "serde",
+ "serde_json",
+ "subgrid-core",
  "tokio",
  "tokio-rustls",
 ]
@@ -1178,6 +1195,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "subgrid-core",
+ "subgrid-hub-agent",
  "subgrid-store",
  "subtle",
  "tokio",

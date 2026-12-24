@@ -174,6 +174,11 @@ impl HubSigningKey {
         key_id_from_pubkey(&self.public_key_bytes())
     }
 
+    pub(crate) fn sign_raw_bytes(&self, payload: &[u8]) -> String {
+        let sig: Signature = self.inner.sign(payload);
+        encode_hex(&sig.to_bytes())
+    }
+
     /// Sign a spoke `SubnetraNodeConfig` into a canonical `SignedSyncEnvelope`.
     pub fn sign_sync_envelope(
         &self,
@@ -245,6 +250,19 @@ impl HubVerifyingKey {
 
     pub fn key_id(&self) -> String {
         key_id_from_pubkey(&self.to_bytes())
+    }
+
+    pub(crate) fn verify_raw_bytes(
+        &self,
+        payload: &[u8],
+        signature_hex: &str,
+    ) -> Result<(), CoreError> {
+        let sig_bytes = decode_hex_64(signature_hex.trim())
+            .ok_or_else(|| CoreError::Crypto("signature must be 128 hex chars".to_owned()))?;
+        let signature = Signature::from_bytes(&sig_bytes);
+        self.inner
+            .verify_strict(payload, &signature)
+            .map_err(|_| CoreError::Crypto("Ed25519 signature verification failed".to_owned()))
     }
 
     /// Strictly verify a `SignedSyncEnvelope` against this pinned public key.

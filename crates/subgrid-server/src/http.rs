@@ -7,6 +7,7 @@ use crate::console::{self, Locale};
 use crate::http_m2;
 use crate::http_m3;
 use crate::http_m4;
+use crate::http_m5;
 use crate::webauthn::{self, StoredPasskeyMaterial};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -112,6 +113,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/console/hub", get(http_m2::console_hub))
         .route("/console/onboarding", get(http_m3::console_onboarding))
         .route("/console/diagnostics", get(http_m4::console_diagnostics))
+        .route("/console/cluster", get(http_m5::console_cluster))
         .route("/console/operators", get(console_operators))
         .route("/console/audit", get(console_audit))
         .route("/console/assets/{*path}", get(console_asset))
@@ -233,6 +235,32 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/diagnostics/nodes/{id}/probe",
             post(http_m4::api_diagnostics_node_probe),
         )
+        // M5 Cluster & Backup API
+        .route(
+            "/api/v1/cluster/hubs",
+            get(http_m5::api_cluster_hubs_list).post(http_m5::api_cluster_hubs_register),
+        )
+        .route(
+            "/api/v1/cluster/hubs/{id}",
+            delete(http_m5::api_cluster_hubs_delete),
+        )
+        .route(
+            "/api/v1/cluster/epoch/bump",
+            post(http_m5::api_cluster_epoch_bump),
+        )
+        .route(
+            "/api/v1/cluster/agent/sync",
+            get(http_m5::api_cluster_agent_sync),
+        )
+        .route(
+            "/api/v1/cluster/agent/heartbeat",
+            post(http_m5::api_cluster_agent_heartbeat),
+        )
+        .route(
+            "/api/v1/backups",
+            get(http_m5::api_backups_list).post(http_m5::api_backups_create),
+        )
+        .route("/api/v1/backups/verify", post(http_m5::api_backups_verify))
         .with_state(state)
 }
 
@@ -1618,6 +1646,9 @@ async fn api_reviews_confirm(
             .map_err(ApiError::from_store)?
     };
 
+    if review.target_type == "cluster" {
+        return http_m5::execute_m5_review(&state, &session, &review, now).await;
+    }
     if review.target_type != "operator" {
         return http_m2::execute_m2_review(&state, &session, &review, now).await;
     }
