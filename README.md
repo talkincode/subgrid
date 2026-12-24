@@ -67,7 +67,7 @@ flowchart TB
 - **Zero-paste onboarding**: RFC 8628 Device Flow (`subgrid-ctl enroll`) that delivers a complete, server-assigned `config.json` directly to the client; plus scoped Pre-Auth tokens, one-time offline bundles for RouterOS/OpenWrt, and Ed25519-signed `subgrid-ctl sync`.
 - **RBAC + Passkeys + Hardening**: `Viewer` / `Operator` / `Admin` levels with fine-grained capability bits, Argon2id + WebAuthn ES256 Passkey authentication, session revision invalidation, two-step review confirmation with Passkey step-up, strict CSP/HSTS/no-store headers, bounded rate limiting, and structured audit trail.
 - **Passive & Active Diagnostics**: Hysteresis liveness state machine, drop-counter delta root-cause classifier (distinguishing one-way NAT loss from true unreachability), and isolated `subgrid-probe` TCP/ICMP/PMTU runner.
-- **Verified Backups & DR**: Online SQLite snapshots paired with Ed25519-signed manifests, path-confined verification API, and `subgrid-ctl backup-verify` / `restore` with automatic pre-restore safety snapshots.
+- **Verified Backups & DR**: Online SQLite snapshots paired with Ed25519-signed manifests, path-confined verification API, and `subgrid-ctl backup-verify` / `restore` with automatic pre-restore safety snapshots. Unattended scheduled backups run via `subgrid-server --backup-once [--retain N]` (default keep 14), wired to the hardened `subgrid-backup.timer`.
 
 ## Quick start (local verification)
 

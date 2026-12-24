@@ -67,7 +67,7 @@ flowchart TB
 - **零粘贴客户端授权**：基于 RFC 8628 Device Flow（`subgrid-ctl enroll`）自动下发完整服务端分配配置；同时支持受限 Pre-Auth Token、RouterOS/OpenWrt 一次性离线配置包及 Ed25519 签名的 `subgrid-ctl sync` 增量同步。
 - **分级操作员、Passkey 与安全加固**：`Viewer` / `Operator` / `Admin` 三级角色 + 能力位掩码，支持 Argon2id + WebAuthn ES256 Passkey 登录、会话版本失效、高危变更两阶段审查与 Passkey Step-up 复验、严格 CSP/HSTS/no-store 响应头、有界未认证接口限流与完整审计日志。
 - **被动与主动诊断**：带滞回防抖的被动探活状态机、基于丢包增量的根因分类器（准确区分单向 NAT 丢失与真实不可达），以及独立隔离的 `subgrid-probe` TCP/ICMP/PMTU 探针。
-- **经校验在线备份与灾备恢复**：SQLite 在线一致性快照配合 Ed25519 签名清单、目录受限校验接口，以及带预恢复快照自动保护的 `subgrid-ctl backup-verify` / `restore`。
+- **经校验在线备份与灾备恢复**：SQLite 在线一致性快照配合 Ed25519 签名清单、目录受限校验接口，以及带预恢复快照自动保护的 `subgrid-ctl backup-verify` / `restore`；无人值守定时备份通过 `subgrid-server --backup-once [--retain N]`（默认保留 14 份）完成，并已接入加固的 `subgrid-backup.timer`。
 
 ## 本地验证
 

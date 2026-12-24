@@ -491,3 +491,239 @@ config_path = "{hcfg}"
     uds_task.abort();
     let _ = fs::remove_dir_all(&tmp);
 }
+
+fn list_backup_pairs(dir: &Path) -> Vec<PathBuf> {
+    let mut dbs: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            subgrid_store::backup::is_managed_backup_db_name(&name)
+        })
+        .collect();
+    dbs.sort();
+    dbs
+}
+
+#[test]
+fn subgrid_server_binary_backup_once_creates_verifies_and_prunes_e2e() {
+    let srv_bin = server_bin();
+    let ctl_bin = ensure_sibling_bin("subgrid-ctl", "subgrid-ctl");
+    let tmp = make_temp_dir("backup-once");
+    let db_path = tmp.join("subgrid.db");
+    let bkp_dir = tmp.join("backups");
+    let signing_key_path = tmp.join("signing.key");
+    let sk_bytes: [u8; 32] = rand::random();
+    write_mode_0400(&signing_key_path, encode_hex(&sk_bytes).as_bytes());
+    let pubkey_hex = HubSigningKey::load_file(&signing_key_path, true)
+        .unwrap()
+        .public_key_hex();
+
+    {
+        let store = Store::open(&db_path).unwrap();
+        store
+            .ensure_default_hub(
+                "hub-default",
+                "Default Hub",
+                1,
+                "127.0.0.1:18020",
+                18020,
+                "10.70.0.0/24",
+                true,
+                false,
+                now_unix(),
+            )
+            .unwrap();
+    }
+
+    let cfg_toml = tmp.join("subgrid.toml");
+    fs::write(
+        &cfg_toml,
+        format!(
+            r#"
+[server]
+console_bind = "127.0.0.1:18443"
+database = "{db}"
+signing_key_file = "{sk}"
+backup_dir = "{bk}"
+
+[ipam]
+supernet = "10.70.0.0/16"
+default_hub_subnet = "10.70.0.0/24"
+
+[default_hub]
+id = "hub-default"
+display_name = "Default Hub"
+endpoint = "127.0.0.1:18020"
+listen_port = 18020
+uds_socket = "{tmp}/unused.sock"
+config_path = "{tmp}/unused.json"
+"#,
+            db = db_path.display(),
+            sk = signing_key_path.display(),
+            bk = bkp_dir.display(),
+            tmp = tmp.display(),
+        ),
+    )
+    .unwrap();
+
+    // Unrelated files in the backup dir must survive pruning.
+    fs::create_dir_all(&bkp_dir).unwrap();
+    let unrelated = bkp_dir.join("notes.txt");
+    fs::write(&unrelated, b"keep me").unwrap();
+    let live_copy = bkp_dir.join("subgrid.db");
+    fs::write(&live_copy, b"not a managed backup").unwrap();
+
+    let mut created_paths = Vec::new();
+    for run in 1..=3 {
+        let out = Command::new(&srv_bin)
+            .args([
+                "--config",
+                cfg_toml.to_str().unwrap(),
+                "--backup-once",
+                "--retain",
+                "2",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success(),
+            "run {run}: --backup-once failed: stdout={stdout} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            stdout.contains("backup-once OK") && stdout.contains("schema=v6"),
+            "run {run}: unexpected summary: {stdout}"
+        );
+        let db = stdout
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("db="))
+            .map(PathBuf::from)
+            .expect("summary includes db=");
+        let manifest = PathBuf::from(format!("{}.manifest.json", db.display()));
+        assert!(
+            db.is_file() && manifest.is_file(),
+            "run {run}: pair missing"
+        );
+        for p in [&db, &manifest] {
+            let mode = fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "run {run}: {} must be 0600", p.display());
+        }
+        let verify = Command::new(&ctl_bin)
+            .args([
+                "backup-verify",
+                "--db",
+                db.to_str().unwrap(),
+                "--manifest",
+                manifest.to_str().unwrap(),
+                "--public-key",
+                &pubkey_hex,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            verify.status.success(),
+            "run {run}: backup-verify failed: {}",
+            String::from_utf8_lossy(&verify.stderr)
+        );
+        created_paths.push((db, manifest));
+
+        let pairs = list_backup_pairs(&bkp_dir);
+        let expected = run.min(2) as usize;
+        assert_eq!(
+            pairs.len(),
+            expected,
+            "run {run}: expected {expected} backup pairs, found {pairs:?}"
+        );
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+
+    // The oldest (first) pair was pruned; the two newest remain, including the just-created one.
+    assert!(!created_paths[0].0.exists() && !created_paths[0].1.exists());
+    assert!(created_paths[1].0.exists() && created_paths[1].1.exists());
+    assert!(created_paths[2].0.exists() && created_paths[2].1.exists());
+    assert!(
+        unrelated.exists() && live_copy.exists(),
+        "unrelated files must be kept"
+    );
+    let manifests = fs::read_dir(&bkp_dir)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".manifest.json")
+        })
+        .count();
+    assert_eq!(manifests, 2, "exactly 2 manifests must remain");
+
+    // Recorded in backup_records with no operator (system run).
+    let records = Store::open(&db_path)
+        .unwrap()
+        .list_backup_records(10)
+        .unwrap();
+    assert_eq!(records.len(), 3);
+    assert!(records.iter().all(|r| r.created_by_operator_id.is_none()));
+
+    // --retain 0 disables pruning.
+    let out = Command::new(&srv_bin)
+        .args([
+            "--config",
+            cfg_toml.to_str().unwrap(),
+            "--backup-once",
+            "--retain",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(list_backup_pairs(&bkp_dir).len(), 3);
+
+    // Missing signing_key_file must fail non-zero and create nothing.
+    let before = list_backup_pairs(&bkp_dir).len();
+    let cfg_nokey = tmp.join("subgrid-nokey.toml");
+    fs::write(
+        &cfg_nokey,
+        format!(
+            "[server]\nconsole_bind = \"127.0.0.1:18443\"\ndatabase = \"{}\"\nbackup_dir = \"{}\"\n\n[ipam]\nsupernet = \"10.70.0.0/16\"\ndefault_hub_subnet = \"10.70.0.0/24\"\n\n[default_hub]\nid = \"hub-default\"\ndisplay_name = \"Default Hub\"\nendpoint = \"127.0.0.1:18020\"\nlisten_port = 18020\nuds_socket = \"{tmp}/unused.sock\"\nconfig_path = \"{tmp}/unused.json\"\n",
+            db_path.display(),
+            bkp_dir.display(),
+            tmp = tmp.display(),
+        ),
+    )
+    .unwrap();
+    let nokey = Command::new(&srv_bin)
+        .args(["--config", cfg_nokey.to_str().unwrap(), "--backup-once"])
+        .output()
+        .unwrap();
+    assert!(
+        !nokey.status.success(),
+        "--backup-once without signing_key_file must fail"
+    );
+    assert!(String::from_utf8_lossy(&nokey.stderr).contains("signing_key_file"));
+    assert_eq!(list_backup_pairs(&bkp_dir).len(), before);
+
+    // Missing database must fail rather than silently creating an empty DB.
+    let missing_db = tmp.join("missing.db");
+    let cfg_nodb = tmp.join("subgrid-nodb.toml");
+    fs::write(
+        &cfg_nodb,
+        format!(
+            "[server]\nconsole_bind = \"127.0.0.1:18443\"\ndatabase = \"{}\"\nsigning_key_file = \"{}\"\n\n[ipam]\nsupernet = \"10.70.0.0/16\"\ndefault_hub_subnet = \"10.70.0.0/24\"\n\n[default_hub]\nid = \"hub-default\"\ndisplay_name = \"Default Hub\"\nendpoint = \"127.0.0.1:18020\"\nlisten_port = 18020\nuds_socket = \"{tmp}/unused.sock\"\nconfig_path = \"{tmp}/unused.json\"\n",
+            missing_db.display(),
+            signing_key_path.display(),
+            tmp = tmp.display(),
+        ),
+    )
+    .unwrap();
+    let nodb = Command::new(&srv_bin)
+        .args(["--config", cfg_nodb.to_str().unwrap(), "--backup-once"])
+        .output()
+        .unwrap();
+    assert!(!nodb.status.success());
+    assert!(!missing_db.exists());
+
+    let _ = fs::remove_dir_all(&tmp);
+}

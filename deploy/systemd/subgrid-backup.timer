@@ -1,5 +1,5 @@
 [Unit]
-Description=Periodic Subgrid Backup Verification Timer
+Description=Periodic Subgrid Unattended Verified Backup Timer
 Documentation=https://github.com/talkincode/subgrid/blob/main/docs/operations.md
 
 [Timer]

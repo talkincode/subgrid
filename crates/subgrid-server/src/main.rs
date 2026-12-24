@@ -1,4 +1,4 @@
-//! Subgrid server entry point: `--version`, `--self-check`, `--bootstrap-admin`,
+//! Subgrid server entry point: `--version`, `--self-check`, `--bootstrap-admin`, `--backup-once`,
 //! and the M1 TLS 1.3 / loopback HTTP control-plane console server.
 
 mod config;
@@ -35,6 +35,7 @@ use hyper_util::server::conn::auto::Builder as HyperBuilder;
 use hyper_util::service::TowerToHyperService;
 use security::PeerClientIp;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::process::ExitCode;
 use subgrid_core::crypto::MasterKey;
 use subgrid_core::signing::HubSigningKey;
@@ -57,8 +58,101 @@ Usage:
       Validate config, RFC 1918 IPAM, master key permissions, TLS 1.3 files, and SQLite schema
   subgrid-server [--config PATH] --bootstrap-admin --username USER [--password PASS] [--display-name NAME]
       Create an initial admin operator (password may also be passed via SUBGRID_BOOTSTRAP_PASSWORD)
+  subgrid-server [--config PATH] --backup-once [--retain N]
+      Create a verified SQLite online backup + Ed25519-signed manifest, verify it against the
+      persistent signing key, and keep at most N managed backup pairs (default 14; 0 = no pruning).
+      Requires signing_key_file so scheduled backups stay verifiable against a fixed public key.
   subgrid-server --version | --help
 ";
+
+const DEFAULT_BACKUP_RETAIN: usize = 14;
+
+fn run_backup_once(cfg: &AppConfig, retain: usize) -> Result<(), String> {
+    cfg.validate()?;
+    let Some(sk_path) = cfg.server.signing_key_file.as_deref() else {
+        return Err(
+            "--backup-once requires server.signing_key_file (a persistent Ed25519 signing key); \
+             refusing to sign scheduled backups with an ephemeral key"
+                .to_owned(),
+        );
+    };
+    let signing_key = HubSigningKey::load_file(sk_path, true)
+        .map_err(|e| format!("failed to load signing key {sk_path}: {e}"))?;
+
+    let db_path = Path::new(&cfg.server.database);
+    if cfg.server.database == ":memory:" || !db_path.is_file() {
+        return Err(format!(
+            "database {} does not exist; refusing to create an empty database for --backup-once",
+            cfg.server.database
+        ));
+    }
+    let store = Store::open(db_path)
+        .map_err(|e| format!("failed to open sqlite {}: {e}", cfg.server.database))?;
+    let now = now_unix();
+    // The server ensures the default hub row on startup; do the same so a backup taken
+    // before the first server start (or on a restored DB) does not fail on FK constraints.
+    store
+        .ensure_default_hub(
+            &cfg.default_hub.id,
+            &cfg.default_hub.display_name,
+            cfg.default_hub.local_id,
+            &cfg.default_hub.endpoint,
+            cfg.default_hub.listen_port,
+            &cfg.ipam.default_hub_subnet,
+            cfg.ipam.reserve_probe_slot,
+            cfg.default_hub.obfuscate,
+            now,
+        )
+        .map_err(|e| format!("failed to ensure default hub: {e}"))?;
+    let backup_dir = cfg.server.effective_backup_dir();
+
+    let created = store
+        .create_verified_online_backup(&cfg.default_hub.id, &backup_dir, &signing_key, None, now)
+        .map_err(|e| format!("backup creation failed: {e}"))?;
+
+    let verification = subgrid_store::backup::verify_backup_files(
+        &created.db_path,
+        &created.manifest_path,
+        &signing_key.verifying_key(),
+        subgrid_store::LATEST_SCHEMA_VERSION,
+        None,
+        None,
+        true,
+    )
+    .map_err(|e| {
+        format!(
+            "newly created backup {} failed verification: {e}",
+            created.db_path
+        )
+    })?;
+
+    let prune = subgrid_store::backup::prune_backup_pairs(&backup_dir, retain, &created.db_path)
+        .map_err(|e| format!("backup pruning failed: {e}"))?;
+
+    let _ = store.record_audit(
+        "cli",
+        "backup.backup_once",
+        "backup",
+        &created.record.id,
+        "ok",
+        &format!(
+            "unattended backup {} sha256={} retained={} pruned={}",
+            created.db_path, created.record.db_sha256, prune.retained, prune.pruned
+        ),
+        now,
+    );
+
+    let sha_prefix: String = created.record.db_sha256.chars().take(16).collect();
+    println!(
+        "backup-once OK: db={} manifest={} sha256={sha_prefix} schema=v{} retain={retain} retained={} pruned={}",
+        created.db_path,
+        created.manifest_path,
+        verification.actual_schema_version,
+        prune.retained,
+        prune.pruned
+    );
+    Ok(())
+}
 
 fn run_self_check(cfg: &AppConfig) -> Result<(), String> {
     cfg.validate()?;
@@ -274,6 +368,8 @@ async fn main() -> ExitCode {
     let mut boot_user: Option<String> = None;
     let mut boot_pass: Option<String> = None;
     let mut boot_display: Option<String> = None;
+    let mut backup_once = false;
+    let mut retain: Option<usize> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -288,6 +384,21 @@ async fn main() -> ExitCode {
             }
             "--self-check" => self_check = true,
             "--bootstrap-admin" => bootstrap_admin = true,
+            "--backup-once" => backup_once = true,
+            "--retain" => {
+                i += 1;
+                let Some(raw) = args.get(i) else {
+                    eprintln!("error: --retain requires a non-negative integer");
+                    return ExitCode::from(2);
+                };
+                match raw.parse::<usize>() {
+                    Ok(n) => retain = Some(n),
+                    Err(_) => {
+                        eprintln!("error: --retain must be a non-negative integer, got `{raw}`");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--config" | "-c" => {
                 i += 1;
                 let Some(path) = args.get(i) else {
@@ -326,6 +437,27 @@ async fn main() -> ExitCode {
         },
         None => AppConfig::builtin_default(),
     };
+
+    if retain.is_some() && !backup_once {
+        eprintln!("error: --retain is only valid together with --backup-once");
+        return ExitCode::from(2);
+    }
+
+    if backup_once {
+        if self_check || bootstrap_admin {
+            eprintln!(
+                "error: --backup-once cannot be combined with --self-check or --bootstrap-admin"
+            );
+            return ExitCode::from(2);
+        }
+        return match run_backup_once(&cfg, retain.unwrap_or(DEFAULT_BACKUP_RETAIN)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("backup-once failed: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
 
     if self_check {
         return match run_self_check(&cfg) {

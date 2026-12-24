@@ -154,6 +154,22 @@ pub fn manifest_path_for(db_path: &Path) -> PathBuf {
     db_path.with_file_name(name)
 }
 
+/// Build a `file:` URI that opens a SQLite database in immutable mode.
+fn immutable_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::from("file:");
+    for b in raw.bytes() {
+        match b {
+            b'%' => out.push_str("%25"),
+            b'?' => out.push_str("%3F"),
+            b'#' => out.push_str("%23"),
+            _ => out.push(b as char),
+        }
+    }
+    out.push_str("?immutable=1");
+    out
+}
+
 fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
     let mut name = base
         .file_name()
@@ -341,9 +357,14 @@ pub fn verify_backup_files(
         )));
     }
 
+    // Open immutable so verifying a WAL-mode backup never creates or mutates
+    // `-wal` / `-shm` sidecar files next to the backup (keeps the backup
+    // directory clean and lets verification work on read-only mounts).
     let ro_conn = Connection::open_with_flags(
-        db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        immutable_uri(db_path),
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     let integrity_check: String =
         ro_conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
@@ -667,4 +688,139 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+/// Prefix used for automatically generated online backup database files.
+pub const BACKUP_FILE_PREFIX: &str = "subgrid-";
+
+/// Returns true when `name` matches the file names produced by
+/// [`Store::create_verified_online_backup`]: `subgrid-<unix_ts>-bkp_<16 hex>.db`.
+#[must_use]
+pub fn is_managed_backup_db_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(BACKUP_FILE_PREFIX) else {
+        return false;
+    };
+    let Some(stem) = rest.strip_suffix(".db") else {
+        return false;
+    };
+    let Some((ts, id)) = stem.split_once('-') else {
+        return false;
+    };
+    let Some(hex) = id.strip_prefix("bkp_") else {
+        return false;
+    };
+    !ts.is_empty()
+        && ts.bytes().all(|b| b.is_ascii_digit())
+        && hex.len() == 16
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BackupPruneReport {
+    /// Managed backup pairs remaining on disk after pruning.
+    pub retained: usize,
+    /// Managed backup pairs removed by pruning.
+    pub pruned: usize,
+}
+
+/// Prune the oldest managed backup pairs (`subgrid-<ts>-bkp_<id>.db` plus its
+/// sibling `.manifest.json`) inside `backup_dir` so that at most `retain`
+/// pairs remain. `retain == 0` disables pruning. Only regular files directly
+/// inside `backup_dir` are considered; symlinks and unrelated files are never
+/// touched, and `keep_db_path` (the freshly created backup) is never removed.
+pub fn prune_backup_pairs(
+    backup_dir: impl AsRef<Path>,
+    retain: usize,
+    keep_db_path: impl AsRef<Path>,
+) -> Result<BackupPruneReport, StoreError> {
+    let dir = backup_dir.as_ref();
+    let keep_name = keep_db_path
+        .as_ref()
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned());
+
+    let mut pairs: Vec<(i64, std::time::SystemTime, String, PathBuf)> = Vec::new();
+    let entries = fs::read_dir(dir).map_err(|e| {
+        StoreError::InvalidInput(format!(
+            "failed to list backup directory {}: {e}",
+            dir.display()
+        ))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            StoreError::InvalidInput(format!(
+                "failed to read backup directory entry in {}: {e}",
+                dir.display()
+            ))
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !is_managed_backup_db_name(&name) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(entry.path()).map_err(|e| {
+            StoreError::InvalidInput(format!("failed to stat {}: {e}", entry.path().display()))
+        })?;
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let ts = name
+            .strip_prefix(BACKUP_FILE_PREFIX)
+            .and_then(|r| r.split_once('-'))
+            .and_then(|(ts, _)| ts.parse::<i64>().ok())
+            .unwrap_or(0);
+        let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        pairs.push((ts, mtime, name, entry.path()));
+    }
+    // Oldest first: filename timestamp, then mtime (breaks same-second ties), then name.
+    pairs.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    let total = pairs.len();
+    if retain == 0 || total <= retain {
+        return Ok(BackupPruneReport {
+            retained: total,
+            pruned: 0,
+        });
+    }
+
+    let mut to_remove = total - retain;
+    let mut pruned = 0usize;
+    for (_, _, name, db_path) in &pairs {
+        if to_remove == 0 {
+            break;
+        }
+        if keep_name.as_deref() == Some(name.as_str()) {
+            continue;
+        }
+        let manifest = manifest_path_for(db_path);
+        // Never follow or remove symlinked manifests.
+        if let Ok(meta) = fs::symlink_metadata(&manifest)
+            && meta.file_type().is_file()
+        {
+            fs::remove_file(&manifest).map_err(|e| {
+                StoreError::InvalidInput(format!("failed to prune {}: {e}", manifest.display()))
+            })?;
+        }
+        fs::remove_file(db_path).map_err(|e| {
+            StoreError::InvalidInput(format!("failed to prune {}: {e}", db_path.display()))
+        })?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let side = sidecar_path(db_path, suffix);
+            if let Ok(meta) = fs::symlink_metadata(&side)
+                && meta.file_type().is_file()
+            {
+                let _ = fs::remove_file(&side);
+            }
+        }
+        pruned += 1;
+        to_remove -= 1;
+    }
+    fsync_parent_dir(&dir.join("x"));
+    Ok(BackupPruneReport {
+        retained: total - pruned,
+        pruned,
+    })
 }

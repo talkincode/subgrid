@@ -1,5 +1,5 @@
 [Unit]
-Description=Subgrid Verified SQLite Online Backup Verification
+Description=Subgrid Unattended Verified SQLite Online Backup
 Documentation=https://github.com/talkincode/subgrid/blob/main/docs/operations.md
 After=subgrid-server.service
 
@@ -8,11 +8,10 @@ Type=oneshot
 User=subgrid
 Group=subgrid
 UMask=0077
-EnvironmentFile=/etc/subgrid/backup.env
-# Triggered periodically to verify the newest backup snapshot and Ed25519 manifest.
-# To create scheduled online backups automatically, invoke POST /api/v1/backups via an
-# authenticated admin automation token or pair this unit with your backup trigger script.
-ExecStart=/bin/sh -eu -c 'latest=$(ls -1t /var/lib/subgrid/backups/*.db | head -n 1); exec /usr/local/bin/subgrid-ctl backup-verify --db "$latest" --manifest "$latest.manifest.json" --public-key "$SUBGRID_SIGNING_PUBKEY"'
+# Creates a verified online backup + Ed25519-signed manifest in the configured backup_dir,
+# verifies it immediately against the persistent signing_key_file public key, and keeps the
+# newest 14 managed backup pairs (set --retain 0 to disable pruning).
+ExecStart=/usr/local/bin/subgrid-server --config /etc/subgrid/subgrid.toml --backup-once --retain 14
 
 # Hardening
 NoNewPrivileges=yes
@@ -31,4 +30,6 @@ MemoryDenyWriteExecute=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
 SystemCallArchitectures=native
-ReadOnlyPaths=/etc/subgrid /var/lib/subgrid/backups
+ReadOnlyPaths=/etc/subgrid
+# Writable: backups dir plus the live SQLite database directory (WAL/SHM files and backup_records insert).
+ReadWritePaths=/var/lib/subgrid

@@ -145,16 +145,24 @@ sudo -u subgrid /usr/local/bin/subgrid-hub-agent sync-once \
 ### Creating & Verifying Backups
 
 - **Via Console:** Open `/console/cluster` and click **Create Verified Backup**. Use the **Verify** button on any row to re-validate its Ed25519 manifest signature, SHA-256 digest, `PRAGMA integrity_check`, and `schema_version`.
-- **Via CLI (offline or cron):**
+- **Via CLI (unattended, one-shot):**
+
+```sh
+sudo -u subgrid /usr/local/bin/subgrid-server --config /etc/subgrid/subgrid.toml --backup-once --retain 14
+```
+
+`--backup-once` creates a consistent SQLite online backup (`subgrid-<unix_ts>-bkp_<id>.db`, mode `0600`) plus its Ed25519-signed `<db>.manifest.json` in `backup_dir` (default `<db-dir>/backups`), records it in `backup_records`, immediately re-verifies the new pair against the public key of `signing_key_file`, and then prunes the oldest managed backup pairs so at most `--retain` pairs remain (default `14`; `--retain 0` disables pruning). Pruning only removes regular `subgrid-<ts>-bkp_<id>.db` + manifest pairs directly inside the backup directory, never symlinks, unrelated files, or the backup just created. The command requires a persistent `server.signing_key_file` (it refuses to sign with an ephemeral key) and an existing database file, and exits non-zero on any failure. It prints one summary line: backup path, manifest path, SHA-256 prefix, schema version, and retained/pruned counts.
+
+- **Via CLI (offline verification):**
 
 ```sh
 subgrid-ctl backup-verify \
-  --db /var/lib/subgrid/backups/subgrid-backup-<ts>.db \
-  --manifest /var/lib/subgrid/backups/subgrid-backup-<ts>.db.manifest.json \
+  --db /var/lib/subgrid/backups/subgrid-<ts>-bkp_<id>.db \
+  --manifest /var/lib/subgrid/backups/subgrid-<ts>-bkp_<id>.db.manifest.json \
   --public-key <64-hex-pubkey>
 ```
 
-Install `deploy/systemd/subgrid-backup.service` and `subgrid-backup.timer` to periodically verify the latest snapshot.
+For scheduled unattended backups, install `deploy/systemd/subgrid-backup.service` and `subgrid-backup.timer` and run `sudo systemctl enable --now subgrid-backup.timer`. The service runs `subgrid-server --config /etc/subgrid/subgrid.toml --backup-once --retain 14` daily at 03:15 (plus up to 10 minutes randomized delay) as user `subgrid`, with `ProtectSystem=strict` and `ReadWritePaths=/var/lib/subgrid` so the backup directory, the live database WAL/SHM files, and the `backup_records` insert are writable. If `backup_dir` points outside `/var/lib/subgrid`, add it to `ReadWritePaths`. Check results with `journalctl -u subgrid-backup.service`.
 
 ### Disaster-Recovery Restore
 
@@ -168,8 +176,8 @@ sudo systemctl stop subgrid-server.service
 
 ```sh
 sudo -u subgrid /usr/local/bin/subgrid-ctl restore \
-  --backup-db /var/lib/subgrid/backups/subgrid-backup-<ts>.db \
-  --manifest /var/lib/subgrid/backups/subgrid-backup-<ts>.db.manifest.json \
+  --backup-db /var/lib/subgrid/backups/subgrid-<ts>-bkp_<id>.db \
+  --manifest /var/lib/subgrid/backups/subgrid-<ts>-bkp_<id>.db.manifest.json \
   --target-db /var/lib/subgrid/subgrid.db \
   --public-key <64-hex-pubkey>
 ```
