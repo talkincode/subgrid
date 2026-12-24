@@ -1354,7 +1354,7 @@ pub fn render_diagnostics_page(
                                     <option value="pmtu">PMTU</option>
                                     <option value="icmp">ICMP</option>
                                 </select>
-                                <input name="port" type="number" min="1" max="65535" value="443" class="sg-input" style="width:80px" placeholder="Port">
+                                <input name="port" type="number" min="1" max="65535" value="443" class="sg-input sg-input-sm" placeholder="Port">
                                 <button type="submit" class="sg-btn sg-btn-sm">{run_probe_lbl}</button>
                             </form>
                         </td>
@@ -1418,7 +1418,7 @@ pub fn render_diagnostics_page(
                 <div class="sg-stat"><span class="sg-stat-label">{lbl_offline}</span><strong>{}</strong></div>
                 <div class="sg-stat"><span class="sg-stat-label">{lbl_unknown}</span><strong>{}</strong></div>
             </div>
-            <div style="margin-top:12px">
+            <div class="sg-mt-sm">
                 <button type="button" class="sg-btn" data-diag-poll-btn>{poll_btn}</button>
                 <span class="sg-muted" data-diag-status></span>
             </div>

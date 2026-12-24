@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic Subgrid Backup Verification Timer
+Documentation=https://github.com/talkincode/subgrid/blob/main/docs/operations.md
+
+[Timer]
+OnCalendar=*-*-* 03:15:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

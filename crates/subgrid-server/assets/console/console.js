@@ -511,6 +511,33 @@
     });
   }
 
+  const clusterStatus = document.getElementById("cluster-status");
+
+  document.querySelectorAll("[data-sg-delete-hub]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const hubId = btn.getAttribute("data-sg-delete-hub");
+      const hubName = btn.getAttribute("data-sg-hub-name") || hubId;
+      const r1 = await fetch("/api/v1/cluster/hubs/" + encodeURIComponent(hubId), {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken() },
+      });
+      const d1 = await r1.json().catch(() => ({}));
+      if (!r1.ok || !d1.review_token) {
+        if (clusterStatus) clusterStatus.textContent = "Delete remote hub failed: " + (d1.message || d1.error || r1.status);
+        return;
+      }
+      if (!window.confirm(d1.summary || ("Confirm deleting remote hub '" + hubName + "'?"))) return;
+      const r2 = await fetch("/api/v1/reviews/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken() },
+        body: JSON.stringify({ review_token: d1.review_token }),
+      });
+      const d2 = await r2.json().catch(() => ({}));
+      if (r2.ok) window.location.reload();
+      else if (clusterStatus) clusterStatus.textContent = "Delete confirm failed: " + (d2.message || d2.error || r2.status);
+    });
+  });
+
   const bkpBtn = document.querySelector('[data-sg-action="backup-create"]');
   if (bkpBtn) {
     bkpBtn.addEventListener("click", async () => {
@@ -520,7 +547,40 @@
         body: JSON.stringify({}),
       });
       if (res.ok) window.location.reload();
-      else alert("Online backup failed: " + ((await res.json().catch(() => ({}))).error || res.status));
+      else if (clusterStatus) {
+        const err = await res.json().catch(() => ({}));
+        clusterStatus.textContent = "Online backup failed: " + (err.message || err.error || res.status);
+      }
     });
   }
+
+  document.querySelectorAll("[data-sg-verify-backup]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const dbPath = btn.getAttribute("data-sg-verify-backup");
+      const manifestPath = btn.getAttribute("data-sg-verify-manifest");
+      if (clusterStatus) clusterStatus.textContent = "Verifying backup integrity & Ed25519 signature...";
+      const res = await fetch("/api/v1/backups/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken() },
+        body: JSON.stringify({
+          db_path: dbPath,
+          manifest_path: manifestPath || null,
+          allow_stale: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        const sha = String(data.actual_sha256 || "").slice(0, 16);
+        const schema = data.actual_schema_version ?? "?";
+        const epoch = data.manifest?.cluster_epoch ?? "?";
+        const rev = data.manifest?.config_revision ?? "?";
+        if (clusterStatus) {
+          clusterStatus.textContent =
+            "Backup verified OK: schema=v" + schema + " epoch=" + epoch + " rev=" + rev + " sha256=" + sha + "…";
+        }
+      } else if (clusterStatus) {
+        clusterStatus.textContent = "Backup verification failed: " + (data.message || data.error || res.status);
+      }
+    });
+  });
 })();

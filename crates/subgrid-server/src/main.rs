@@ -10,6 +10,9 @@ mod http_m3;
 mod http_m4;
 mod http_m5;
 mod reload;
+mod security;
+#[cfg(test)]
+mod tests_hardening;
 #[cfg(test)]
 mod tests_m1;
 #[cfg(test)]
@@ -26,9 +29,12 @@ mod webauthn;
 
 use config::AppConfig;
 use http::{AppState, build_router};
+use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use hyper_util::server::conn::auto::Builder as HyperBuilder;
 use hyper_util::service::TowerToHyperService;
+use security::PeerClientIp;
+use std::net::SocketAddr;
 use std::process::ExitCode;
 use subgrid_core::crypto::MasterKey;
 use subgrid_core::signing::HubSigningKey;
@@ -37,6 +43,7 @@ use subgrid_store::auth::NewOperator;
 use subgrid_store::{ALL_CAPABILITIES, OperatorLevel, Store, now_unix};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
+use tower::ServiceExt;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -141,15 +148,23 @@ async fn serve_tls13(
                 return Ok(());
             }
             accepted = listener.accept() => {
-                let (stream, _peer) = accepted.map_err(|e| format!("accept error: {e}"))?;
+                let (stream, peer) = accepted.map_err(|e| format!("accept error: {e}"))?;
                 let acceptor = acceptor.clone();
                 let app = app.clone();
+                let peer_ip = PeerClientIp(peer.ip());
                 tokio::spawn(async move {
                     let Ok(tls_stream) = acceptor.accept(stream).await else {
                         return;
                     };
                     let io = TokioIo::new(tls_stream);
-                    let service = TowerToHyperService::new(app);
+                    let svc = tower::service_fn(move |mut req: hyper::Request<Incoming>| {
+                        let app = app.clone();
+                        async move {
+                            req.extensions_mut().insert(peer_ip);
+                            app.oneshot(req).await
+                        }
+                    });
+                    let service = TowerToHyperService::new(svc);
                     let _ = HyperBuilder::new(hyper_util::rt::TokioExecutor::new())
                         .http1_only()
                         .serve_connection(io, service)
@@ -237,13 +252,16 @@ async fn run_server(cfg: AppConfig) -> Result<(), String> {
     if let Some(acceptor) = tls_acceptor {
         serve_tls13(listener, acceptor, app).await
     } else {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = tokio::signal::ctrl_c().await;
-                println!("subgrid-server shutting down");
-            })
-            .await
-            .map_err(|e| format!("http server error: {e}"))
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+            println!("subgrid-server shutting down");
+        })
+        .await
+        .map_err(|e| format!("http server error: {e}"))
     }
 }
 

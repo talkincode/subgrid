@@ -1,6 +1,7 @@
 //! Strict TLS 1.3 console listener and TLS 1.3 mTLS remote Hub cluster
 //! listener configuration via `rustls`.
 
+use crate::security::PeerClientIp;
 use axum::Router;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
@@ -115,12 +116,13 @@ pub async fn serve_tls13_mtls(
     app: Router,
 ) -> Result<(), String> {
     loop {
-        let (stream, _peer) = listener
+        let (stream, peer) = listener
             .accept()
             .await
             .map_err(|e| format!("mTLS accept error: {e}"))?;
         let acceptor = acceptor.clone();
         let app = app.clone();
+        let peer_ip = PeerClientIp(peer.ip());
         tokio::spawn(async move {
             let Ok(tls_stream) = acceptor.accept(stream).await else {
                 return;
@@ -141,6 +143,7 @@ pub async fn serve_tls13_mtls(
                 let peer_cert = peer_cert.clone();
                 async move {
                     req.extensions_mut().insert(peer_cert);
+                    req.extensions_mut().insert(peer_ip);
                     app.oneshot(req).await
                 }
             });

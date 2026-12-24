@@ -8,9 +8,11 @@ use crate::http_m2;
 use crate::http_m3;
 use crate::http_m4;
 use crate::http_m5;
+use crate::security::{RateLimiter, rate_limit_middleware, security_headers_middleware};
 use crate::webauthn::{self, StoredPasskeyMaterial};
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware;
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
@@ -38,6 +40,7 @@ pub struct AppState {
     pub signing_key: HubSigningKey,
     pub version: &'static str,
     pub clock: ClockFn,
+    pub rate_limiter: RateLimiter,
     #[cfg(test)]
     pub probe_loopback_target_for_tests: bool,
 }
@@ -78,6 +81,7 @@ impl AppState {
             signing_key,
             version,
             clock: Arc::new(now_unix),
+            rate_limiter: RateLimiter::default_limiter(),
             #[cfg(test)]
             probe_loopback_target_for_tests: false,
         }
@@ -92,6 +96,7 @@ impl AppState {
             signing_key: HubSigningKey::generate(),
             version,
             clock,
+            rate_limiter: RateLimiter::default_limiter(),
             #[cfg(test)]
             probe_loopback_target_for_tests: false,
         }
@@ -261,6 +266,15 @@ pub fn build_router(state: AppState) -> Router {
             get(http_m5::api_backups_list).post(http_m5::api_backups_create),
         )
         .route("/api/v1/backups/verify", post(http_m5::api_backups_verify))
+        .layer(DefaultBodyLimit::max(1024 * 1024))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit_middleware,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_headers_middleware,
+        ))
         .with_state(state)
 }
 
@@ -446,15 +460,19 @@ fn session_cookie_header(token: &str, max_age: i64, secure: bool) -> HeaderValue
     let val = format!(
         "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure_attr}"
     );
-    HeaderValue::from_str(&val).expect("valid cookie header")
+    HeaderValue::from_str(&val).unwrap_or_else(|_| {
+        HeaderValue::from_static("subgrid_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+    })
 }
 
 fn clear_cookie_header(secure: bool) -> HeaderValue {
-    let secure_attr = if secure { "; Secure" } else { "" };
-    let val = format!(
-        "{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure_attr}"
-    );
-    HeaderValue::from_str(&val).expect("valid clear cookie header")
+    if secure {
+        HeaderValue::from_static(
+            "subgrid_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0; Secure",
+        )
+    } else {
+        HeaderValue::from_static("subgrid_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0")
+    }
 }
 
 pub(crate) fn require_session(
@@ -1227,7 +1245,13 @@ async fn api_passkey_login_finish(
     })?;
 
     material.sign_count = next_sc;
-    let updated_mat = serde_json::to_string(&material).expect("serialize material");
+    let updated_mat = serde_json::to_string(&material).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            e.to_string(),
+        )
+    })?;
     store
         .update_passkey_material(&cred_id, &updated_mat)
         .map_err(ApiError::from_store)?;
@@ -1371,8 +1395,15 @@ async fn api_step_up_finish(
     })?;
 
     material.sign_count = next_sc;
+    let updated_mat = serde_json::to_string(&material).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            e.to_string(),
+        )
+    })?;
     store
-        .update_passkey_material(&cred_id, &serde_json::to_string(&material).unwrap())
+        .update_passkey_material(&cred_id, &updated_mat)
         .map_err(ApiError::from_store)?;
 
     let until = now + DEFAULT_STEP_UP_TTL_SECS;

@@ -6,16 +6,68 @@
 
 Subgrid 采用 **Rust + 零框架服务端渲染（SSR）控制台**（无 React/Vue、无 npm 构建链），沿用 [Radix](https://github.com/talkincode/radix) 的布局骨架、双主题、双语与 Passkey 安全范式。它统一纳管本机默认 Hub、远程 Hub 集群与三类 Spoke 节点（通用主机 / 网络设备 / 边缘节点），同时严守 `subnetrad` ≤512 KB 纯 Zig 数据平面红线。
 
-> **当前里程碑（M0–M5 全量完成）。** 已落地：RFC 1918 权威 IPAM、Subnetra Hub/Spoke 配置编译器、MikroTik RouterOS `.rsc` 生成器、ChaCha20-Poly1305 链路 PSK 信封加密、Ed25519 同步/集群/备份签名验签、被动探活状态机与丢包增量根因分类器，以及 HA Pattern A/B `EpochGuard`（`subgrid-core`）；SQLite `STRICT` v6 表结构、分级 RBAC、Argon2id + WebAuthn ES256 Passkey、会话版本失效、两阶段审查确认、节点 CRUD（改名/改类型严格保留 IP 与加密 PSK）、`lan_groups`、重载与回滚快照、一次性离线配置包、RFC 8628 Device Flow 预留与释放、作用域 Pre-Auth Token、哈希化节点同步凭证、被动遥测快照、主动探测记录、远端 Hub 集群注册与单调 Epoch 栅栏、经校验的 SQLite 在线备份与灾备恢复，以及审计日志（`subgrid-store`）；独立隔离的只读主动 TCP/ICMP/PMTU 探针（`subgrid-probe`）；远端 Hub TLS 1.3 mTLS 同步代理（`subgrid-hub-agent`）；纯 TLS 1.3 控制台与集群 mTLS 监听、Hub `config.json` 原子编译/`--check` 校验/替换/UDS 热重载与失败自动回滚、全套接入/诊断/集群与备份 API，以及含 `/console/onboarding`、`/console/diagnostics` 与 `/console/cluster` 的中英双语无框架 SSR 控制台（`subgrid-server`）；以及 `subgrid-ctl doctor`、`enroll`、`sync`、`backup-verify` 与 `restore`。
+> **生产就绪控制平面（M0–M5 + 安全加固完成）。** 已落地：RFC 1918 权威 IPAM、Subnetra Hub/Spoke 配置编译器、MikroTik RouterOS `.rsc` 生成器、ChaCha20-Poly1305 链路 PSK 信封加密、Ed25519 同步/集群/备份签名验签、被动探活状态机与丢包增量根因分类器，以及 HA Pattern A/B `EpochGuard`（`subgrid-core`）；SQLite `STRICT` v6 表结构、分级 RBAC、Argon2id + WebAuthn ES256 Passkey、会话版本失效、两阶段审查确认、节点 CRUD（改名/改类型严格保留 IP 与加密 PSK）、`lan_groups`、重载与回滚快照、一次性离线配置包、RFC 8628 Device Flow 预留与释放、作用域 Pre-Auth Token、哈希化节点同步凭证、被动遥测快照、主动探测记录、远端 Hub 集群注册与单调 Epoch 栅栏、经校验的 SQLite 在线备份与灾备恢复，以及审计日志（`subgrid-store`）；独立隔离的只读主动 TCP/ICMP/PMTU 探针（`subgrid-probe`）；远端 Hub TLS 1.3 mTLS 同步代理（`subgrid-hub-agent`）；纯 TLS 1.3 控制台与集群 mTLS 监听、HTTP 安全响应头（CSP/HSTS/no-store）、1 MiB 请求体上限、有界未认证接口限流、备份校验路径隔离、Hub `config.json` 原子编译/`--check` 校验/替换/UDS 热重载与失败自动回滚，以及中英双语无框架 SSR 控制台（`subgrid-server`）；以及 `subgrid-ctl doctor`、`enroll`、`sync`、`backup-verify` 与 `restore`。
 
-## 核心能力规划
+## 信息架构图
+
+```mermaid
+flowchart TB
+    subgraph ops ["操作员与浏览器"]
+        browser["NOC 操作员浏览器<br/>无框架 SSR · 中英双语 · 明暗主题<br/>Argon2id + WebAuthn ES256 Passkey"]
+    end
+
+    subgraph cp ["控制平面（subgrid-server）"]
+        tls["TLS 1.3 控制台与 API<br/>严格 CSP / HSTS / CSRF / RBAC<br/>有界限流器 · 1 MiB 请求体上限"]
+        review["两阶段审查与 Step-up 复验<br/>审计日志 · 会话版本失效保护"]
+        ipam["subgrid-core 配置编译器<br/>RFC 1918 IPAM · 局域网组<br/>Ed25519 签名 · EpochGuard 栅栏"]
+        store[("SQLite STRICT v6<br/>ChaCha20-Poly1305 PSK 密文库<br/>哈希凭证与遥测历史")]
+        bkp["经校验在线备份<br/>Ed25519 签名清单<br/>目录受限校验与灾备恢复"]
+        mtls["TLS 1.3 mTLS 集群监听<br/>固定客户端证书 SHA-256 指纹"]
+    end
+
+    subgraph local_dp ["同机本地数据平面"]
+        reloader["原子配置热重载流水线<br/>0600 临时文件 -> --check -> 原子替换 -> 失败回滚"]
+        subnetrad["subnetrad（Zig <=512 KB）<br/>0600 Unix Domain Socket<br/>status --json · reload · policy"]
+    end
+
+    subgraph diag ["隔离诊断体系"]
+        passive["被动探活状态机<br/>丢包计数器增量根因分类器"]
+        probe["subgrid-probe（独立隔离探针）<br/>只读 TCP / ICMP / PMTU 探测"]
+    end
+
+    subgraph spokes ["Spoke 节点接入与同步"]
+        ctl["subgrid-ctl 客户端 CLI<br/>RFC 8628 Device Flow · Pre-Auth 令牌<br/>Ed25519 强验签增量同步"]
+        bundles["一次性离线配置包<br/>MikroTik RouterOS .rsc · Spoke JSON"]
+    end
+
+    subgraph cluster ["远端 Hub 集群（HA Pattern A / B）"]
+        agent["subgrid-hub-agent 同步代理<br/>TLS 1.3 mTLS · Ed25519 验签<br/>EpochGuard · 控制面失联保活"]
+        remote_hub["远端 subnetrad Hub<br/>0600 config.json + 本地 UDS 热重载"]
+    end
+
+    browser -->|"HTTPS TLS 1.3"| tls
+    tls --> review --> ipam
+    ipam <--> store
+    store --> bkp
+    ipam --> reloader -->|"--check 与原子替换"| subnetrad
+    subnetrad -->|"UDS status --json"| passive --> store
+    tls -->|"受限隔离执行"| probe -->|"JSON 报告"| store
+    ctl <-->|"Device Flow / Pre-Auth / 签名同步"| tls
+    tls -->|"单次下载 · 重放 410"| bundles
+    mtls <-->|"TLS 1.3 mTLS + 签名同步信封"| agent
+    store <--> mtls
+    agent -->|"--check + UDS 热重载"| remote_hub
+```
+
+## 核心能力
 
 - **默认同机 Hub**：`subgrid-server` 通过本地 `0600` Unix Domain Socket 监管同机 `subnetrad`（`status --json`、`policy add`、`save`），配置变更经 `--check` 预检、原子替换与失败自动回滚。
-- **Hub 集群管理**：支持分域多 Hub（如 `hub-default`、`hub-ap-*`）以及主备高可用组（Pattern A 共享 VIP + NTP/Epoch 护栏，Pattern B 独立双 Hub 灾备）。
+- **远端 Hub 集群与高可用**：支持分域多 Hub（如 `hub-default`、`hub-ap-*`）以及主备高可用组（Pattern A 共享 VIP + 单调 `EpochGuard` 栅栏，Pattern B 独立双 Hub 灾备）；`subgrid-hub-agent` 通过固定指纹 TLS 1.3 mTLS 同步，控制面失联时保持数据面转发不中断。
 - **三类节点模型**：支持随时修改名称与类型（`general_host` 通用主机、`network_device` 网络设备、`edge_node` 边缘节点），不影响既有 IP 分配与链路 PSK。
-- **零粘贴客户端授权**：基于 RFC 8628 Device Flow（`subgrid-ctl login`）自动下发完整服务端分配配置；同时支持受限 Pre-Auth Token（`subgrid-ctl join`）、RouterOS/OpenWrt 离线配置包及 Ed25519 签名的 `subgrid-ctl sync` 增量同步。
-- **分级操作员与 Passkey（M1 已落地）**：`Viewer` / `Operator` / `Admin` 三级角色 + 能力位掩码，支持 Argon2id + WebAuthn ES256 Passkey 登录、会话版本失效、高危变更两阶段审查与 Passkey Step-up 复验，以及完整审计日志。
-- **无框架 NOC 控制台**：静态资源编译期内嵌，支持纯 TLS 1.3 监听、浅色/深色/跟随系统与中英文切换，提供总览、节点与局域网组、Hub 热重载与离线包、操作员/Passkey 管理与审计日志视图。
+- **零粘贴客户端授权**：基于 RFC 8628 Device Flow（`subgrid-ctl enroll`）自动下发完整服务端分配配置；同时支持受限 Pre-Auth Token、RouterOS/OpenWrt 一次性离线配置包及 Ed25519 签名的 `subgrid-ctl sync` 增量同步。
+- **分级操作员、Passkey 与安全加固**：`Viewer` / `Operator` / `Admin` 三级角色 + 能力位掩码，支持 Argon2id + WebAuthn ES256 Passkey 登录、会话版本失效、高危变更两阶段审查与 Passkey Step-up 复验、严格 CSP/HSTS/no-store 响应头、有界未认证接口限流与完整审计日志。
+- **被动与主动诊断**：带滞回防抖的被动探活状态机、基于丢包增量的根因分类器（准确区分单向 NAT 丢失与真实不可达），以及独立隔离的 `subgrid-probe` TCP/ICMP/PMTU 探针。
+- **经校验在线备份与灾备恢复**：SQLite 在线一致性快照配合 Ed25519 签名清单、目录受限校验接口，以及带预恢复快照自动保护的 `subgrid-ctl backup-verify` / `restore`。
 
 ## 本地验证
 
@@ -23,10 +75,11 @@ Subgrid 采用 **Rust + 零框架服务端渲染（SSR）控制台**（无 React
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo run --bin subgrid-server -- --self-check
-cargo run --bin subgrid-ctl -- doctor
-cargo run --bin subgrid-probe -- --help
-cargo run --bin subgrid-hub-agent -- --self-check
+cargo build --release --workspace
+./target/release/subgrid-server --self-check
+./target/release/subgrid-ctl doctor
+./target/release/subgrid-probe --help
+./target/release/subgrid-hub-agent --self-check
 ```
 
 初始化管理员并启动本地回环控制台：
@@ -40,8 +93,10 @@ cargo run --bin subgrid-server -- --config subgrid.example.toml
 # 浏览器打开 http://127.0.0.1:8443/console/login（生产环境配置 tls_cert/tls_key 启用纯 TLS 1.3）
 ```
 
-## 文档索引
+## 生产部署与文档索引
 
+- [运维部署与灾备恢复手册](docs/operations.md)
+- [加固版 systemd 服务模板](deploy/systemd/)（`subgrid-server.service`、`subgrid-hub-agent.service`、`subgrid-backup.service`、`subgrid-backup.timer`）
 - [系统架构（英文权威版）](docs/architecture.md)
 - [路线图与五维验收矩阵](docs/roadmap.md)
 - [参与贡献](CONTRIBUTING.md)

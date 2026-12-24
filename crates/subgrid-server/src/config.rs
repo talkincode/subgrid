@@ -154,7 +154,7 @@ impl AppConfig {
     pub fn builtin_default() -> Self {
         Self {
             server: ServerConfig {
-                console_bind: "127.0.0.1:8443".parse().unwrap(),
+                console_bind: SocketAddr::from(([127, 0, 0, 1], 8443)),
                 database: "data/subgrid.db".to_owned(),
                 default_locale: "en".to_owned(),
                 default_theme: "system".to_owned(),

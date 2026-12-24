@@ -1,0 +1,39 @@
+[Unit]
+Description=Subgrid Control Plane & NOC Console
+Documentation=https://github.com/talkincode/subgrid/blob/main/docs/operations.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=subgrid
+Group=subgrid
+UMask=0077
+ExecStartPre=/usr/local/bin/subgrid-server --config /etc/subgrid/subgrid.toml --self-check
+ExecStart=/usr/local/bin/subgrid-server --config /etc/subgrid/subgrid.toml
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+ReadOnlyPaths=/etc/subgrid
+ReadWritePaths=/var/lib/subgrid /run/subnetra /etc/subnetra
+
+[Install]
+WantedBy=multi-user.target

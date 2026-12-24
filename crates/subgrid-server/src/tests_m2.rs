@@ -106,6 +106,7 @@ fn setup_m2_harness(cfg_override: Option<AppConfig>) -> TestHarness {
         signing_key: subgrid_core::signing::HubSigningKey::generate(),
         version: "0.1.0-test",
         clock: Arc::new(move || clock_clone.load(Ordering::SeqCst)),
+        rate_limiter: crate::security::RateLimiter::default_limiter(),
         probe_loopback_target_for_tests: false,
     };
     let app = build_router(state.clone());

@@ -15,7 +15,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 use subgrid_core::SubnetraNodeConfig;
 use subgrid_core::cluster::{ClusterRole, HaPattern, HubClusterSyncEnvelope, HubClusterSyncInput};
 use subgrid_store::auth::{ActiveSession, DEFAULT_REVIEW_TTL_SECS, PendingReview};
@@ -576,6 +577,56 @@ pub async fn api_backups_create(
     Ok((StatusCode::CREATED, Json(created)).into_response())
 }
 
+/// Strictly confine a user-supplied backup or manifest path to `backup_dir`.
+/// Rejects empty paths, `..` parent traversal segments, symlinks escaping
+/// `backup_dir`, non-regular files, and arbitrary filesystem paths.
+fn confine_to_backup_dir(backup_dir: &Path, candidate: &Path) -> Result<PathBuf, ApiError> {
+    if candidate.as_os_str().is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_backup_path",
+            "backup path must not be empty",
+        ));
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_backup_path",
+            "backup path must not contain parent directory traversal",
+        ));
+    }
+    let canon_dir = fs::canonicalize(backup_dir).map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_backup_path",
+            "configured backup directory does not exist",
+        )
+    })?;
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        canon_dir.join(candidate)
+    };
+    let canon_file = fs::canonicalize(&resolved).map_err(|_| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_backup_path",
+            "backup file not found inside backup directory",
+        )
+    })?;
+    if !canon_file.starts_with(&canon_dir) || !canon_file.is_file() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_backup_path",
+            "backup path must resolve to a regular file inside the configured backup directory",
+        ));
+    }
+    Ok(canon_file)
+}
+
 /// `POST /api/v1/backups/verify` (Admin-only + CSRF)
 pub async fn api_backups_verify(
     State(state): State<AppState>,
@@ -586,11 +637,13 @@ pub async fn api_backups_verify(
     verify_csrf(&state, &session, &headers)?;
     require_admin(&state, &session, "backup.verify")?;
 
-    let db_path = PathBuf::from(&req.db_path);
-    let manifest_path = req
+    let backup_dir = state.cfg.server.effective_backup_dir();
+    let db_path = confine_to_backup_dir(&backup_dir, Path::new(&req.db_path))?;
+    let manifest_raw = req
         .manifest_path
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest_path_for(&db_path));
+    let manifest_path = confine_to_backup_dir(&backup_dir, &manifest_raw)?;
 
     let hub_id = &state.cfg.default_hub.id;
     let now = state.now();
@@ -698,6 +751,9 @@ pub async fn console_cluster(
         col_bkp_id,
         col_bkp_schema,
         col_bkp_sha,
+        col_actions,
+        del_btn,
+        verify_btn,
     ) = match locale {
         Locale::En => (
             "Cluster & Backup",
@@ -715,6 +771,9 @@ pub async fn console_cluster(
             "Backup ID",
             "Schema / Epoch / Rev",
             "SHA-256",
+            "Actions",
+            "Delete",
+            "Verify",
         ),
         Locale::ZhCn => (
             "集群与备份",
@@ -732,6 +791,9 @@ pub async fn console_cluster(
             "备份 ID",
             "Schema / Epoch / 版本",
             "SHA-256",
+            "操作",
+            "删除",
+            "校验",
         ),
     };
 
@@ -746,7 +808,7 @@ pub async fn console_cluster(
         let short_fp =
             &h.client_cert_fingerprint_sha256[..16.min(h.client_cert_fingerprint_sha256.len())];
         hub_rows.push_str(&format!(
-            r#"<tr><td>{}</td><td>{} / {}</td><td><span class="sg-badge">{}</span></td><td>e{} / r{}</td><td><code>{}…</code></td></tr>"#,
+            r#"<tr><td>{}</td><td>{} / {}</td><td><span class="sg-badge">{}</span></td><td>e{} / r{}</td><td><code>{}…</code></td><td><button type="button" class="sg-btn sg-btn-danger" data-sg-delete-hub="{}" data-sg-hub-name="{}">{}</button></td></tr>"#,
             escape_html(&h.name),
             escape_html(&h.cluster_role),
             escape_html(&h.ha_pattern),
@@ -754,6 +816,9 @@ pub async fn console_cluster(
             h.current_epoch,
             h.last_applied_revision,
             escape_html(short_fp),
+            escape_html(&h.id),
+            escape_html(&h.name),
+            escape_html(del_btn),
         ));
     }
     if hub_rows.is_empty() {
@@ -761,20 +826,23 @@ pub async fn console_cluster(
             Locale::En => "No remote hubs registered yet.",
             Locale::ZhCn => "暂未注册远端 Hub。",
         };
-        hub_rows = format!(r#"<tr><td colspan="5">{empty}</td></tr>"#);
+        hub_rows = format!(r#"<tr><td colspan="6">{empty}</td></tr>"#);
     }
 
     let mut bkp_rows = String::new();
     for b in &backups {
         let short_sha = &b.db_sha256[..16.min(b.db_sha256.len())];
         bkp_rows.push_str(&format!(
-            "<tr><td><code>{}</code></td><td>v{} / e{} / r{}</td><td><code>{}…</code> ({} B)</td></tr>",
+            r#"<tr><td><code>{}</code></td><td>v{} / e{} / r{}</td><td><code>{}…</code> ({} B)</td><td><button type="button" class="sg-btn" data-sg-verify-backup="{}" data-sg-verify-manifest="{}">{}</button></td></tr>"#,
             escape_html(&b.id),
             b.schema_version,
             b.cluster_epoch,
             b.config_revision,
             escape_html(short_sha),
             b.db_size_bytes,
+            escape_html(&b.backup_path),
+            escape_html(&manifest_path_for(Path::new(&b.backup_path)).to_string_lossy()),
+            escape_html(verify_btn),
         ));
     }
     if bkp_rows.is_empty() {
@@ -782,7 +850,7 @@ pub async fn console_cluster(
             Locale::En => "No backups created yet.",
             Locale::ZhCn => "暂未创建备份。",
         };
-        bkp_rows = format!(r#"<tr><td colspan="3">{empty}</td></tr>"#);
+        bkp_rows = format!(r#"<tr><td colspan="4">{empty}</td></tr>"#);
     }
 
     let body = format!(
@@ -795,7 +863,7 @@ pub async fn console_cluster(
 <section class="sg-card">
   <h2>{hubs_h}</h2>
   <table class="sg-table">
-    <thead><tr><th>{col_name}</th><th>{col_role}</th><th>{col_status}</th><th>{col_epoch}</th><th>{col_fp}</th></tr></thead>
+    <thead><tr><th>{col_name}</th><th>{col_role}</th><th>{col_status}</th><th>{col_epoch}</th><th>{col_fp}</th><th>{col_actions}</th></tr></thead>
     <tbody>{hub_rows}</tbody>
   </table>
   <form class="sg-form" data-sg-form="cluster-hub-register">
@@ -810,8 +878,9 @@ pub async fn console_cluster(
 <section class="sg-card">
   <h2>{bkp_h}</h2>
   <button type="button" class="sg-btn" data-sg-action="backup-create">{bkp_btn}</button>
+  <p id="cluster-status" class="sg-status sg-mt-sm" role="status"></p>
   <table class="sg-table">
-    <thead><tr><th>{col_bkp_id}</th><th>{col_bkp_schema}</th><th>{col_bkp_sha}</th></tr></thead>
+    <thead><tr><th>{col_bkp_id}</th><th>{col_bkp_schema}</th><th>{col_bkp_sha}</th><th>{col_actions}</th></tr></thead>
     <tbody>{bkp_rows}</tbody>
   </table>
 </section>"#,

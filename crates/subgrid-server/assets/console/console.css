@@ -289,3 +289,6 @@ a:not([class*="sg-button"]):hover { text-decoration: underline; text-underline-o
 .sg-status { min-height: 1.2rem; font-size: 0.85rem; margin: 0; }
 .sg-alert { padding: 0.65rem 0.8rem; border-radius: 6px; background: color-mix(in srgb, #d97706 16%, transparent); font-size: 0.88rem; }
 .sg-warn { background: color-mix(in srgb, #d97706 18%, transparent); color: inherit; }
+.sg-input-sm { width: 80px; }
+.sg-mt-sm { margin-top: 12px; }
+.sg-btn-danger { border-color: color-mix(in srgb, #dc2626 55%, transparent); color: #dc2626; }

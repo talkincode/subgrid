@@ -1,0 +1,50 @@
+[Unit]
+Description=Subgrid Remote Hub mTLS Sync Agent
+Documentation=https://github.com/talkincode/subgrid/blob/main/docs/operations.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=subgrid
+Group=subgrid
+UMask=0077
+EnvironmentFile=/etc/subgrid/hub-agent.env
+ExecStartPre=/usr/local/bin/subgrid-hub-agent --self-check
+ExecStart=/usr/local/bin/subgrid-hub-agent daemon \
+  --server ${SUBGRID_CLUSTER_SERVER} \
+  --ca-cert /etc/subgrid/cluster-ca.crt \
+  --client-cert /etc/subgrid/hub-client.crt \
+  --client-key /etc/subgrid/hub-client.key \
+  --public-key ${SUBGRID_SIGNING_PUBKEY} \
+  --config-path /etc/subnetra/config.json \
+  --state-path /var/lib/subgrid/agent-epoch-state.json \
+  --uds-socket /run/subnetra/subnetra.sock \
+  --subnetrad-bin /usr/local/bin/subnetrad \
+  --interval 15
+Restart=always
+RestartSec=5s
+TimeoutStopSec=15s
+
+# Hardening
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+ReadOnlyPaths=/etc/subgrid
+ReadWritePaths=/var/lib/subgrid /run/subnetra /etc/subnetra
+
+[Install]
+WantedBy=multi-user.target

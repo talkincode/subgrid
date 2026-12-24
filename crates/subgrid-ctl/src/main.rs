@@ -446,8 +446,14 @@ fn parse_enroll_args(args: &[String]) -> Result<EnrollArgs, String> {
 
 async fn run_enroll(args: &[String]) -> Result<(), String> {
     let opts = parse_enroll_args(args)?;
-    let server = opts.server.as_deref().unwrap();
-    let name = opts.name.as_deref().unwrap();
+    let server = opts
+        .server
+        .as_deref()
+        .ok_or_else(|| "--server URL is required".to_owned())?;
+    let name = opts
+        .name
+        .as_deref()
+        .ok_or_else(|| "--name NAME is required".to_owned())?;
     let ca_cert = opts.ca_cert.as_deref();
     let state_path = opts
         .state_path
