@@ -134,13 +134,9 @@ async fn setup(
     node_names: &[&str],
     exports: bool,
 ) -> Harness {
-    let dir = std::env::temp_dir().join(format!(
-        "subgrid-w4-test-{}-{}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
+    let dir = std::env::temp_dir().join(format!("sg-w4-{:08x}", rand::random::<u32>()));
     std::fs::create_dir_all(&dir).unwrap();
-    let uds_path = dir.join("subnetra.sock");
+    let uds_path = dir.join("s.sock");
     let uds_payload = Arc::new(Mutex::new(String::new()));
     let payload_for_task = uds_payload.clone();
     let listener = UnixListener::bind(&uds_path).unwrap();
@@ -857,10 +853,10 @@ fn alert_secret_file_validation() {
 async fn hub_reload_rollback_triggers_webhook_alert() {
     use std::os::unix::fs::PermissionsExt;
     let rx = Receiver::start(200).await;
-    let dir = std::env::temp_dir().join(format!("subgrid-w4-reload-{}", rand::random::<u64>()));
+    let dir = std::env::temp_dir().join(format!("sg-w4r-{:08x}", rand::random::<u32>()));
     std::fs::create_dir_all(&dir).unwrap();
     let config_path = dir.join("config.json");
-    let uds_path = dir.join("subnetra.sock");
+    let uds_path = dir.join("s.sock");
     let check_bin = dir.join("fake-subnetrad.sh");
     std::fs::write(
         &check_bin,

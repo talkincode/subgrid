@@ -109,11 +109,7 @@ impl Drop for ChildGuard {
 }
 
 fn make_temp_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "subgrid-bin-e2e-{label}-{}-{}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
+    let dir = std::env::temp_dir().join(format!("sg-e2e-{label}-{:08x}", rand::random::<u32>()));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -409,7 +405,7 @@ config_path = "{hcfg}"
     }
 
     // 4. Start mock UDS listener and executable mock subnetrad script (--check exits 0).
-    let uds_path = tmp.join("remote-subnetra.sock");
+    let uds_path = tmp.join("r.sock");
     let uds_listener = UnixListener::bind(&uds_path).unwrap();
     let reload_seen = Arc::new(AtomicBool::new(false));
     let reload_seen_bg = reload_seen.clone();

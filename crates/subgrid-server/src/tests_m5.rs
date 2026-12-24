@@ -35,11 +35,7 @@ use tokio::net::{TcpListener, UnixListener};
 use tower::ServiceExt;
 
 fn make_temp_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "subgrid-m5-{label}-{}-{}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
+    let dir = std::env::temp_dir().join(format!("sg-m5-{label}-{:08x}", rand::random::<u32>()));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -386,7 +382,7 @@ async fn m5_mtls_agent_sync_epoch_guard_rollback_and_outage_survival() {
 
     // Mock local subnetrad validator & UDS socket
     let check_bin = create_check_script(&dir);
-    let uds_path = dir.join("hub-agent.sock");
+    let uds_path = dir.join("s.sock");
     let fail_reload = Arc::new(AtomicBool::new(false));
     spawn_mock_uds(&uds_path, fail_reload.clone());
 

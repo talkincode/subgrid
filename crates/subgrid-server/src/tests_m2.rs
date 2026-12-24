@@ -449,13 +449,10 @@ async fn e2e_m2_node_crud_lan_groups_rbac_csrf_and_review() {
 
 #[tokio::test]
 async fn e2e_m2_atomic_hub_reload_check_swap_uds_and_rollback() {
-    let dir = std::env::temp_dir().join(format!(
-        "subgrid-m2-reload-{}",
-        subgrid_core::crypto::encode_hex(&rand::random::<[u8; 8]>())
-    ));
+    let dir = std::env::temp_dir().join(format!("sg-m2-{:08x}", rand::random::<u32>()));
     fs::create_dir_all(&dir).unwrap();
     let config_path = dir.join("config.json");
-    let uds_path = dir.join("subnetra.sock");
+    let uds_path = dir.join("s.sock");
     let check_bin = dir.join("fake-subnetrad.sh");
     let check_mode_file = dir.join("check-mode");
     fs::write(&check_mode_file, "ok").unwrap();

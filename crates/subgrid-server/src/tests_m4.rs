@@ -52,13 +52,9 @@ fn find_or_build_probe_binary() -> PathBuf {
 }
 
 async fn setup_m4_harness() -> M4Harness {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "subgrid-m4-test-{}-{}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
+    let tmp_dir = std::env::temp_dir().join(format!("sg-m4-{:08x}", rand::random::<u32>()));
     std::fs::create_dir_all(&tmp_dir).unwrap();
-    let uds_path = tmp_dir.join("subnetra.sock");
+    let uds_path = tmp_dir.join("s.sock");
 
     let uds_payload = Arc::new(Mutex::new(
         json!({
