@@ -4,15 +4,17 @@
 
 use crate::config::AppConfig;
 use crate::console::{self, Locale};
+use crate::http_m2;
 use crate::webauthn::{self, StoredPasskeyMaterial};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
+use subgrid_core::crypto::MasterKey;
 use subgrid_store::auth::{
     ActiveSession, ChallengePurpose, DEFAULT_CHALLENGE_TTL_SECS, DEFAULT_REVIEW_TTL_SECS,
     DEFAULT_STEP_UP_TTL_SECS, NewOperator, OperatorRecord, constant_time_eq_str,
@@ -28,15 +30,26 @@ pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 pub struct AppState {
     pub cfg: AppConfig,
     pub store: Arc<Mutex<Store>>,
+    pub master_key: MasterKey,
     pub version: &'static str,
     pub clock: ClockFn,
 }
 
 impl AppState {
     pub fn new(cfg: AppConfig, store: Store, version: &'static str) -> Self {
+        Self::with_master_key(cfg, store, MasterKey::generate(), version)
+    }
+
+    pub fn with_master_key(
+        cfg: AppConfig,
+        store: Store,
+        master_key: MasterKey,
+        version: &'static str,
+    ) -> Self {
         Self {
             cfg,
             store: Arc::new(Mutex::new(store)),
+            master_key,
             version,
             clock: Arc::new(now_unix),
         }
@@ -47,6 +60,7 @@ impl AppState {
         Self {
             cfg,
             store: Arc::new(Mutex::new(store)),
+            master_key: MasterKey::generate(),
             version,
             clock,
         }
@@ -64,6 +78,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/console/login", get(console_login))
         .route("/console", get(console_overview))
         .route("/console/", get(console_overview))
+        .route("/console/nodes", get(http_m2::console_nodes))
+        .route("/console/hub", get(http_m2::console_hub))
         .route("/console/operators", get(console_operators))
         .route("/console/audit", get(console_audit))
         .route("/console/assets/{*path}", get(console_asset))
@@ -98,18 +114,56 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/operators", get(api_operators_list))
         .route("/api/v1/operators/review", post(api_operators_review))
         .route("/api/v1/reviews/confirm", post(api_reviews_confirm))
+        // M2 Nodes, LAN Groups, Atomic Hub Reload & Offline Bundles
+        .route(
+            "/api/v1/nodes",
+            get(http_m2::api_nodes_list).post(http_m2::api_nodes_create),
+        )
+        .route("/api/v1/nodes/review", post(http_m2::api_nodes_review))
+        .route(
+            "/api/v1/nodes/{id}",
+            get(http_m2::api_nodes_get)
+                .patch(http_m2::api_nodes_update)
+                .delete(http_m2::api_nodes_delete),
+        )
+        .route(
+            "/api/v1/nodes/{id}/bundles",
+            post(http_m2::api_bundles_create),
+        )
+        .route(
+            "/api/v1/lan-groups",
+            get(http_m2::api_lan_groups_list).post(http_m2::api_lan_groups_create),
+        )
+        .route(
+            "/api/v1/lan-groups/{id}",
+            patch(http_m2::api_lan_groups_update).delete(http_m2::api_lan_groups_delete),
+        )
+        .route(
+            "/api/v1/hub/reload/status",
+            get(http_m2::api_hub_reload_status),
+        )
+        .route("/api/v1/hub/reload", post(http_m2::api_hub_reload))
+        .route(
+            "/api/v1/hub/reload/review",
+            post(http_m2::api_hub_reload_review),
+        )
+        .route("/api/v1/bundles", get(http_m2::api_bundles_list))
+        .route(
+            "/api/v1/bundles/download/{token}",
+            get(http_m2::api_bundles_download),
+        )
         .with_state(state)
 }
 
 #[derive(Debug)]
-struct ApiError {
+pub(crate) struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
 }
 
 impl ApiError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             code,
@@ -117,7 +171,7 @@ impl ApiError {
         }
     }
 
-    fn from_store(err: StoreError) -> Self {
+    pub(crate) fn from_store(err: StoreError) -> Self {
         match err {
             StoreError::InvalidInput(msg) => {
                 Self::new(StatusCode::BAD_REQUEST, "invalid_input", msg)
@@ -180,6 +234,17 @@ impl ApiError {
                 "last_admin_protected",
                 "cannot disable or demote the last enabled admin",
             ),
+            StoreError::Conflict(msg) => Self::new(StatusCode::CONFLICT, "conflict", msg),
+            StoreError::BundleExpired => Self::new(
+                StatusCode::GONE,
+                "bundle_expired",
+                "offline bundle token has expired",
+            ),
+            StoreError::BundleConsumed => Self::new(
+                StatusCode::GONE,
+                "bundle_consumed",
+                "offline bundle token has already been consumed",
+            ),
             StoreError::Sql(e) => {
                 let msg = e.to_string();
                 if msg.contains("UNIQUE constraint failed") {
@@ -235,7 +300,10 @@ fn clear_cookie_header(secure: bool) -> HeaderValue {
     HeaderValue::from_str(&val).expect("valid clear cookie header")
 }
 
-fn require_session(state: &AppState, headers: &HeaderMap) -> Result<ActiveSession, ApiError> {
+pub(crate) fn require_session(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<ActiveSession, ApiError> {
     let Some(token) = extract_session_token(headers) else {
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
@@ -250,7 +318,7 @@ fn require_session(state: &AppState, headers: &HeaderMap) -> Result<ActiveSessio
         .map_err(ApiError::from_store)
 }
 
-fn verify_csrf(
+pub(crate) fn verify_csrf(
     state: &AppState,
     session: &ActiveSession,
     headers: &HeaderMap,
@@ -280,7 +348,7 @@ fn verify_csrf(
     Ok(())
 }
 
-fn require_capability(
+pub(crate) fn require_capability(
     state: &AppState,
     session: &ActiveSession,
     cap: OperatorCapability,
@@ -312,7 +380,43 @@ fn require_capability(
     ))
 }
 
-fn require_admin(state: &AppState, session: &ActiveSession, action: &str) -> Result<(), ApiError> {
+pub(crate) fn extract_locale(state: &AppState, lang: Option<&str>) -> Locale {
+    Locale::parse(lang, &state.cfg.server.default_locale)
+}
+
+pub(crate) fn require_step_up_if_enrolled(
+    store: &Store,
+    session: &ActiveSession,
+    action: &str,
+    target_id: &str,
+    now: i64,
+) -> Result<(), ApiError> {
+    let needs_step_up = store.count_passkeys(&session.operator.id).unwrap_or(0) > 0
+        || session.operator.passkey_required;
+    if needs_step_up && !session.has_fresh_step_up(now) {
+        let _ = store.record_audit(
+            &session.operator.id,
+            action,
+            "step_up",
+            &target_id.chars().take(32).collect::<String>(),
+            "denied",
+            "fresh passkey step-up required",
+            now,
+        );
+        return Err(ApiError::new(
+            StatusCode::PRECONDITION_REQUIRED,
+            "step_up_required",
+            "fresh passkey step-up verification is required before confirming this action",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn require_admin(
+    state: &AppState,
+    session: &ActiveSession,
+    action: &str,
+) -> Result<(), ApiError> {
     if session.operator.access_level == OperatorLevel::Admin {
         return Ok(());
     }
@@ -1364,38 +1468,33 @@ async fn api_reviews_confirm(
 ) -> Result<Response, ApiError> {
     let session = require_session(&state, &headers)?;
     verify_csrf(&state, &session, &headers)?;
-    require_admin(&state, &session, "review.confirm")?;
 
     let now = state.now();
-    let mut store = state.store.lock().expect("store lock");
-
-    let needs_step_up = store.count_passkeys(&session.operator.id).unwrap_or(0) > 0
-        || session.operator.passkey_required;
-    if needs_step_up && !session.has_fresh_step_up(now) {
-        let _ = store.record_audit(
-            &session.operator.id,
+    let review = {
+        let mut store = state.store.lock().expect("store lock");
+        require_step_up_if_enrolled(
+            &store,
+            &session,
             "review.confirm",
-            "review",
             &req.review_token.chars().take(16).collect::<String>(),
-            "denied",
-            "fresh passkey step-up required",
             now,
-        );
-        return Err(ApiError::new(
-            StatusCode::PRECONDITION_REQUIRED,
-            "step_up_required",
-            "fresh passkey step-up verification is required before confirming this action",
-        ));
+        )?;
+        store
+            .consume_pending_review(
+                &req.review_token,
+                &session.operator.id,
+                &session.session_id,
+                now,
+            )
+            .map_err(ApiError::from_store)?
+    };
+
+    if review.target_type != "operator" {
+        return http_m2::execute_m2_review(&state, &session, &review, now).await;
     }
 
-    let review = store
-        .consume_pending_review(
-            &req.review_token,
-            &session.operator.id,
-            &session.session_id,
-            now,
-        )
-        .map_err(ApiError::from_store)?;
+    require_admin(&state, &session, "review.confirm")?;
+    let mut store = state.store.lock().expect("store lock");
 
     let mutation: OperatorMutation = serde_json::from_str(&review.payload_json).map_err(|e| {
         ApiError::new(

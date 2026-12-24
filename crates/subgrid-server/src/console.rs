@@ -2,7 +2,11 @@
 //! dual light/dark theme via CSS light-dark(), zero frontend frameworks).
 
 use crate::config::AppConfig;
+use crate::reload::CompiledHubConfig;
 use subgrid_store::auth::{AuditEvent, OperatorRecord, PasskeyRecord};
+use subgrid_store::nodes::{
+    HubRecord, LanGroupRecord, NodeRecord, OfflineBundleRecord, ReloadSnapshotRecord,
+};
 use subgrid_store::{DashboardSummary, OperatorCapability, OperatorLevel};
 
 pub const CSS: &str = include_str!("../assets/console/console.css");
@@ -76,15 +80,26 @@ fn render_shell(
         .map(|t| format!(r#"<meta name="subgrid-csrf" content="{}">"#, escape_html(t)))
         .unwrap_or_default();
 
-    let (nav_overview, nav_ops, nav_audit, btn_theme, btn_logout) = match locale {
+    let (nav_overview, nav_nodes, nav_hub, nav_ops, nav_audit, btn_theme, btn_logout) = match locale
+    {
         Locale::En => (
             "Overview",
+            "Nodes & LANs",
+            "Hub & Reload",
             "Operators & Passkeys",
             "Audit Trail",
             "Theme",
             "Sign out",
         ),
-        Locale::ZhCn => ("总览", "操作员与通行密钥", "审计日志", "主题", "退出登录"),
+        Locale::ZhCn => (
+            "总览",
+            "节点与局域网组",
+            "Hub 与热重载",
+            "操作员与通行密钥",
+            "审计日志",
+            "主题",
+            "退出登录",
+        ),
     };
 
     let nav_html = if let Some(op) = operator {
@@ -103,10 +118,22 @@ fn render_shell(
         format!(
             r#"<nav class="sg-nav">
               <a href="/console/?lang={lang}" class="sg-nav-link{ov_act}">{nav_overview}</a>
+              <a href="/console/nodes?lang={lang}" class="sg-nav-link{nd_act}">{nav_nodes}</a>
+              <a href="/console/hub?lang={lang}" class="sg-nav-link{hb_act}">{nav_hub}</a>
               <a href="/console/operators?lang={lang}" class="sg-nav-link{op_act}">{nav_ops}</a>
               {audit_link}
             </nav>"#,
             ov_act = if active_nav == "overview" {
+                " is-active"
+            } else {
+                ""
+            },
+            nd_act = if active_nav == "nodes" {
+                " is-active"
+            } else {
+                ""
+            },
+            hb_act = if active_nav == "hub" {
                 " is-active"
             } else {
                 ""
@@ -574,4 +601,366 @@ pub fn render_forbidden(version: &str, locale: Locale, current: &OperatorRecord)
     </main>"#
     );
     render_shell(title, locale, version, "", Some(current), None, &body)
+}
+
+pub fn render_nodes(
+    cfg: &AppConfig,
+    version: &str,
+    locale: Locale,
+    current: &OperatorRecord,
+    csrf_token: &str,
+    nodes: &[NodeRecord],
+    groups: &[LanGroupRecord],
+) -> String {
+    let (title, nodes_title, add_node_title, groups_title, add_group_title, btn_add, btn_group) =
+        match locale {
+            Locale::En => (
+                "Nodes & LAN Groups",
+                "Managed Nodes",
+                "Provision Node",
+                "LAN Groups",
+                "Create LAN Group",
+                "Create Node",
+                "Create Group",
+            ),
+            Locale::ZhCn => (
+                "节点与局域网组",
+                "受管节点",
+                "新增节点",
+                "局域网互通组",
+                "新建互通组",
+                "创建节点",
+                "创建互通组",
+            ),
+        };
+
+    let can_onboard = current.access().allows(OperatorCapability::Onboarding);
+    let can_profile = current.access().allows(OperatorCapability::NodeProfile);
+    let can_route = current.access().allows(OperatorCapability::Routing);
+
+    let node_rows = if nodes.is_empty() {
+        r#"<li><span class="sg-muted">No nodes provisioned yet.</span></li>"#.to_owned()
+    } else {
+        nodes
+            .iter()
+            .map(|n| {
+                let exports_text = if n.exports.is_empty() {
+                    "—".to_owned()
+                } else {
+                    n.exports.join(", ")
+                };
+                let badge = if n.status == "suspended" {
+                    "sg-warn"
+                } else {
+                    "sg-good"
+                };
+                let actions = format!(
+                    "{bundle_btns}{toggle_btn}{del_btn}",
+                    bundle_btns = if can_onboard && n.status != "suspended" {
+                        format!(
+                            r#"<button type="button" class="sg-btn" data-issue-bundle="{id}" data-bundle-format="routeros_rsc">.rsc</button>
+                               <button type="button" class="sg-btn" data-issue-bundle="{id}" data-bundle-format="json">.json</button>"#,
+                            id = escape_html(&n.id)
+                        )
+                    } else {
+                        String::new()
+                    },
+                    toggle_btn = if can_profile {
+                        let next_enabled = if n.status == "suspended" { "true" } else { "false" };
+                        let label = if n.status == "suspended" { "Enable" } else { "Suspend" };
+                        format!(
+                            r#"<button type="button" class="sg-btn" data-toggle-node="{id}" data-next-enabled="{next_enabled}">{label}</button>"#,
+                            id = escape_html(&n.id)
+                        )
+                    } else {
+                        String::new()
+                    },
+                    del_btn = if can_profile {
+                        format!(
+                            r#"<button type="button" class="sg-btn" data-delete-node="{id}">Delete</button>"#,
+                            id = escape_html(&n.id)
+                        )
+                    } else {
+                        String::new()
+                    },
+                );
+                format!(
+                    r#"<li>
+                      <div>
+                        <span class="sg-code">#{pid} {name}</span>
+                        <span class="sg-badge {badge}">{status}</span>
+                        <small>{dname} · {ntype} · {ip} · MTU {mtu} · exports: {exports}</small>
+                      </div>
+                      <div class="sg-actions">{actions}</div>
+                    </li>"#,
+                    pid = n.peer_id,
+                    name = escape_html(&n.name),
+                    status = escape_html(&n.status),
+                    dname = escape_html(&n.display_name),
+                    ntype = n.node_type.as_str(),
+                    ip = escape_html(&n.overlay_ip),
+                    mtu = n.mtu,
+                    exports = escape_html(&exports_text),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let create_node_panel = if can_onboard {
+        format!(
+            r#"<section class="sg-panel">
+          <div class="sg-panel-head">
+            <h2>{add_node_title}</h2>
+            <span class="sg-muted">{subnet}</span>
+          </div>
+          <form class="sg-form" data-create-node-form>
+            <input name="name" placeholder="node-name (e.g. bj-office-gw)" required>
+            <input name="display_name" placeholder="Display Name" required>
+            <select name="node_type">
+              <option value="general_host">general_host</option>
+              <option value="network_device">network_device</option>
+              <option value="edge_node">edge_node</option>
+            </select>
+            <input name="exports" placeholder="Exported RFC1918 CIDRs (comma-separated, optional)">
+            <button type="submit" class="sg-btn sg-btn-primary">{btn_add}</button>
+          </form>
+          <p class="sg-status" data-node-status aria-live="polite"></p>
+        </section>"#,
+            subnet = escape_html(&cfg.ipam.default_hub_subnet),
+        )
+    } else {
+        String::new()
+    };
+
+    let group_rows = if groups.is_empty() {
+        r#"<li><span class="sg-muted">No LAN groups configured.</span></li>"#.to_owned()
+    } else {
+        groups
+            .iter()
+            .map(|g| {
+                let del_btn = if can_route {
+                    format!(
+                        r#"<button type="button" class="sg-btn" data-delete-group="{id}">Delete</button>"#,
+                        id = escape_html(&g.id)
+                    )
+                } else {
+                    String::new()
+                };
+                format!(
+                    r#"<li><div><span class="sg-code">{name}</span><small>members: {members}</small></div><div>{del_btn}</div></li>"#,
+                    name = escape_html(&g.name),
+                    members = escape_html(&g.member_names.join(", ")),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let create_group_panel = if can_route {
+        format!(
+            r#"<section class="sg-panel">
+          <div class="sg-panel-head">
+            <h2>{add_group_title}</h2>
+            <span class="sg-muted">Symmetric routed_hub ACL</span>
+          </div>
+          <form class="sg-form" data-create-group-form>
+            <input name="name" placeholder="group-name (e.g. office-mesh)" required>
+            <input name="member_node_ids" placeholder="Node IDs (comma-separated, >= 2)" required>
+            <button type="submit" class="sg-btn sg-btn-primary">{btn_group}</button>
+          </form>
+          <p class="sg-status" data-group-status aria-live="polite"></p>
+        </section>"#
+        )
+    } else {
+        String::new()
+    };
+
+    let body = format!(
+        r#"<main class="sg-main">
+      <div class="sg-split">
+        <section class="sg-panel">
+          <div class="sg-panel-head">
+            <h2>{nodes_title}</h2>
+            <span class="sg-muted">{node_count} nodes · Rename/retype preserves IP &amp; PSK</span>
+          </div>
+          <ul class="sg-list">{node_rows}</ul>
+          <p class="sg-status" data-bundle-status aria-live="polite"></p>
+        </section>
+        {create_node_panel}
+      </div>
+      <div class="sg-split">
+        <section class="sg-panel">
+          <div class="sg-panel-head">
+            <h2>{groups_title}</h2>
+            <span class="sg-muted">{group_count} groups</span>
+          </div>
+          <ul class="sg-list">{group_rows}</ul>
+        </section>
+        {create_group_panel}
+      </div>
+    </main>"#,
+        node_count = nodes.len(),
+        group_count = groups.len(),
+    );
+
+    render_shell(
+        title,
+        locale,
+        version,
+        "nodes",
+        Some(current),
+        Some(csrf_token),
+        &body,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_hub(
+    cfg: &AppConfig,
+    version: &str,
+    locale: Locale,
+    current: &OperatorRecord,
+    csrf_token: &str,
+    hub: Option<&HubRecord>,
+    compiled: Option<&CompiledHubConfig>,
+    snapshots: &[ReloadSnapshotRecord],
+    bundles: &[OfflineBundleRecord],
+    now: i64,
+) -> String {
+    let (title, hub_title, reload_btn, snap_title, bundle_title) = match locale {
+        Locale::En => (
+            "Hub Reload & Offline Bundles",
+            "Default Hub Live Reload",
+            "Compile, --check & Atomic Reload",
+            "Reload & Rollback Snapshots",
+            "One-Time Offline Bundles",
+        ),
+        Locale::ZhCn => (
+            "Hub 热重载与离线包",
+            "默认 Hub 原子热重载",
+            "编译、--check 校验并原子重载",
+            "重载与回滚快照",
+            "一次性离线配置包",
+        ),
+    };
+
+    let can_route = current.access().allows(OperatorCapability::Routing);
+    let rev = hub.map(|h| h.config_revision).unwrap_or(1);
+    let role = compiled.map(|c| c.hub_role.as_str()).unwrap_or("hub");
+    let peers = compiled.map(|c| c.peer_count).unwrap_or(0);
+    let sha_short = compiled
+        .map(|c| &c.config_sha256[..16])
+        .unwrap_or("unavailable");
+
+    let reload_action = if can_route {
+        format!(
+            r#"<button type="button" class="sg-btn sg-btn-primary" data-hub-reload-btn>{reload_btn}</button>"#
+        )
+    } else {
+        String::new()
+    };
+
+    let snap_rows = if snapshots.is_empty() {
+        r#"<li><span class="sg-muted">No reload snapshots recorded yet.</span></li>"#.to_owned()
+    } else {
+        snapshots
+            .iter()
+            .map(|s| {
+                let badge = if s.status == "applied" {
+                    "sg-good"
+                } else {
+                    "sg-warn"
+                };
+                format!(
+                    r#"<li><div><span class="sg-code">rev {rev} · {role}</span><small>{peers} peers · sha256:{sha} · by {actor} {err}</small></div><span class="sg-badge {badge}">{status}</span></li>"#,
+                    rev = s.revision,
+                    role = escape_html(&s.hub_role),
+                    peers = s.peer_count,
+                    sha = escape_html(&s.config_sha256[..12.min(s.config_sha256.len())]),
+                    actor = escape_html(&s.triggered_by),
+                    err = if s.error_detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("· {}", escape_html(&s.error_detail))
+                    },
+                    status = escape_html(&s.status),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let bundle_rows = if bundles.is_empty() {
+        r#"<li><span class="sg-muted">No offline bundles issued yet.</span></li>"#.to_owned()
+    } else {
+        bundles
+            .iter()
+            .map(|b| {
+                let (state_label, badge) = if b.consumed_at.is_some() {
+                    ("consumed", "sg-muted")
+                } else if now >= b.expires_at {
+                    ("expired", "sg-warn")
+                } else {
+                    ("active", "sg-good")
+                };
+                format!(
+                    r#"<li><div><span class="sg-code">{node} · {fmt}</span><small>id={id} · by {actor} · exp={exp}</small></div><span class="sg-badge {badge}">{state_label}</span></li>"#,
+                    node = escape_html(&b.node_name),
+                    fmt = b.format.as_str(),
+                    id = escape_html(&b.id),
+                    actor = escape_html(&b.created_by),
+                    exp = b.expires_at,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let body = format!(
+        r#"<main class="sg-main">
+      <section class="sg-panel">
+        <div class="sg-panel-head">
+          <h2>{hub_title}</h2>
+          {reload_action}
+        </div>
+        <ul class="sg-list">
+          <li><div><span class="sg-code">{hub_id}</span><small>config={cfg_path} · uds={uds}</small></div><span class="sg-badge sg-good">rev {rev} · {role}</span></li>
+          <li><div><span class="sg-code">Candidate Preview</span><small>{peers} active peers · sha256:{sha_short}…</small></div><span class="sg-badge">zero plaintext PSK in SQLite</span></li>
+        </ul>
+        <p class="sg-status" data-hub-reload-status aria-live="polite"></p>
+      </section>
+      <div class="sg-split">
+        <section class="sg-panel">
+          <div class="sg-panel-head">
+            <h2>{snap_title}</h2>
+            <span class="sg-muted">{snap_count} records</span>
+          </div>
+          <ul class="sg-list">{snap_rows}</ul>
+        </section>
+        <section class="sg-panel">
+          <div class="sg-panel-head">
+            <h2>{bundle_title}</h2>
+            <span class="sg-muted">{bundle_count} issued</span>
+          </div>
+          <ul class="sg-list">{bundle_rows}</ul>
+        </section>
+      </div>
+    </main>"#,
+        hub_id = escape_html(&cfg.default_hub.id),
+        cfg_path = escape_html(&cfg.default_hub.config_path),
+        uds = escape_html(&cfg.default_hub.uds_socket),
+        snap_count = snapshots.len(),
+        bundle_count = bundles.len(),
+    );
+
+    render_shell(
+        title,
+        locale,
+        version,
+        "hub",
+        Some(current),
+        Some(csrf_token),
+        &body,
+    )
 }

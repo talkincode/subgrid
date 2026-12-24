@@ -24,7 +24,7 @@ sha2 = "0.10"
 subgrid-core = { path = "../subgrid-core" }
 subgrid-store = { path = "../subgrid-store" }
 subtle = "2"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "signal", "macros", "time", "io-util"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "signal", "macros", "time", "io-util", "process"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 toml = "0.8"
 tower = { version = "0.5", features = ["util"] }

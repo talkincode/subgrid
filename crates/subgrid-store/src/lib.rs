@@ -1,6 +1,7 @@
 //! SQLite STRICT persistence, RBAC access model, operator sessions, and audit journal for Subgrid.
 
 pub mod auth;
+pub mod nodes;
 
 use rusqlite::{Connection, Result as SqlResult, params};
 use serde::{Deserialize, Serialize};
@@ -10,7 +11,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const INITIAL_SCHEMA: &str = include_str!("../migrations/001_initial.sql");
 pub const M1_AUTH_SCHEMA: &str = include_str!("../migrations/002_m1_auth.sql");
-pub const LATEST_SCHEMA_VERSION: i64 = 2;
+pub const M2_NODES_RELOAD_BUNDLES_SCHEMA: &str =
+    include_str!("../migrations/003_m2_nodes_reload_bundles.sql");
+pub const LATEST_SCHEMA_VERSION: i64 = 3;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -28,6 +31,9 @@ pub enum StoreError {
     ReviewInvalid,
     ReviewExpired,
     LastAdminProtected,
+    Conflict(String),
+    BundleExpired,
+    BundleConsumed,
 }
 
 impl fmt::Display for StoreError {
@@ -53,6 +59,9 @@ impl fmt::Display for StoreError {
             Self::LastAdminProtected => {
                 f.write_str("cannot disable or demote the last enabled admin operator")
             }
+            Self::Conflict(msg) => write!(f, "conflict: {msg}"),
+            Self::BundleExpired => f.write_str("offline bundle token expired"),
+            Self::BundleConsumed => f.write_str("offline bundle token already consumed"),
         }
     }
 }
@@ -194,6 +203,10 @@ impl Store {
         }
         if version == 1 {
             conn.execute_batch(M1_AUTH_SCHEMA)?;
+            version = 2;
+        }
+        if version == 2 {
+            conn.execute_batch(M2_NODES_RELOAD_BUNDLES_SCHEMA)?;
         }
         Ok(Self { conn })
     }
@@ -516,6 +529,154 @@ mod tests {
         assert!(matches!(
             store.consume_pending_review(&rev.token, &admin.id, &sess.session_id, now + 11),
             Err(StoreError::ReviewInvalid)
+        ));
+    }
+
+    #[test]
+    fn m2_node_crud_preserves_ip_and_psk_and_enforces_lan_groups_and_bundles() {
+        use crate::nodes::{BundleFormat, NewNode, NodeUpdate};
+        use subgrid_core::NodeType;
+        use subgrid_core::crypto::{MasterKey, decrypt_psk};
+
+        let mut store = Store::open_memory().unwrap();
+        let mk = MasterKey::generate();
+        let now = 1_750_000_000;
+        store
+            .ensure_default_hub(
+                "hub-default",
+                "Default Hub",
+                1,
+                "203.0.113.10:18020",
+                18020,
+                "10.70.0.0/24",
+                true,
+                true,
+                now,
+            )
+            .unwrap();
+
+        let n1 = store
+            .create_node(
+                &mk,
+                NewNode {
+                    hub_id: "hub-default".to_owned(),
+                    name: "bj-gw".to_owned(),
+                    display_name: "Beijing GW".to_owned(),
+                    node_type: NodeType::NetworkDevice,
+                    mtu: Some(1428),
+                    exports: vec!["192.168.10.0/24".to_owned()],
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(n1.peer_id, 3);
+        assert_eq!(n1.overlay_ip, "10.70.0.3/32");
+
+        let n1_secret_before = store.get_node_with_secret(&n1.id).unwrap();
+        let psk_before = decrypt_psk(
+            &mk,
+            &n1.hub_id,
+            n1.peer_id,
+            n1.psk_version,
+            &n1_secret_before.psk_ciphertext,
+        )
+        .unwrap();
+
+        // Rename & retype must preserve peer_id, overlay_ip, and encrypted PSK.
+        let n1_updated = store
+            .update_node(
+                &n1.id,
+                NodeUpdate {
+                    name: Some("bj-core-edge".to_owned()),
+                    display_name: Some("Beijing Core Edge".to_owned()),
+                    node_type: Some(NodeType::EdgeNode),
+                    mtu: Some(1380),
+                    enabled: None,
+                    exports: None,
+                },
+                now + 10,
+            )
+            .unwrap();
+        assert_eq!(n1_updated.name, "bj-core-edge");
+        assert_eq!(n1_updated.node_type, NodeType::EdgeNode);
+        assert_eq!(n1_updated.peer_id, n1.peer_id);
+        assert_eq!(n1_updated.overlay_ip, n1.overlay_ip);
+        let n1_secret_after = store.get_node_with_secret(&n1.id).unwrap();
+        assert_eq!(
+            n1_secret_after.psk_ciphertext,
+            n1_secret_before.psk_ciphertext
+        );
+        let psk_after = decrypt_psk(
+            &mk,
+            &n1_updated.hub_id,
+            n1_updated.peer_id,
+            n1_updated.psk_version,
+            &n1_secret_after.psk_ciphertext,
+        )
+        .unwrap();
+        assert_eq!(psk_after, psk_before);
+
+        // Overlapping export on second node rejected.
+        let overlap = store.create_node(
+            &mk,
+            NewNode {
+                hub_id: "hub-default".to_owned(),
+                name: "sh-gw".to_owned(),
+                display_name: "Shanghai GW".to_owned(),
+                node_type: NodeType::NetworkDevice,
+                mtu: None,
+                exports: vec!["192.168.10.128/25".to_owned()],
+            },
+            now + 20,
+        );
+        assert!(matches!(overlap, Err(StoreError::InvalidInput(_))));
+
+        // Valid second node + lan_group.
+        let n2 = store
+            .create_node(
+                &mk,
+                NewNode {
+                    hub_id: "hub-default".to_owned(),
+                    name: "sh-gw".to_owned(),
+                    display_name: "Shanghai GW".to_owned(),
+                    node_type: NodeType::NetworkDevice,
+                    mtu: None,
+                    exports: vec!["192.168.20.0/24".to_owned()],
+                },
+                now + 20,
+            )
+            .unwrap();
+        let grp = store
+            .create_lan_group(
+                "hub-default",
+                "office-mesh",
+                &[n1.id.clone(), n2.id.clone()],
+                now + 30,
+            )
+            .unwrap();
+        assert_eq!(grp.member_peer_ids, vec![3, 4]);
+        assert_eq!(
+            store.remote_exports_for_node(&n1.id).unwrap(),
+            vec!["192.168.20.0/24".to_owned()]
+        );
+
+        // Single-use offline bundle succeeds once, replay fails with BundleConsumed, expired fails with BundleExpired.
+        let (_rec, tok) = store
+            .create_offline_bundle(&n1.id, BundleFormat::RouterosRsc, "admin1", 300, now + 40)
+            .unwrap();
+        let consumed = store.consume_offline_bundle(&tok, now + 50).unwrap();
+        assert_eq!(consumed.node_id, n1.id);
+        assert!(matches!(
+            store.consume_offline_bundle(&tok, now + 51),
+            Err(StoreError::BundleConsumed)
+        ));
+
+        let (_rec2, tok2) = store
+            .create_offline_bundle(&n1.id, BundleFormat::Json, "admin1", 60, now + 40)
+            .unwrap();
+        assert!(matches!(
+            store.consume_offline_bundle(&tok2, now + 200),
+            Err(StoreError::BundleExpired)
         ));
     }
 }

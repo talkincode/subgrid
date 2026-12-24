@@ -22,7 +22,7 @@ fn cli_version_and_self_check_succeed_and_invalid_config_exits_nonzero() {
     assert!(check.status.success());
     let check_out = String::from_utf8_lossy(&check.stdout);
     assert!(check_out.contains("self-check OK"));
-    assert!(check_out.contains("schema=v2"));
+    assert!(check_out.contains(&format!("schema=v{}", subgrid_store::LATEST_SCHEMA_VERSION)));
 
     // Invalid CGNAT subnet must fail self-check and exit non-zero without starting listener.
     let dir = std::env::temp_dir().join(format!("subgrid-cli-e2e-{}", std::process::id()));

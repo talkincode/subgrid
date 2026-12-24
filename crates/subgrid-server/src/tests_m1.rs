@@ -163,7 +163,10 @@ async fn e2e_password_login_csrf_rbac_and_console_routes() {
     // Healthz and static assets
     let (st, _, body) = send_req(&app, Method::GET, "/healthz", None, None, None).await;
     assert_eq!(st, StatusCode::OK);
-    assert!(body.contains(r#""schema":2"#));
+    assert!(body.contains(&format!(
+        r#""schema":{}"#,
+        subgrid_store::LATEST_SCHEMA_VERSION
+    )));
 
     let (st, _, _) = send_req(
         &app,

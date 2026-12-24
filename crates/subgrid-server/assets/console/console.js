@@ -201,4 +201,150 @@
       }
     });
   });
+
+  const createNodeForm = document.querySelector("[data-create-node-form]");
+  const nodeStatus = document.querySelector("[data-node-status]");
+  if (createNodeForm) {
+    createNodeForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(createNodeForm);
+      const rawExports = String(fd.get("exports") || "").trim();
+      const exportsList = rawExports
+        ? rawExports.split(",").map((s) => s.trim()).filter(Boolean)
+        : [];
+      const res = await fetch("/api/v1/nodes", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrfToken(),
+        },
+        body: JSON.stringify({
+          name: String(fd.get("name") || "").trim(),
+          display_name: String(fd.get("display_name") || "").trim(),
+          node_type: String(fd.get("node_type") || "general_host"),
+          exports: exportsList,
+        }),
+      });
+      if (res.ok) window.location.reload();
+      else if (nodeStatus) {
+        const err = await res.json().catch(() => ({}));
+        nodeStatus.textContent = err.error || "Failed to create node";
+      }
+    });
+  }
+
+  document.querySelectorAll("[data-toggle-node]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-toggle-node");
+      const enabled = btn.getAttribute("data-next-enabled") === "true";
+      const res = await fetch("/api/v1/nodes/" + encodeURIComponent(id), {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrfToken(),
+        },
+        body: JSON.stringify({ enabled }),
+      });
+      if (res.ok) window.location.reload();
+    });
+  });
+
+  document.querySelectorAll("[data-delete-node]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-delete-node");
+      if (!window.confirm("Delete this node and quarantine its overlay IP?")) return;
+      const res = await fetch("/api/v1/nodes/" + encodeURIComponent(id), {
+        method: "DELETE",
+        headers: { "X-CSRF-Token": csrfToken() },
+      });
+      if (res.ok) window.location.reload();
+      else if (nodeStatus) {
+        const err = await res.json().catch(() => ({}));
+        nodeStatus.textContent = err.error || "Failed to delete node";
+      }
+    });
+  });
+
+  const bundleStatus = document.querySelector("[data-bundle-status]");
+  document.querySelectorAll("[data-issue-bundle]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-issue-bundle");
+      const format = btn.getAttribute("data-bundle-format") || "json";
+      const res = await fetch("/api/v1/nodes/" + encodeURIComponent(id) + "/bundles", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrfToken(),
+        },
+        body: JSON.stringify({ format }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.download_url) {
+        if (bundleStatus) {
+          bundleStatus.textContent = "One-time bundle ready (single download): " + data.download_url;
+        }
+        window.location.href = data.download_url;
+      } else if (bundleStatus) {
+        bundleStatus.textContent = data.error || "Failed to issue offline bundle";
+      }
+    });
+  });
+
+  const createGroupForm = document.querySelector("[data-create-group-form]");
+  const groupStatus = document.querySelector("[data-group-status]");
+  if (createGroupForm) {
+    createGroupForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(createGroupForm);
+      const members = String(fd.get("member_node_ids") || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await fetch("/api/v1/lan-groups", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrfToken(),
+        },
+        body: JSON.stringify({
+          name: String(fd.get("name") || "").trim(),
+          member_node_ids: members,
+        }),
+      });
+      if (res.ok) window.location.reload();
+      else if (groupStatus) {
+        const err = await res.json().catch(() => ({}));
+        groupStatus.textContent = err.error || "Failed to create LAN group";
+      }
+    });
+  }
+
+  document.querySelectorAll("[data-delete-group]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-delete-group");
+      const res = await fetch("/api/v1/lan-groups/" + encodeURIComponent(id), {
+        method: "DELETE",
+        headers: { "X-CSRF-Token": csrfToken() },
+      });
+      if (res.ok) window.location.reload();
+    });
+  });
+
+  const hubReloadBtn = document.querySelector("[data-hub-reload-btn]");
+  const hubReloadStatus = document.querySelector("[data-hub-reload-status]");
+  if (hubReloadBtn) {
+    hubReloadBtn.addEventListener("click", async () => {
+      if (hubReloadStatus) hubReloadStatus.textContent = "Compiling, running --check, and reloading…";
+      const res = await fetch("/api/v1/hub/reload", {
+        method: "POST",
+        headers: { "X-CSRF-Token": csrfToken() },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        window.location.reload();
+      } else if (hubReloadStatus) {
+        hubReloadStatus.textContent = data.error || "Hub reload failed";
+      }
+    });
+  }
 })();

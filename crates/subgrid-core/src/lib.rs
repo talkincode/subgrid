@@ -443,6 +443,239 @@ pub fn build_hub_config(
     Ok(cfg)
 }
 
+/// Input for generating a spoke's offline onboarding configuration (JSON or RouterOS `.rsc`).
+#[derive(Clone, Debug)]
+pub struct SpokeBundleInput {
+    pub hub_id: String,
+    pub hub_local_id: u16,
+    pub hub_endpoint: String,
+    pub virtual_subnet: Ipv4Cidr,
+    pub obfuscate: bool,
+    pub node_name: String,
+    pub node_type: NodeType,
+    pub peer_id: u16,
+    pub overlay_ip: Ipv4Cidr,
+    pub mtu: u16,
+    pub psk: String,
+    pub local_routes: Vec<String>,
+    pub remote_routes: Vec<String>,
+}
+
+/// Validates a `lan_groups` name (1..=64 trimmed printable characters).
+pub fn validate_lan_group_name(name: &str) -> Result<String, CoreError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err(CoreError::InvalidNodeName(format!(
+            "lan_group name must be 1..=64 characters: {name}"
+        )));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(CoreError::InvalidNodeName(
+            "lan_group name must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Builds a Subnetra spoke configuration (`spoke` or `routed_spoke`) for offline onboarding.
+pub fn build_spoke_config(input: &SpokeBundleInput) -> Result<SubnetraNodeConfig, CoreError> {
+    validate_node_name(&input.node_name)?;
+    validate_psk(&input.psk)?;
+    if !input.virtual_subnet.is_rfc1918() {
+        return Err(CoreError::NotRfc1918(input.virtual_subnet.to_string()));
+    }
+    if input.overlay_ip.prefix() != 32 || !input.virtual_subnet.contains(input.overlay_ip.network())
+    {
+        return Err(CoreError::InvalidCidr(format!(
+            "overlay_ip {} must be a /32 inside {}",
+            input.overlay_ip, input.virtual_subnet
+        )));
+    }
+    if input.hub_endpoint.trim().is_empty() {
+        return Err(CoreError::InvalidNodeName(
+            "hub_endpoint must not be empty".to_owned(),
+        ));
+    }
+    let mut local_routes = Vec::with_capacity(input.local_routes.len());
+    for raw in &input.local_routes {
+        let cidr = Ipv4Cidr::parse_rfc1918(raw)?;
+        local_routes.push(cidr.to_string());
+    }
+    let mut remote_routes = Vec::with_capacity(input.remote_routes.len());
+    for raw in &input.remote_routes {
+        let cidr = Ipv4Cidr::parse_rfc1918(raw)?;
+        remote_routes.push(cidr.to_string());
+    }
+
+    let hub_ip = Ipv4Addr::from(input.virtual_subnet.network() | u32::from(input.hub_local_id));
+    let is_routed = !local_routes.is_empty() || input.node_type == NodeType::NetworkDevice;
+    let hub_peer = SubnetraPeerConfig {
+        id: input.hub_local_id,
+        name: "hub".to_owned(),
+        endpoint: Some(input.hub_endpoint.trim().to_owned()),
+        allowed_src: Ipv4Cidr::host(hub_ip).to_string(),
+        lan_sources: if remote_routes.is_empty() {
+            None
+        } else {
+            Some(remote_routes.clone())
+        },
+        psk: input.psk.to_ascii_lowercase(),
+    };
+
+    let cfg = SubnetraNodeConfig {
+        role: if is_routed {
+            "routed_spoke".to_owned()
+        } else {
+            "spoke".to_owned()
+        },
+        local_id: input.peer_id,
+        virtual_subnet: input.virtual_subnet.to_string(),
+        local_tun_ip: Some(input.overlay_ip.to_string()),
+        local_tun_mtu: input.mtu,
+        listen_port: 0,
+        obfuscate: input.obfuscate,
+        local_routes: if local_routes.is_empty() {
+            None
+        } else {
+            Some(local_routes)
+        },
+        remote_routes: if remote_routes.is_empty() {
+            None
+        } else {
+            Some(remote_routes)
+        },
+        lan_groups: None,
+        peers: vec![hub_peer],
+    };
+    verify_unique_psks(&cfg)?;
+    Ok(cfg)
+}
+
+fn escape_rsc_str(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '$' => out.push_str("\\$"),
+            '\r' | '\n' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Renders a MikroTik RouterOS v7 `.rsc` offline onboarding script for a Subnetra spoke.
+/// All CIDRs, node names, and PSKs are validated before rendering.
+pub fn render_routeros_rsc(input: &SpokeBundleInput) -> Result<String, CoreError> {
+    let cfg = build_spoke_config(input)?;
+    let hub_ip = Ipv4Addr::from(input.virtual_subnet.network() | u32::from(input.hub_local_id));
+    let overlay_host = Ipv4Addr::from(input.overlay_ip.network());
+    let overlay_with_mask = format!("{}/{}", overlay_host, input.virtual_subnet.prefix());
+    let safe_hub_id = escape_rsc_str(&input.hub_id);
+    let safe_endpoint = escape_rsc_str(input.hub_endpoint.trim());
+    let safe_name = escape_rsc_str(&input.node_name);
+    let psk_lower = input.psk.to_ascii_lowercase();
+
+    let mut out = String::new();
+    out.push_str("# Subgrid One-Time Offline Onboarding Script (MikroTik RouterOS v7)\n");
+    out.push_str(
+        "# WARNING: Contains a unique 256-bit link PSK. Import once and delete this file.\n",
+    );
+    out.push_str(&format!("# Hub: {safe_hub_id} ({safe_endpoint})\n"));
+    out.push_str(&format!(
+        "# Node: {safe_name} | peer_id={} | type={} | role={}\n",
+        cfg.local_id,
+        input.node_type.as_str(),
+        cfg.role
+    ));
+    out.push_str(&format!(
+        "# Overlay: {} (subnet {}, gateway {}, mtu {}, obfuscate={})\n\n",
+        input.overlay_ip, input.virtual_subnet, hub_ip, cfg.local_tun_mtu, cfg.obfuscate
+    ));
+
+    out.push_str(&format!(":local sgNodeName \"{safe_name}\"\n"));
+    out.push_str(&format!(":local sgHubId \"{safe_hub_id}\"\n"));
+    out.push_str(&format!(":local sgHubEndpoint \"{safe_endpoint}\"\n"));
+    out.push_str(&format!(":local sgPeerId {}\n", cfg.local_id));
+    out.push_str(&format!(":local sgOverlayIp \"{overlay_with_mask}\"\n"));
+    out.push_str(&format!(":local sgOverlayGw \"{hub_ip}\"\n"));
+    out.push_str(&format!(":local sgTunMtu {}\n", cfg.local_tun_mtu));
+    out.push_str(&format!(":local sgLinkPsk \"{psk_lower}\"\n\n"));
+
+    out.push_str("# 1. Register Subnetra container environment (RouterOS /container)\n");
+    out.push_str("/container/envs\n");
+    out.push_str(&format!(
+        ":do {{ remove [find list=\"subgrid-{safe_name}\"] }} on-error={{}}\n"
+    ));
+    out.push_str(&format!(
+        "add list=\"subgrid-{safe_name}\" key=\"SUBNETRA_ROLE\" value=\"{}\"\n",
+        cfg.role
+    ));
+    out.push_str(&format!(
+        "add list=\"subgrid-{safe_name}\" key=\"SUBNETRA_LOCAL_ID\" value=\"{}\"\n",
+        cfg.local_id
+    ));
+    out.push_str(&format!(
+        "add list=\"subgrid-{safe_name}\" key=\"SUBNETRA_VIRTUAL_SUBNET\" value=\"{}\"\n",
+        input.virtual_subnet
+    ));
+    out.push_str(&format!(
+        "add list=\"subgrid-{safe_name}\" key=\"SUBNETRA_LOCAL_TUN_IP\" value=\"{}\"\n",
+        input.overlay_ip
+    ));
+    out.push_str(&format!(
+        "add list=\"subgrid-{safe_name}\" key=\"SUBNETRA_MTU\" value=\"{}\"\n",
+        cfg.local_tun_mtu
+    ));
+    out.push_str(&format!(
+        "add list=\"subgrid-{safe_name}\" key=\"SUBNETRA_HUB_ENDPOINT\" value=\"{safe_endpoint}\"\n"
+    ));
+    out.push_str(&format!(
+        "add list=\"subgrid-{safe_name}\" key=\"SUBNETRA_OBFUSCATE\" value=\"{}\"\n",
+        cfg.obfuscate
+    ));
+    out.push_str(&format!(
+        "add list=\"subgrid-{safe_name}\" key=\"SUBNETRA_PSK\" value=\"{psk_lower}\"\n\n"
+    ));
+
+    out.push_str("# 2. Firewall address lists for overlay & routed LANs\n");
+    out.push_str("/ip/firewall/address-list\n");
+    out.push_str(&format!(
+        ":do {{ add list=\"subgrid-overlay\" address=\"{}\" comment=\"subgrid:{safe_name}:subnet\" }} on-error={{}}\n",
+        input.virtual_subnet
+    ));
+    if let Some(exports) = &cfg.local_routes {
+        for cidr in exports {
+            out.push_str(&format!(
+                ":do {{ add list=\"subgrid-lan-exports\" address=\"{cidr}\" comment=\"subgrid:{safe_name}:export\" }} on-error={{}}\n"
+            ));
+        }
+    }
+    if let Some(remotes) = &cfg.remote_routes {
+        for cidr in remotes {
+            out.push_str(&format!(
+                ":do {{ add list=\"subgrid-lan-remotes\" address=\"{cidr}\" comment=\"subgrid:{safe_name}:remote\" }} on-error={{}}\n"
+            ));
+        }
+    }
+
+    if let Some(remotes) = &cfg.remote_routes {
+        out.push_str("\n# 3. Static routes toward peer LANs via Subnetra hub gateway\n");
+        out.push_str("/ip/route\n");
+        for cidr in remotes {
+            out.push_str(&format!(
+                ":do {{ add dst-address=\"{cidr}\" gateway=\"{hub_ip}\" comment=\"subgrid:{safe_name}:remote\" }} on-error={{}}\n"
+            ));
+        }
+    }
+
+    out.push_str(
+        "\n:log info \"Subgrid offline bundle applied for node $sgNodeName ($sgOverlayIp)\"\n",
+    );
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,5 +752,60 @@ mod tests {
             None,
         );
         assert!(matches!(dup, Err(CoreError::DuplicatePsk)));
+    }
+
+    #[test]
+    fn builds_routed_hub_and_spoke_configs_and_routeros_rsc() {
+        let mgmt = Ipv4Cidr::parse_rfc1918("10.70.0.0/24").unwrap();
+        let psk = crypto::generate_psk_hex();
+        let hub = build_hub_config(
+            mgmt,
+            18020,
+            1436,
+            true,
+            vec![SubnetraPeerConfig {
+                id: 3,
+                name: "sh-branch-gw".to_owned(),
+                endpoint: None,
+                allowed_src: "10.70.0.3/32".to_owned(),
+                lan_sources: Some(vec!["192.168.10.0/24".to_owned()]),
+                psk: psk.clone(),
+            }],
+            Some(vec![vec![3]]),
+        )
+        .unwrap();
+        assert_eq!(hub.role, "routed_hub");
+        assert_eq!(hub.lan_groups, Some(vec![vec![3]]));
+
+        let input = SpokeBundleInput {
+            hub_id: "hub-default".to_owned(),
+            hub_local_id: 1,
+            hub_endpoint: "203.0.113.10:18020".to_owned(),
+            virtual_subnet: mgmt,
+            obfuscate: true,
+            node_name: "sh-branch-gw".to_owned(),
+            node_type: NodeType::NetworkDevice,
+            peer_id: 3,
+            overlay_ip: Ipv4Cidr::parse_rfc1918("10.70.0.3/32").unwrap(),
+            mtu: 1428,
+            psk: psk.clone(),
+            local_routes: vec!["192.168.10.0/24".to_owned()],
+            remote_routes: vec!["192.168.20.0/24".to_owned()],
+        };
+        let spoke = build_spoke_config(&input).unwrap();
+        assert_eq!(spoke.role, "routed_spoke");
+        assert_eq!(spoke.local_id, 3);
+        assert_eq!(spoke.peers.len(), 1);
+        assert_eq!(
+            spoke.peers[0].endpoint.as_deref(),
+            Some("203.0.113.10:18020")
+        );
+
+        let rsc = render_routeros_rsc(&input).unwrap();
+        assert!(rsc.contains("MikroTik RouterOS v7"));
+        assert!(rsc.contains("sh-branch-gw"));
+        assert!(rsc.contains(&psk));
+        assert!(rsc.contains("192.168.20.0/24"));
+        assert!(rsc.contains("/ip/route"));
     }
 }

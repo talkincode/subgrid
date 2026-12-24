@@ -4,8 +4,12 @@
 mod config;
 mod console;
 mod http;
+mod http_m2;
+mod reload;
 #[cfg(test)]
 mod tests_m1;
+#[cfg(test)]
+mod tests_m2;
 mod tls;
 mod uds;
 mod webauthn;

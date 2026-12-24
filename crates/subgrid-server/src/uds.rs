@@ -60,6 +60,79 @@ impl SubnetraStatus {
     }
 }
 
+#[cfg(unix)]
+pub async fn send_uds_command(
+    socket_path: &std::path::Path,
+    command: &str,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    let fut = async {
+        let mut stream = UnixStream::connect(socket_path)
+            .await
+            .map_err(|e| format!("failed to connect to UDS {}: {e}", socket_path.display()))?;
+        let line = format!("{command}\n");
+        stream
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("failed to write UDS command '{command}': {e}"))?;
+        stream
+            .shutdown()
+            .await
+            .map_err(|e| format!("failed to finish UDS write: {e}"))?;
+
+        let mut buf = Vec::new();
+        let mut limited = stream.take(1024 * 1024);
+        limited
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| format!("failed to read UDS response for '{command}': {e}"))?;
+        String::from_utf8(buf)
+            .map(|s| s.trim().to_owned())
+            .map_err(|e| format!("UDS response was not valid UTF-8: {e}"))
+    };
+
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| format!("UDS command '{command}' timed out"))?
+}
+
+#[cfg(unix)]
+pub async fn uds_reload(
+    socket_path: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    let resp = send_uds_command(socket_path, "reload", timeout).await?;
+    if resp.is_empty() {
+        return Err("empty UDS reload response".to_owned());
+    }
+    let lower = resp.to_ascii_lowercase();
+    if lower.starts_with("err") || lower.starts_with("fail") {
+        return Err(format!("UDS reload rejected: {resp}"));
+    }
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&resp)
+        && val.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
+    {
+        let msg = val
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(&resp);
+        return Err(format!("UDS reload rejected: {msg}"));
+    }
+    Ok(resp)
+}
+
+#[cfg(unix)]
+pub async fn uds_status(
+    socket_path: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Result<SubnetraStatus, String> {
+    let resp = send_uds_command(socket_path, "status --json", timeout).await?;
+    SubnetraStatus::from_json(&resp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
