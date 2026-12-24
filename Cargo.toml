@@ -4,6 +4,7 @@ members = [
     "crates/subgrid-store",
     "crates/subgrid-server",
     "crates/subgrid-ctl",
+    "crates/subgrid-probe",
 ]
 resolver = "3"
 

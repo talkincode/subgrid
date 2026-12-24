@@ -6,6 +6,7 @@ use crate::config::AppConfig;
 use crate::console::{self, Locale};
 use crate::http_m2;
 use crate::http_m3;
+use crate::http_m4;
 use crate::webauthn::{self, StoredPasskeyMaterial};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -36,6 +37,8 @@ pub struct AppState {
     pub signing_key: HubSigningKey,
     pub version: &'static str,
     pub clock: ClockFn,
+    #[cfg(test)]
+    pub probe_loopback_target_for_tests: bool,
 }
 
 impl AppState {
@@ -74,6 +77,8 @@ impl AppState {
             signing_key,
             version,
             clock: Arc::new(now_unix),
+            #[cfg(test)]
+            probe_loopback_target_for_tests: false,
         }
     }
 
@@ -86,6 +91,8 @@ impl AppState {
             signing_key: HubSigningKey::generate(),
             version,
             clock,
+            #[cfg(test)]
+            probe_loopback_target_for_tests: false,
         }
     }
 
@@ -104,6 +111,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/console/nodes", get(http_m2::console_nodes))
         .route("/console/hub", get(http_m2::console_hub))
         .route("/console/onboarding", get(http_m3::console_onboarding))
+        .route("/console/diagnostics", get(http_m4::console_diagnostics))
         .route("/console/operators", get(console_operators))
         .route("/console/audit", get(console_audit))
         .route("/console/assets/{*path}", get(console_asset))
@@ -208,6 +216,23 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/enroll", post(http_m3::api_preauth_enroll))
         .route("/api/v1/sync/public-key", get(http_m3::api_sync_public_key))
         .route("/api/v1/sync/config", get(http_m3::api_sync_config))
+        // M4 Passive & Active Diagnostics
+        .route(
+            "/api/v1/diagnostics/overview",
+            get(http_m4::api_diagnostics_overview),
+        )
+        .route(
+            "/api/v1/diagnostics/nodes/{id}",
+            get(http_m4::api_diagnostics_node_detail),
+        )
+        .route(
+            "/api/v1/diagnostics/poll",
+            post(http_m4::api_diagnostics_poll),
+        )
+        .route(
+            "/api/v1/diagnostics/nodes/{id}/probe",
+            post(http_m4::api_diagnostics_node_probe),
+        )
         .with_state(state)
 }
 

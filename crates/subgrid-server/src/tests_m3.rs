@@ -108,6 +108,7 @@ fn setup_m3_harness() -> TestHarness {
         signing_key: HubSigningKey::generate(),
         version: "0.1.0-test",
         clock: Arc::new(move || clock_clone.load(Ordering::SeqCst)),
+        probe_loopback_target_for_tests: false,
     };
     let app = build_router(state.clone());
     TestHarness { app, state, clock }

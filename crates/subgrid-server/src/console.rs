@@ -2,8 +2,11 @@
 //! dual light/dark theme via CSS light-dark(), zero frontend frameworks).
 
 use crate::config::AppConfig;
+use crate::diagnostics::DiagnosticsCounts;
+use crate::http_m4::NodeDiagnosticSummary;
 use crate::reload::CompiledHubConfig;
 use subgrid_store::auth::{AuditEvent, OperatorRecord, PasskeyRecord};
+use subgrid_store::diagnostics::ProbeRunRecord;
 use subgrid_store::nodes::{
     HubRecord, LanGroupRecord, NodeRecord, OfflineBundleRecord, ReloadSnapshotRecord,
 };
@@ -81,31 +84,54 @@ fn render_shell(
         .map(|t| format!(r#"<meta name="subgrid-csrf" content="{}">"#, escape_html(t)))
         .unwrap_or_default();
 
-    let (nav_overview, nav_nodes, nav_hub, nav_onboard, nav_ops, nav_audit, btn_theme, btn_logout) =
-        match locale {
-            Locale::En => (
-                "Overview",
-                "Nodes & LANs",
-                "Hub & Reload",
-                "Onboarding",
-                "Operators & Passkeys",
-                "Audit Trail",
-                "Theme",
-                "Sign out",
-            ),
-            Locale::ZhCn => (
-                "总览",
-                "节点与局域网组",
-                "Hub 与热重载",
-                "接入管理",
-                "操作员与通行密钥",
-                "审计日志",
-                "主题",
-                "退出登录",
-            ),
-        };
+    let (
+        nav_overview,
+        nav_nodes,
+        nav_hub,
+        nav_onboard,
+        nav_diag,
+        nav_ops,
+        nav_audit,
+        btn_theme,
+        btn_logout,
+    ) = match locale {
+        Locale::En => (
+            "Overview",
+            "Nodes & LANs",
+            "Hub & Reload",
+            "Onboarding",
+            "Diagnostics",
+            "Operators & Passkeys",
+            "Audit Trail",
+            "Theme",
+            "Sign out",
+        ),
+        Locale::ZhCn => (
+            "总览",
+            "节点与局域网组",
+            "Hub 与热重载",
+            "接入管理",
+            "链路诊断",
+            "操作员与通行密钥",
+            "审计日志",
+            "主题",
+            "退出登录",
+        ),
+    };
 
     let nav_html = if let Some(op) = operator {
+        let diag_link = if op.access().allows(OperatorCapability::Diagnostics) {
+            format!(
+                r#"<a href="/console/diagnostics?lang={lang}" class="sg-nav-link{active}">{nav_diag}</a>"#,
+                active = if active_nav == "diagnostics" {
+                    " is-active"
+                } else {
+                    ""
+                },
+            )
+        } else {
+            String::new()
+        };
         let audit_link = if op.access().allows(OperatorCapability::Audit) {
             format!(
                 r#"<a href="/console/audit?lang={lang}" class="sg-nav-link{active}">{nav_audit}</a>"#,
@@ -124,6 +150,7 @@ fn render_shell(
               <a href="/console/nodes?lang={lang}" class="sg-nav-link{nd_act}">{nav_nodes}</a>
               <a href="/console/hub?lang={lang}" class="sg-nav-link{hb_act}">{nav_hub}</a>
               <a href="/console/onboarding?lang={lang}" class="sg-nav-link{ob_act}">{nav_onboard}</a>
+              {diag_link}
               <a href="/console/operators?lang={lang}" class="sg-nav-link{op_act}">{nav_ops}</a>
               {audit_link}
             </nav>"#,
@@ -1200,6 +1227,231 @@ pub fn render_onboarding(
         locale,
         version,
         "onboarding",
+        Some(operator),
+        Some(csrf_token),
+        &body,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_diagnostics_page(
+    locale: Locale,
+    operator: &OperatorRecord,
+    csrf_token: &str,
+    hub_id: &str,
+    counts: &DiagnosticsCounts,
+    items: &[NodeDiagnosticSummary],
+    recent_probes: &[ProbeRunRecord],
+    version: &str,
+) -> String {
+    let (
+        title,
+        summary_heading,
+        poll_btn,
+        peers_heading,
+        probes_heading,
+        lbl_online,
+        lbl_degraded,
+        lbl_offline,
+        lbl_unknown,
+        empty_peers,
+        empty_probes,
+        run_probe_lbl,
+    ) = match locale {
+        Locale::En => (
+            "Diagnostics",
+            "Passive Liveness & Drop-Counter Diagnostics",
+            "Poll Hub UDS Now",
+            "Peer Liveness & Root-Cause Classification",
+            "Recent Isolated Active Probe Runs (subgrid-probe)",
+            "Online",
+            "Degraded",
+            "Offline",
+            "Unknown",
+            "No managed nodes registered on this hub yet.",
+            "No active probe runs recorded yet.",
+            "Run Probe",
+        ),
+        Locale::ZhCn => (
+            "链路诊断",
+            "被动探活与丢包根因诊断",
+            "立即轮询 Hub UDS",
+            "对等体状态与丢包增量根因分类",
+            "近期隔离主动探测记录 (subgrid-probe)",
+            "在线",
+            "降级",
+            "离线",
+            "未知",
+            "当前 Hub 尚未注册受管节点。",
+            "暂无主动探测记录。",
+            "执行探测",
+        ),
+    };
+
+    let peer_rows = if items.is_empty() {
+        format!(r#"<tr><td colspan="7" class="sg-muted">{empty_peers}</td></tr>"#)
+    } else {
+        items
+            .iter()
+            .map(|item| {
+                let (age_str, traffic_str, drops_str, explanation) =
+                    if let Some(snap) = &item.latest_snapshot {
+                        let age = snap
+                            .last_handshake_secs
+                            .map(|s| format!("{s}s"))
+                            .unwrap_or_else(|| "—".to_owned());
+                        let traffic = format!(
+                            "+{} rx / +{} tx",
+                            snap.drop_deltas.rx_packets_delta, snap.drop_deltas.tx_packets_delta
+                        );
+                        let drops = format!(
+                            "total +{} (auth {}, mtu {}, route {}, nat {})",
+                            snap.drop_deltas.total_drops_delta(),
+                            snap.drop_deltas.auth_drops_delta + snap.drop_deltas.replay_drops_delta,
+                            snap.drop_deltas.mtu_drops_delta,
+                            snap.drop_deltas.route_drops_delta,
+                            snap.drop_deltas.nat_keepalive_drops_delta,
+                        );
+                        (age, traffic, drops, snap.explanation.clone())
+                    } else {
+                        (
+                            "—".to_owned(),
+                            "—".to_owned(),
+                            "—".to_owned(),
+                            "Awaiting first passive UDS poll.".to_owned(),
+                        )
+                    };
+
+                format!(
+                    r#"<tr>
+                        <td><strong>{}</strong><br><code>{}</code></td>
+                        <td><span class="sg-badge">{}</span></td>
+                        <td><code>{}</code></td>
+                        <td>{}</td>
+                        <td><code>{}</code><br><span class="sg-muted">{}</span></td>
+                        <td>{}</td>
+                        <td>
+                            <form class="sg-form-inline" data-probe-form="{}">
+                                <select name="mode" class="sg-input">
+                                    <option value="tcp">TCP</option>
+                                    <option value="pmtu">PMTU</option>
+                                    <option value="icmp">ICMP</option>
+                                </select>
+                                <input name="port" type="number" min="1" max="65535" value="443" class="sg-input" style="width:80px" placeholder="Port">
+                                <button type="submit" class="sg-btn sg-btn-sm">{run_probe_lbl}</button>
+                            </form>
+                        </td>
+                    </tr>"#,
+                    escape_html(&item.node.name),
+                    escape_html(&item.node.overlay_ip),
+                    escape_html(item.liveness_state.as_str()),
+                    escape_html(item.root_cause.as_str()),
+                    escape_html(&age_str),
+                    escape_html(&traffic_str),
+                    escape_html(&drops_str),
+                    escape_html(&explanation),
+                    escape_html(&item.node.id),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let probe_rows = if recent_probes.is_empty() {
+        format!(r#"<tr><td colspan="7" class="sg-muted">{empty_probes}</td></tr>"#)
+    } else {
+        recent_probes
+            .iter()
+            .map(|p| {
+                let metric = match (p.rtt_ms, p.pmtu_bytes) {
+                    (Some(r), Some(m)) => format!("{r}ms / {m}B"),
+                    (Some(r), None) => format!("{r}ms"),
+                    (None, Some(m)) => format!("{m}B"),
+                    (None, None) => "—".to_owned(),
+                };
+                format!(
+                    r#"<tr>
+                        <td><code>{}</code></td>
+                        <td><code>{}</code></td>
+                        <td>{}</td>
+                        <td><span class="sg-badge">{}</span></td>
+                        <td><code>{}</code></td>
+                        <td><code>{}</code></td>
+                        <td>{}</td>
+                    </tr>"#,
+                    escape_html(&p.node_id),
+                    escape_html(&p.target_ip),
+                    escape_html(p.probe_kind.as_str()),
+                    escape_html(p.status.as_str()),
+                    escape_html(&metric),
+                    escape_html(p.root_cause_hint.as_str()),
+                    escape_html(&p.detail),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let body = format!(
+        r#"<section class="sg-card">
+            <h2>{summary_heading} (<code>{}</code>)</h2>
+            <div class="sg-grid">
+                <div class="sg-stat"><span class="sg-stat-label">{lbl_online}</span><strong>{}</strong></div>
+                <div class="sg-stat"><span class="sg-stat-label">{lbl_degraded}</span><strong>{}</strong></div>
+                <div class="sg-stat"><span class="sg-stat-label">{lbl_offline}</span><strong>{}</strong></div>
+                <div class="sg-stat"><span class="sg-stat-label">{lbl_unknown}</span><strong>{}</strong></div>
+            </div>
+            <div style="margin-top:12px">
+                <button type="button" class="sg-btn" data-diag-poll-btn>{poll_btn}</button>
+                <span class="sg-muted" data-diag-status></span>
+            </div>
+        </section>
+        <section class="sg-card">
+            <h2>{peers_heading}</h2>
+            <table class="sg-table">
+                <thead>
+                    <tr>
+                        <th>Node / Overlay IP</th>
+                        <th>Liveness</th>
+                        <th>Root Cause</th>
+                        <th>Last Seen</th>
+                        <th>Traffic &amp; Drop Deltas</th>
+                        <th>Explanation</th>
+                        <th>Active Probe</th>
+                    </tr>
+                </thead>
+                <tbody>{peer_rows}</tbody>
+            </table>
+        </section>
+        <section class="sg-card">
+            <h2>{probes_heading}</h2>
+            <table class="sg-table">
+                <thead>
+                    <tr>
+                        <th>Node ID</th>
+                        <th>Target IP</th>
+                        <th>Mode</th>
+                        <th>Status</th>
+                        <th>RTT / PMTU</th>
+                        <th>Hint</th>
+                        <th>Detail</th>
+                    </tr>
+                </thead>
+                <tbody>{probe_rows}</tbody>
+            </table>
+        </section>"#,
+        escape_html(hub_id),
+        counts.online,
+        counts.degraded,
+        counts.offline,
+        counts.unknown,
+    );
+
+    render_shell(
+        title,
+        locale,
+        version,
+        "diagnostics",
         Some(operator),
         Some(csrf_token),
         &body,

@@ -39,6 +39,16 @@ pub struct SubnetraPeerStatus {
     pub last_seen_age_seconds: Option<u64>,
     #[serde(default)]
     pub online: bool,
+    #[serde(default)]
+    pub rx_packets: u64,
+    #[serde(default)]
+    pub tx_packets: u64,
+    #[serde(default)]
+    pub rx_bytes: u64,
+    #[serde(default)]
+    pub tx_bytes: u64,
+    #[serde(default)]
+    pub counters: BTreeMap<String, u64>,
 }
 
 #[allow(dead_code)]

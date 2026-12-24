@@ -32,4 +32,5 @@ listen_port = 18020
 uds_socket = "/run/subnetra/subnetra.sock"
 config_path = "/etc/subnetra/config.json"
 subnetrad_bin = "subnetrad"
+probe_bin = "subgrid-probe"
 obfuscate = true

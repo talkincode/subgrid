@@ -6,7 +6,7 @@
 
 Subgrid 采用 **Rust + 零框架服务端渲染（SSR）控制台**（无 React/Vue、无 npm 构建链），沿用 [Radix](https://github.com/talkincode/radix) 的布局骨架、双主题、双语与 Passkey 安全范式。它统一纳管本机默认 Hub、远程 Hub 集群与三类 Spoke 节点（通用主机 / 网络设备 / 边缘节点），同时严守 `subnetrad` ≤512 KB 纯 Zig 数据平面红线。
 
-> **当前里程碑（M3 已完成）。** 已落地：RFC 1918 权威 IPAM、Subnetra Hub/Spoke 配置编译器、MikroTik RouterOS `.rsc` 生成器、ChaCha20-Poly1305 链路 PSK 信封加密与 Ed25519 同步配置签名验签（`subgrid-core`）；SQLite `STRICT` v4 表结构、分级 RBAC、Argon2id + WebAuthn ES256 Passkey、会话版本失效、两阶段审查确认、节点 CRUD（改名/改类型严格保留 IP 与加密 PSK）、`lan_groups`、重载与回滚快照、一次性离线配置包、RFC 8628 Device Flow 预留与释放、作用域 Pre-Auth Token、哈希化节点同步凭证及审计日志（`subgrid-store`）；纯 TLS 1.3 控制台监听、Hub `config.json` 原子编译/`--check` 校验/替换/UDS 热重载与失败自动回滚、M3 零粘贴接入与签名同步接口、以及含 `/console/onboarding` 的中英双语无框架 SSR 控制台（`subgrid-server`）；以及 `subgrid-ctl doctor`、`enroll`（含 `login`/`join` 别名）与 `sync`。下一步推进 M4（被动探活状态机、丢包根因诊断与 `subgrid-probe`）。
+> **当前里程碑（M4 已完成）。** 已落地：RFC 1918 权威 IPAM、Subnetra Hub/Spoke 配置编译器、MikroTik RouterOS `.rsc` 生成器、ChaCha20-Poly1305 链路 PSK 信封加密、Ed25519 同步配置签名验签，以及被动探活状态机与丢包增量根因分类器（`subgrid-core`）；SQLite `STRICT` v5 表结构、分级 RBAC、Argon2id + WebAuthn ES256 Passkey、会话版本失效、两阶段审查确认、节点 CRUD（改名/改类型严格保留 IP 与加密 PSK）、`lan_groups`、重载与回滚快照、一次性离线配置包、RFC 8628 Device Flow 预留与释放、作用域 Pre-Auth Token、哈希化节点同步凭证、被动遥测快照、主动探测记录及审计日志（`subgrid-store`）；独立隔离的只读主动 TCP/ICMP/PMTU 探针（`subgrid-probe`）；纯 TLS 1.3 控制台监听、Hub `config.json` 原子编译/`--check` 校验/替换/UDS 热重载与失败自动回滚、M3 零粘贴接入与签名同步接口、M4 被动/主动诊断接口、以及含 `/console/onboarding` 与 `/console/diagnostics` 的中英双语无框架 SSR 控制台（`subgrid-server`）；以及 `subgrid-ctl doctor`、`enroll`（含 `login`/`join` 别名）与 `sync`。下一步推进 M5（远端 Hub mTLS 集群同步与 SQLite 校验备份恢复）。
 
 ## 核心能力规划
 
@@ -25,6 +25,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run --bin subgrid-server -- --self-check
 cargo run --bin subgrid-ctl -- doctor
+cargo run --bin subgrid-probe -- --help
 ```
 
 初始化管理员并启动本地回环控制台：

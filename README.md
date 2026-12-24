@@ -6,7 +6,7 @@
 
 Subgrid is written in Rust with a **frameless server-rendered browser console** (no React/Vue, no npm build chain), inheriting the layout, accessibility, dual-theme, bilingual, and Passkey patterns from [Radix](https://github.com/talkincode/radix). It manages a default co-located Subnetra hub, remote hub clusters, and three classes of spoke nodes (`general_host`, `network_device`, `edge_node`) without ever touching or bloating the ≤512 KB Zig `subnetrad` data plane.
 
-> **Current milestone (M3 completed).** Implemented: authoritative RFC 1918 IPAM, Subnetra hub/spoke config compiler, MikroTik RouterOS `.rsc` generator, ChaCha20-Poly1305 PSK envelope encryption, and Ed25519 sync envelope signing/verification (`subgrid-core`); SQLite `STRICT` schema v4 with RBAC, Argon2id + WebAuthn ES256 Passkeys, revision-validated sessions, two-step review confirmations, Node CRUD (preserving IP & PSK on rename/retype), `lan_groups`, reload/rollback snapshots, one-time offline bundles, RFC 8628 Device Flow reservations, scoped Pre-Auth tokens, hashed node sync tokens, and audit journal (`subgrid-store`); strict TLS 1.3 console listener, atomic Hub `config.json` `--check` + swap + UDS reload with automatic rollback, Device Flow / Pre-Auth / Ed25519 sync APIs, and bilingual frameless SSR console including `/console/onboarding` (`subgrid-server`); and `subgrid-ctl doctor`, `enroll` (`login`/`join`), and `sync`. Passive & active diagnostics (M4) is next.
+> **Current milestone (M4 completed).** Implemented: authoritative RFC 1918 IPAM, Subnetra hub/spoke config compiler, MikroTik RouterOS `.rsc` generator, ChaCha20-Poly1305 PSK envelope encryption, Ed25519 sync envelope signing/verification, and passive liveness state machine + drop-counter delta root-cause classifier (`subgrid-core`); SQLite `STRICT` schema v5 with RBAC, Argon2id + WebAuthn ES256 Passkeys, revision-validated sessions, two-step review confirmations, Node CRUD (preserving IP & PSK on rename/retype), `lan_groups`, reload/rollback snapshots, one-time offline bundles, RFC 8628 Device Flow reservations, scoped Pre-Auth tokens, hashed node sync tokens, passive telemetry snapshots, active probe runs, and audit journal (`subgrid-store`); isolated read-only active TCP/ICMP/PMTU probe binary (`subgrid-probe`); strict TLS 1.3 console listener, atomic Hub `config.json` `--check` + swap + UDS reload with automatic rollback, Device Flow / Pre-Auth / Ed25519 sync APIs, passive/active diagnostics APIs, and bilingual frameless SSR console including `/console/onboarding` and `/console/diagnostics` (`subgrid-server`); and `subgrid-ctl doctor`, `enroll` (`login`/`join`), and `sync`. Remote hub cluster & mTLS backup/restore (M5) is next.
 
 ## Planned architecture
 
@@ -25,6 +25,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run --bin subgrid-server -- --self-check
 cargo run --bin subgrid-ctl -- doctor
+cargo run --bin subgrid-probe -- --help
 ```
 
 Bootstrap an initial administrator and launch the local loopback console:

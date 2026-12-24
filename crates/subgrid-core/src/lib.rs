@@ -2,6 +2,7 @@
 //! authoritative IPAM allocation, node taxonomy, and Subnetra config generation.
 
 pub mod crypto;
+pub mod diagnostics;
 pub mod signing;
 
 use serde::{Deserialize, Serialize};

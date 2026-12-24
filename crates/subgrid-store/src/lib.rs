@@ -1,6 +1,7 @@
 //! SQLite STRICT persistence, RBAC access model, operator sessions, and audit journal for Subgrid.
 
 pub mod auth;
+pub mod diagnostics;
 pub mod nodes;
 pub mod onboarding;
 
@@ -16,7 +17,8 @@ pub const M2_NODES_RELOAD_BUNDLES_SCHEMA: &str =
     include_str!("../migrations/003_m2_nodes_reload_bundles.sql");
 pub const M3_ONBOARDING_SYNC_SCHEMA: &str =
     include_str!("../migrations/004_m3_onboarding_sync.sql");
-pub const LATEST_SCHEMA_VERSION: i64 = 4;
+pub const M4_DIAGNOSTICS_SCHEMA: &str = include_str!("../migrations/005_m4_diagnostics.sql");
+pub const LATEST_SCHEMA_VERSION: i64 = 5;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -234,6 +236,10 @@ impl Store {
         }
         if version == 3 {
             conn.execute_batch(M3_ONBOARDING_SYNC_SCHEMA)?;
+            version = 4;
+        }
+        if version == 4 {
+            conn.execute_batch(M4_DIAGNOSTICS_SCHEMA)?;
         }
         Ok(Self { conn })
     }

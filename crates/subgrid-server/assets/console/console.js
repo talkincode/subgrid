@@ -421,4 +421,48 @@
       if (res.ok) window.location.reload();
     });
   });
+
+  const diagPollBtn = document.querySelector("[data-diag-poll-btn]");
+  const diagStatus = document.querySelector("[data-diag-status]");
+  if (diagPollBtn) {
+    diagPollBtn.addEventListener("click", async () => {
+      if (diagStatus) diagStatus.textContent = "Polling Hub UDS...";
+      const res = await fetch("/api/v1/diagnostics/poll", {
+        method: "POST",
+        headers: { "X-CSRF-Token": csrfToken() },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        window.location.reload();
+      } else if (diagStatus) {
+        diagStatus.textContent = data.error || "UDS poll failed";
+      }
+    });
+  }
+
+  document.querySelectorAll("[data-probe-form]").forEach((form) => {
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const nodeId = form.getAttribute("data-probe-form");
+      const fd = new FormData(form);
+      const mode = String(fd.get("mode") || "tcp");
+      const portRaw = String(fd.get("port") || "").trim();
+      const port = portRaw ? Number(portRaw) : null;
+      if (diagStatus) diagStatus.textContent = "Running isolated " + mode + " probe...";
+      const res = await fetch("/api/v1/diagnostics/nodes/" + encodeURIComponent(nodeId) + "/probe", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-CSRF-Token": csrfToken(),
+        },
+        body: JSON.stringify({ mode, port }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        window.location.reload();
+      } else if (diagStatus) {
+        diagStatus.textContent = data.error || "Active probe failed";
+      }
+    });
+  });
 })();

@@ -58,6 +58,8 @@ pub struct HubConfig {
     pub config_path: String,
     #[serde(default = "default_subnetrad_bin")]
     pub subnetrad_bin: String,
+    #[serde(default = "default_probe_bin")]
+    pub probe_bin: String,
     #[serde(default = "default_true")]
     pub obfuscate: bool,
 }
@@ -76,6 +78,9 @@ fn default_local_id() -> u16 {
 }
 fn default_subnetrad_bin() -> String {
     "subnetrad".to_owned()
+}
+fn default_probe_bin() -> String {
+    "subgrid-probe".to_owned()
 }
 fn default_session_ttl() -> i64 {
     DEFAULT_SESSION_TTL_SECS
@@ -146,6 +151,7 @@ impl AppConfig {
                 uds_socket: "/run/subnetra/subnetra.sock".to_owned(),
                 config_path: "/etc/subnetra/config.json".to_owned(),
                 subnetrad_bin: "subnetrad".to_owned(),
+                probe_bin: "subgrid-probe".to_owned(),
                 obfuscate: true,
             },
         }
@@ -195,6 +201,9 @@ impl AppConfig {
         }
         if self.default_hub.subnetrad_bin.trim().is_empty() {
             return Err("default_hub.subnetrad_bin must not be empty".to_owned());
+        }
+        if self.default_hub.probe_bin.trim().is_empty() {
+            return Err("default_hub.probe_bin must not be empty".to_owned());
         }
         Ok(())
     }
