@@ -30,6 +30,10 @@ pub struct ServerConfig {
     pub master_key_file: Option<String>,
     #[serde(default)]
     pub signing_key_file: Option<String>,
+    /// Previous Ed25519 signing key kept published during a signing-key rollover
+    /// overlap window (verification only; envelopes are always signed with the active key).
+    #[serde(default)]
+    pub signing_key_previous_path: Option<String>,
     #[serde(default)]
     pub rp_id: Option<String>,
     #[serde(default)]
@@ -186,6 +190,7 @@ impl AppConfig {
                 tls_key: None,
                 master_key_file: None,
                 signing_key_file: None,
+                signing_key_previous_path: None,
                 rp_id: None,
                 rp_origin: None,
                 session_ttl_secs: DEFAULT_SESSION_TTL_SECS,

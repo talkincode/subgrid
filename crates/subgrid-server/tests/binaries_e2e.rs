@@ -593,7 +593,8 @@ config_path = "{tmp}/unused.json"
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(
-            stdout.contains("backup-once OK") && stdout.contains("schema=v6"),
+            stdout.contains("backup-once OK")
+                && stdout.contains(&format!("schema=v{}", subgrid_store::LATEST_SCHEMA_VERSION)),
             "run {run}: unexpected summary: {stdout}"
         );
         let db = stdout

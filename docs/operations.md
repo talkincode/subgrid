@@ -198,3 +198,104 @@ sudo systemctl start subgrid-server.service
 3. **Rolling swap:** Stop `subgrid-server`, atomically replace `/usr/local/bin/subgrid-*` binaries (keeping `.prev` copies), and start `subgrid-server`.
 4. **Post-upgrade verify:** Confirm `/healthz` returns `200 OK`, `/console` loads cleanly, and `subgrid-hub-agent` heartbeats remain green.
 5. **Rollback if needed:** Stop `subgrid-server`, restore the `.prev` binaries, and if a schema migration ran, restore the pre-upgrade SQLite snapshot with `subgrid-ctl restore --allow-stale`.
+
+## 8. Master Key Rotation (`master.key`, offline)
+
+`subgrid-server --rotate-master-key` re-wraps every envelope-encrypted link PSK from the
+current `server.master_key_file` to a new key. Each node is decrypted at its stored
+`psk_version`, re-encrypted with the new key at `psk_version + 1` (the version is bound into
+the AEAD AAD), and verified to decrypt to the identical plaintext under the new key — and to
+fail under the old key — before the single SQLite transaction commits. A successful commit
+writes a `key.master.rotate` audit event. Plaintext PSKs are never logged or written.
+
+The running server keeps the old master key in memory, so rotation is an **offline** operation:
+
+```sh
+# 1. Generate the new key (0600, refuses to overwrite) or supply your own 32-byte/64-hex key.
+subgrid-server --config /etc/subgrid/subgrid.toml --rotate-master-key \
+  --generate-new-master-key /etc/subgrid/master.key.new
+#    (or create it manually:  openssl rand -hex 32 > /etc/subgrid/master.key.new && chmod 0600 ...)
+
+# 2. Take a verified backup first (see section 6), then stop the server.
+subgrid-server --config /etc/subgrid/subgrid.toml --backup-once
+systemctl stop subgrid-server
+
+# 3. Dry run: performs and verifies all re-wrapping, then rolls back (database unchanged).
+subgrid-server --config /etc/subgrid/subgrid.toml --rotate-master-key \
+  --new-master-key /etc/subgrid/master.key.new --dry-run
+
+# 4. Real rotation (prints a JSON summary: nodes_total, nodes_rotated, committed).
+subgrid-server --config /etc/subgrid/subgrid.toml --rotate-master-key \
+  --new-master-key /etc/subgrid/master.key.new
+
+# 5. Swap key files and point master_key_file at the new key, then start and self-check.
+mv /etc/subgrid/master.key /etc/subgrid/master.key.retired
+mv /etc/subgrid/master.key.new /etc/subgrid/master.key
+systemctl start subgrid-server
+subgrid-server --config /etc/subgrid/subgrid.toml --self-check
+```
+
+Rollback: if the server fails to start with the new key, stop it, restore the pre-rotation
+backup together with the retired `master.key.retired`, and restart. Never delete the retired
+key until the new key has been verified in production. Key files must be mode `0400` or `0600`.
+
+## 9. Signing Key Rollover (`signing.key`) with Overlap Window
+
+Spokes pin the Hub Ed25519 public key. To rotate without dropping sync connectivity, spokes are
+first told to *also* trust the next key, then the Hub switches signing keys, and finally the old
+key is retired.
+
+1. **Generate the next signing key** (keep it `0600`) and publish the current key as previous:
+   ```sh
+   # new active key
+   openssl rand -hex 32 > /etc/subgrid/signing.key.next && chmod 0600 /etc/subgrid/signing.key.next
+   cp -p /etc/subgrid/signing.key /etc/subgrid/signing.key.previous
+   ```
+2. **Pre-distribute the next public key to every spoke** (out of band, from a trusted channel):
+   ```sh
+   subgrid-ctl trust-keys --state /etc/subnetra/subgrid-ctl.state.json --next-hub-pubkey <NEXT_PUBKEY_HEX>
+   subgrid-ctl trust-keys --state /etc/subnetra/subgrid-ctl.state.json   # show trusted keys
+   ```
+   New enrollments can also pass `--next-hub-pubkey <HEX>` to `subgrid-ctl enroll`.
+3. **Switch the Hub**: set `signing_key_file = "/etc/subgrid/signing.key.next"` and
+   `signing_key_previous_path = "/etc/subgrid/signing.key.previous"`, then restart.
+   `GET /api/v1/sync/public-key` keeps the legacy `public_key`/`key_id` fields pointing at the
+   active key and adds `public_keys: [{key_id, public_key, public_key_b64, status}]` listing
+   `active` and `previous`. Spokes never auto-trust keys fetched from this endpoint.
+4. **Overlap**: `subgrid-ctl sync` verifies envelopes against the pinned key or the trusted next
+   key. When an envelope verifies under the next key, the spoke promotes it to pinned and keeps
+   the old key as fallback, so a Hub rollback during the overlap still works.
+5. **Retire**: once every spoke reports the new `key_id`, remove `signing_key_previous_path`,
+   restart, and clear spoke fallbacks with `subgrid-ctl trust-keys --state ... --clear-next`.
+   Note: backup manifests and cluster sync are signed with the active key; update any pinned
+   backup-verification public keys (`subgrid-ctl backup-verify --public-key`) accordingly.
+
+## 10. Operator, Session & Passkey Administration
+
+Admins manage operators at `/console/operators` or via the API. Create, enable/disable, and role
+changes are staged as two-step reviews (`202` + `review_token`) and applied by
+`POST /api/v1/reviews/confirm` (fresh Passkey step-up required when the admin has Passkeys):
+
+- `GET /api/v1/operators` — role, capabilities, enabled state, Passkey and active-session counts.
+- `POST /api/v1/operators` — `{username, display_name, password, access_level, capabilities}`.
+- `POST /api/v1/operators/{id}/status` — `{enabled}`; `POST /api/v1/operators/{id}/role` — `{access_level, capabilities}`.
+- The last enabled admin can never be disabled or demoted (`409 last_admin_protected`).
+- `GET /api/v1/operators/sessions`, `POST /api/v1/operators/sessions/{id}/revoke` (`{"all": true}`
+  revokes every session of that operator and bumps its session revision). Non-admins may only
+  list and revoke their own sessions.
+- `GET /api/v1/operators/{id}/passkeys`, `POST .../passkeys/{cred_id}/rename` (`{"label"}`),
+  `DELETE .../passkeys/{cred_id}`; `{id}` may be `me`. Non-admins may only manage their own.
+
+## 11. Single-Use Offline Spoke Bundles (OpenWrt & Linux systemd)
+
+From `/console/nodes` (OpenWrt / systemd buttons) or `POST /api/v1/nodes/{id}/bundles` with
+`{"format": "openwrt"}` or `{"format": "linux-systemd"}`, download the one-time URL once
+(replay or expiry returns `410 Gone`; every attempt is audited). Copy the script to the spoke and
+run it as root, then securely delete it — it embeds the link PSK:
+
+- `subgrid-openwrt-<node>.sh` writes `/etc/subnetra/spoke.json` (`0600`), adds a `subnetra`
+  netifd interface and firewall zone with LAN forwardings via UCI, installs the procd service
+  `/etc/init.d/subnetrad`, and enables/starts it.
+- `subgrid-linux-<node>.sh` writes `/etc/subnetra/spoke.json` (`0600`) and the hardened unit
+  `/etc/systemd/system/subnetrad-spoke.service`, then runs
+  `systemctl daemon-reload && systemctl enable --now subnetrad-spoke`.

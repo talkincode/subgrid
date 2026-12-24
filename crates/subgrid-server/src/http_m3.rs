@@ -662,12 +662,7 @@ pub(crate) async fn api_preauth_enroll(
 // ============================================================================
 
 pub(crate) async fn api_sync_public_key(State(state): State<AppState>) -> Json<serde_json::Value> {
-    Json(json!({
-        "hub_id": state.cfg.default_hub.id,
-        "algorithm": "Ed25519",
-        "key_id": state.signing_key.key_id(),
-        "public_key": state.signing_key.public_key_hex(),
-    }))
+    Json(public_key_document(&state))
 }
 
 pub(crate) async fn api_sync_config(
@@ -741,4 +736,39 @@ pub(crate) async fn console_onboarding(
         state.version,
     ))
     .into_response()
+}
+
+/// Builds the public-key document. Legacy fields (hub_id, algorithm, key_id,
+/// public_key) always describe the active signing key for backward compatibility.
+/// public_keys additionally lists the active key and, during a rollover overlap
+/// window, the previous key. Keys are hex, matching the legacy public_key field;
+/// public_key_b64 is provided as an alternate encoding.
+pub(crate) fn public_key_document(state: &crate::http::AppState) -> serde_json::Value {
+    use base64::Engine as _;
+    let b64 = |bytes: [u8; 32]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let active = &state.signing_key;
+    let mut keys = vec![json!({
+        "key_id": active.key_id(),
+        "public_key": active.public_key_hex(),
+        "public_key_b64": b64(active.public_key_bytes()),
+        "status": "active",
+    })];
+    if let Some(prev) = state.previous_signing_key.as_ref()
+        && prev.key_id() != active.key_id()
+    {
+        keys.push(json!({
+            "key_id": prev.key_id(),
+            "public_key": prev.public_key_hex(),
+            "public_key_b64": b64(prev.public_key_bytes()),
+            "status": "previous",
+        }));
+    }
+    json!({
+        "hub_id": state.cfg.default_hub.id,
+        "algorithm": "Ed25519",
+        "key_id": active.key_id(),
+        "public_key": active.public_key_hex(),
+        "public_key_b64": b64(active.public_key_bytes()),
+        "public_keys": keys,
+    })
 }

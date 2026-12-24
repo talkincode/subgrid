@@ -1216,6 +1216,7 @@ dependencies = [
  "sha2",
  "subgrid-core",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]

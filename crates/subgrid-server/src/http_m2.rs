@@ -18,7 +18,10 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use subgrid_core::crypto::decrypt_psk;
-use subgrid_core::{Ipv4Cidr, NodeType, SpokeBundleInput, build_spoke_config, render_routeros_rsc};
+use subgrid_core::{
+    Ipv4Cidr, NodeType, SpokeBundleInput, SpokeScriptPlatform, build_spoke_config,
+    render_routeros_rsc, render_spoke_provision_script,
+};
 use subgrid_store::auth::{ActiveSession, DEFAULT_REVIEW_TTL_SECS, PendingReview};
 use subgrid_store::nodes::{
     BundleFormat, DEFAULT_BUNDLE_TTL_SECS, DEFAULT_IP_QUARANTINE_SECS, NewNode, NodeUpdate,
@@ -975,6 +978,21 @@ pub async fn api_bundles_download(
             })?;
             (text, "application/json; charset=utf-8", "json")
         }
+        BundleFormat::Openwrt | BundleFormat::LinuxSystemd => {
+            let platform = if bundle.format == BundleFormat::Openwrt {
+                SpokeScriptPlatform::Openwrt
+            } else {
+                SpokeScriptPlatform::LinuxSystemd
+            };
+            let script = render_spoke_provision_script(&input, platform).map_err(|e| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "bundle_render_failed",
+                    e.to_string(),
+                )
+            })?;
+            (script, "text/x-shellscript; charset=utf-8", "sh")
+        }
     };
 
     let _ = store.record_audit(
@@ -991,7 +1009,11 @@ pub async fn api_bundles_download(
         now,
     );
 
-    let filename = format!("subgrid-{}.{ext}", nws.node.name);
+    let filename = match bundle.format {
+        BundleFormat::Openwrt => format!("subgrid-openwrt-{}.sh", nws.node.name),
+        BundleFormat::LinuxSystemd => format!("subgrid-linux-{}.sh", nws.node.name),
+        _ => format!("subgrid-{}.{ext}", nws.node.name),
+    };
     let mut resp = (StatusCode::OK, body).into_response();
     let hdrs = resp.headers_mut();
     hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));

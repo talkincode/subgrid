@@ -292,3 +292,7 @@ a:not([class*="sg-button"]):hover { text-decoration: underline; text-underline-o
 .sg-input-sm { width: 80px; }
 .sg-mt-sm { margin-top: 12px; }
 .sg-btn-danger { border-color: color-mix(in srgb, #dc2626 55%, transparent); color: #dc2626; }
+
+/* v0.2 Wave 2: compact inline forms inside operator tables */
+.sg-inline-form { display: inline-flex; gap: 0.35rem; align-items: center; flex-wrap: wrap; }
+.sg-inline-form input[type="number"] { width: 4.5rem; }

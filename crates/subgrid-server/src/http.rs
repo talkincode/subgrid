@@ -38,6 +38,8 @@ pub struct AppState {
     pub store: Arc<Mutex<Store>>,
     pub master_key: MasterKey,
     pub signing_key: HubSigningKey,
+    /// Previous signing key (rollover overlap); only its public half is published.
+    pub previous_signing_key: Option<HubSigningKey>,
     pub version: &'static str,
     pub clock: ClockFn,
     pub rate_limiter: RateLimiter,
@@ -80,6 +82,7 @@ impl AppState {
             store: Arc::new(Mutex::new(store)),
             master_key,
             signing_key,
+            previous_signing_key: None,
             version,
             clock: Arc::new(now_unix),
             rate_limiter: RateLimiter::default_limiter(),
@@ -96,6 +99,7 @@ impl AppState {
             store: Arc::new(Mutex::new(store)),
             master_key: MasterKey::generate(),
             signing_key: HubSigningKey::generate(),
+            previous_signing_key: None,
             version,
             clock,
             rate_limiter: RateLimiter::default_limiter(),
@@ -123,7 +127,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/console/onboarding", get(http_m3::console_onboarding))
         .route("/console/diagnostics", get(http_m4::console_diagnostics))
         .route("/console/cluster", get(http_m5::console_cluster))
-        .route("/console/operators", get(console_operators))
+        .route(
+            "/console/operators",
+            get(crate::http_operators::console_operators_admin),
+        )
         .route(
             "/console/audit",
             get(crate::http_v02::console_audit_browser),
@@ -157,7 +164,39 @@ pub fn build_router(state: AppState) -> Router {
         // RBAC & Admin API
         .route("/api/v1/diagnostics/summary", get(api_diagnostics_summary))
         .route("/api/v1/audit", get(crate::http_v02::api_audit_query))
-        .route("/api/v1/operators", get(api_operators_list))
+        .route(
+            "/api/v1/operators",
+            get(crate::http_operators::api_operators_list_admin)
+                .post(crate::http_operators::api_operators_create),
+        )
+        .route(
+            "/api/v1/operators/sessions",
+            get(crate::http_operators::api_sessions_list),
+        )
+        .route(
+            "/api/v1/operators/sessions/{id}/revoke",
+            post(crate::http_operators::api_session_revoke),
+        )
+        .route(
+            "/api/v1/operators/{id}/status",
+            post(crate::http_operators::api_operator_status),
+        )
+        .route(
+            "/api/v1/operators/{id}/role",
+            post(crate::http_operators::api_operator_role),
+        )
+        .route(
+            "/api/v1/operators/{id}/passkeys",
+            get(crate::http_operators::api_operator_passkeys_list),
+        )
+        .route(
+            "/api/v1/operators/{id}/passkeys/{cred_id}/rename",
+            post(crate::http_operators::api_operator_passkey_rename),
+        )
+        .route(
+            "/api/v1/operators/{id}/passkeys/{cred_id}",
+            delete(crate::http_operators::api_operator_passkey_delete),
+        )
         .route("/api/v1/operators/review", post(api_operators_review))
         .route("/api/v1/reviews/confirm", post(api_reviews_confirm))
         // M2 Nodes, LAN Groups, Atomic Hub Reload & Offline Bundles
@@ -666,8 +705,8 @@ async fn console_asset(AxumPath(path): AxumPath<String>) -> Response {
 }
 
 #[derive(Deserialize)]
-struct LangQuery {
-    lang: Option<String>,
+pub(crate) struct LangQuery {
+    pub(crate) lang: Option<String>,
 }
 
 async fn console_login(State(state): State<AppState>, Query(q): Query<LangQuery>) -> Html<String> {
@@ -727,6 +766,7 @@ async fn console_overview(
     .into_response()
 }
 
+#[allow(dead_code)]
 async fn console_operators(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1458,6 +1498,7 @@ async fn api_diagnostics_summary(
     Ok(Json(summary).into_response())
 }
 
+#[allow(dead_code)]
 async fn api_operators_list(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1632,6 +1673,12 @@ async fn api_reviews_confirm(
             .map_err(ApiError::from_store)?
     };
 
+    if review.target_type == "operator_admin" {
+        return crate::http_operators::execute_operator_admin_review(
+            &state, &session, &review, now,
+        )
+        .await;
+    }
     if review.target_type == "cluster" {
         return http_m5::execute_m5_review(&state, &session, &review, now).await;
     }

@@ -850,3 +850,210 @@ mod tests {
         assert!(rsc.contains("/ip/route"));
     }
 }
+
+/// Target platform for a generated single-use offline spoke provisioning script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpokeScriptPlatform {
+    Openwrt,
+    LinuxSystemd,
+}
+
+fn validate_shell_endpoint(endpoint: &str) -> Result<String, CoreError> {
+    let ep = endpoint.trim();
+    let ok = !ep.is_empty()
+        && ep.len() <= 128
+        && ep
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_' | '[' | ']'));
+    if ok {
+        Ok(ep.to_owned())
+    } else {
+        Err(CoreError::InvalidNodeName(
+            "hub endpoint contains characters unsafe for shell provisioning scripts".to_owned(),
+        ))
+    }
+}
+
+/// Renders a self-contained, single-use offline provisioning script for an
+/// OpenWrt or Linux systemd Subnetra spoke. The script writes
+/// /etc/subnetra/spoke.json with mode 0600, configures the platform service
+/// manager, and starts subnetrad. All inputs are validated by
+/// build_spoke_config and shell-safety checks before rendering.
+pub fn render_spoke_provision_script(
+    input: &SpokeBundleInput,
+    platform: SpokeScriptPlatform,
+) -> Result<String, CoreError> {
+    let cfg = build_spoke_config(input)?;
+    let endpoint = validate_shell_endpoint(&input.hub_endpoint)?;
+    let hub_ip = Ipv4Addr::from(input.virtual_subnet.network() | u32::from(input.hub_local_id));
+    let mut spoke_json = serde_json::to_string_pretty(&cfg).map_err(|e| {
+        CoreError::InvalidNodeName(format!("failed to serialize spoke config: {e}"))
+    })?;
+    spoke_json.push('\n');
+    if spoke_json.lines().any(|l| l.trim() == "SUBGRID_SPOKE_EOF") {
+        return Err(CoreError::InvalidNodeName(
+            "spoke config collides with heredoc delimiter".to_owned(),
+        ));
+    }
+    let name = &input.node_name;
+    let remotes: Vec<String> = cfg.remote_routes.clone().unwrap_or_default();
+    let exports: Vec<String> = cfg.local_routes.clone().unwrap_or_default();
+
+    let mut out = String::new();
+    out.push_str("#!/bin/sh\n");
+    match platform {
+        SpokeScriptPlatform::Openwrt => out.push_str(
+            "# Subgrid One-Time Offline Provisioning Script (OpenWrt 21.02+ / procd / UCI)\n",
+        ),
+        SpokeScriptPlatform::LinuxSystemd => {
+            out.push_str("# Subgrid One-Time Offline Provisioning Script (Linux systemd)\n");
+        }
+    }
+    out.push_str(
+        "# WARNING: Contains a unique 256-bit link PSK. Run once as root, then delete this file.\n",
+    );
+    out.push_str(&format!("# Hub: {} ({endpoint})\n", input.hub_id));
+    out.push_str(&format!(
+        "# Node: {name} | peer_id={} | type={} | role={}\n",
+        cfg.local_id,
+        input.node_type.as_str(),
+        cfg.role
+    ));
+    out.push_str(&format!(
+        "# Overlay: {} (subnet {}, hub gateway {}, mtu {}, obfuscate={})\n",
+        input.overlay_ip, input.virtual_subnet, hub_ip, cfg.local_tun_mtu, cfg.obfuscate
+    ));
+    if !exports.is_empty() {
+        out.push_str(&format!("# Exported LANs: {}\n", exports.join(", ")));
+    }
+    if !remotes.is_empty() {
+        out.push_str(&format!("# Remote LANs via hub: {}\n", remotes.join(", ")));
+    }
+    out.push_str("#\n# Run as root, then securely delete this file.\n\n");
+    out.push_str("set -eu\numask 077\n\n");
+    out.push_str(
+        "if [ \"$(id -u)\" -ne 0 ]; then\n  echo \"error: must run as root\" >&2\n  exit 1\nfi\n\n",
+    );
+
+    out.push_str("# 1. Write the Subnetra spoke configuration (mode 0600, directory 0700).\n");
+    out.push_str("SG_CONF_DIR=/etc/subnetra\nSG_CONF=\"$SG_CONF_DIR/spoke.json\"\n");
+    out.push_str("mkdir -p \"$SG_CONF_DIR\"\nchmod 0700 \"$SG_CONF_DIR\"\n");
+    out.push_str("SG_TMP=\"$SG_CONF.tmp.$$\"\n");
+    out.push_str("cat > \"$SG_TMP\" <<'SUBGRID_SPOKE_EOF'\n");
+    out.push_str(&spoke_json);
+    out.push_str("SUBGRID_SPOKE_EOF\n");
+    out.push_str(
+        "chmod 0600 \"$SG_TMP\"\nmv -f \"$SG_TMP\" \"$SG_CONF\"\nchmod 0600 \"$SG_CONF\"\n",
+    );
+    out.push_str("echo \"wrote $SG_CONF (0600)\"\n\n");
+
+    let route_lines = |out: &mut String| {
+        for cidr in &remotes {
+            out.push_str(&format!(
+                "ip route replace {cidr} via {hub_ip} dev subnetra0 2>/dev/null || echo \"note: add route {cidr} via {hub_ip} after subnetra0 is up\" >&2\n"
+            ));
+        }
+    };
+
+    match platform {
+        SpokeScriptPlatform::Openwrt => {
+            out.push_str(
+                "# 2. UCI/netifd: unmanaged interface bound to the Subnetra tun device, plus a\n",
+            );
+            out.push_str(
+                "#    dedicated firewall zone. Existing LAN/WAN zones are never modified.\n",
+            );
+            out.push_str("if command -v uci >/dev/null 2>&1; then\n");
+            out.push_str("  uci -q get network.subnetra >/dev/null 2>&1 || uci set network.subnetra=interface\n");
+            out.push_str("  uci set network.subnetra.proto='none'\n");
+            out.push_str("  uci set network.subnetra.device='subnetra0'\n");
+            out.push_str("  uci -q delete firewall.subnetra_zone || true\n");
+            out.push_str("  uci set firewall.subnetra_zone=zone\n");
+            out.push_str("  uci set firewall.subnetra_zone.name='subnetra'\n");
+            out.push_str("  uci add_list firewall.subnetra_zone.network='subnetra'\n");
+            out.push_str("  uci set firewall.subnetra_zone.input='ACCEPT'\n");
+            out.push_str("  uci set firewall.subnetra_zone.output='ACCEPT'\n");
+            out.push_str("  uci set firewall.subnetra_zone.forward='REJECT'\n");
+            out.push_str("  uci set firewall.subnetra_fwd_lan=forwarding\n");
+            out.push_str("  uci set firewall.subnetra_fwd_lan.src='subnetra'\n");
+            out.push_str("  uci set firewall.subnetra_fwd_lan.dest='lan'\n");
+            out.push_str("  uci set firewall.subnetra_fwd_from_lan=forwarding\n");
+            out.push_str("  uci set firewall.subnetra_fwd_from_lan.src='lan'\n");
+            out.push_str("  uci set firewall.subnetra_fwd_from_lan.dest='subnetra'\n");
+            out.push_str("  uci commit network\n  uci commit firewall\n");
+            out.push_str("  /etc/init.d/network reload >/dev/null 2>&1 || true\n");
+            out.push_str("  /etc/init.d/firewall reload >/dev/null 2>&1 || true\n");
+            out.push_str("else\n  echo \"warning: uci not found; skipping network/firewall configuration\" >&2\nfi\n\n");
+
+            if !remotes.is_empty() {
+                out.push_str(
+                    "# 3. Static routes toward remote LANs via the hub overlay gateway.\n",
+                );
+                route_lines(&mut out);
+                out.push('\n');
+            }
+
+            out.push_str("# 4. Install the procd init script and enable/start the service.\n");
+            out.push_str("SG_BIN=\"$(command -v subnetrad || echo /usr/bin/subnetrad)\"\n");
+            out.push_str("cat > /etc/init.d/subnetrad <<SUBGRID_INIT_EOF\n");
+            out.push_str(
+                "#!/bin/sh /etc/rc.common\n# Subnetra spoke service (installed by Subgrid offline bundle)\n",
+            );
+            out.push_str("START=95\nSTOP=10\nUSE_PROCD=1\n\n");
+            out.push_str("start_service() {\n\tprocd_open_instance\n");
+            out.push_str("\tprocd_set_param command $SG_BIN --config /etc/subnetra/spoke.json\n");
+            out.push_str("\tprocd_set_param respawn 3600 5 0\n");
+            out.push_str("\tprocd_set_param file /etc/subnetra/spoke.json\n");
+            out.push_str("\tprocd_set_param stdout 1\n\tprocd_set_param stderr 1\n");
+            out.push_str("\tprocd_close_instance\n}\n");
+            out.push_str("SUBGRID_INIT_EOF\n");
+            out.push_str("chmod 0755 /etc/init.d/subnetrad\n");
+            out.push_str("/etc/init.d/subnetrad enable\n");
+            out.push_str("/etc/init.d/subnetrad restart || /etc/init.d/subnetrad start\n");
+            out.push_str(&format!(
+                "echo \"Subgrid OpenWrt spoke {name} provisioned.\"\n"
+            ));
+        }
+        SpokeScriptPlatform::LinuxSystemd => {
+            if !remotes.is_empty() {
+                out.push_str(
+                    "# 2. Static routes toward remote LANs via the hub overlay gateway.\n",
+                );
+                route_lines(&mut out);
+                out.push('\n');
+            }
+            out.push_str("# 3. Install a hardened systemd unit and enable/start it.\n");
+            out.push_str("if ! command -v systemctl >/dev/null 2>&1; then\n  echo \"error: systemctl not found\" >&2\n  exit 1\nfi\n");
+            out.push_str("SG_BIN=\"$(command -v subnetrad || echo /usr/local/bin/subnetrad)\"\n");
+            out.push_str("SG_UNIT=/etc/systemd/system/subnetrad-spoke.service\n");
+            out.push_str("cat > \"$SG_UNIT\" <<SUBGRID_UNIT_EOF\n");
+            out.push_str(
+                "[Unit]\nDescription=Subnetra spoke data plane (provisioned by Subgrid)\n",
+            );
+            out.push_str("After=network-online.target\nWants=network-online.target\n\n");
+            out.push_str("[Service]\nType=simple\n");
+            out.push_str("ExecStart=${SG_BIN} --config /etc/subnetra/spoke.json\n");
+            out.push_str("Restart=on-failure\nRestartSec=5\nUMask=0077\n");
+            out.push_str(
+                "NoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\n",
+            );
+            out.push_str(
+                "ProtectKernelModules=yes\nProtectControlGroups=yes\nRestrictRealtime=yes\n",
+            );
+            out.push_str("RestrictSUIDSGID=yes\nLockPersonality=yes\nMemoryDenyWriteExecute=yes\n");
+            out.push_str("# The data plane needs CAP_NET_ADMIN to manage its tun device.\n");
+            out.push_str(
+                "CapabilityBoundingSet=CAP_NET_ADMIN\nAmbientCapabilities=CAP_NET_ADMIN\n",
+            );
+            out.push_str("DeviceAllow=/dev/net/tun rw\nReadWritePaths=/etc/subnetra\n\n");
+            out.push_str("[Install]\nWantedBy=multi-user.target\n");
+            out.push_str("SUBGRID_UNIT_EOF\n");
+            out.push_str("chmod 0644 \"$SG_UNIT\"\n");
+            out.push_str("systemctl daemon-reload\nsystemctl enable --now subnetrad-spoke\n");
+            out.push_str(&format!(
+                "echo \"Subgrid Linux systemd spoke {name} provisioned.\"\n"
+            ));
+        }
+    }
+    Ok(out)
+}

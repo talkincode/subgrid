@@ -9,6 +9,7 @@ mod http_m2;
 mod http_m3;
 mod http_m4;
 mod http_m5;
+mod http_operators;
 mod http_v02;
 mod reload;
 mod scheduler;
@@ -27,6 +28,8 @@ mod tests_m4;
 mod tests_m5;
 #[cfg(test)]
 mod tests_v02;
+#[cfg(test)]
+mod tests_wave2;
 mod tls;
 mod uds;
 mod webauthn;
@@ -66,6 +69,10 @@ Usage:
       Create a verified SQLite online backup + Ed25519-signed manifest, verify it against the
       persistent signing key, and keep at most N managed backup pairs (default 14; 0 = no pruning).
       Requires signing_key_file so scheduled backups stay verifiable against a fixed public key.
+  subgrid-server [--config PATH] --rotate-master-key (--new-master-key PATH | --generate-new-master-key PATH) [--dry-run]
+      Offline re-wrap of every envelope-encrypted link PSK from the current master.key to a
+      new 32-byte (or 64-hex) key, in one SQLite transaction with verification before commit.
+      --dry-run performs and verifies all work, then rolls back. Stop the server first.
   subgrid-server --version | --help
 ";
 
@@ -357,7 +364,15 @@ async fn run_server(cfg: AppConfig) -> Result<(), String> {
         Some(path) => HubSigningKey::load_file(path, true).map_err(|e| e.to_string())?,
         None => HubSigningKey::generate(),
     };
-    let app_state = AppState::with_keys(cfg, store, master_key, signing_key, VERSION);
+    let previous_signing_key = match cfg.server.signing_key_previous_path.as_deref() {
+        Some(path) if !path.trim().is_empty() => Some(
+            HubSigningKey::load_file(path, true)
+                .map_err(|e| format!("failed to load previous signing key {path}: {e}"))?,
+        ),
+        _ => None,
+    };
+    let mut app_state = AppState::with_keys(cfg, store, master_key, signing_key, VERSION);
+    app_state.previous_signing_key = previous_signing_key;
     let app = build_router(app_state.clone());
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let background = scheduler::spawn_background_tasks(app_state.clone(), shutdown_rx.clone());
@@ -457,6 +472,10 @@ async fn main() -> ExitCode {
     let mut boot_display: Option<String> = None;
     let mut backup_once = false;
     let mut retain: Option<usize> = None;
+    let mut rotate_master_key = false;
+    let mut new_master_key: Option<String> = None;
+    let mut generate_new_master_key: Option<String> = None;
+    let mut dry_run = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -472,6 +491,24 @@ async fn main() -> ExitCode {
             "--self-check" => self_check = true,
             "--bootstrap-admin" => bootstrap_admin = true,
             "--backup-once" => backup_once = true,
+            "--rotate-master-key" => rotate_master_key = true,
+            "--dry-run" => dry_run = true,
+            "--new-master-key" => {
+                i += 1;
+                let Some(path) = args.get(i) else {
+                    eprintln!("error: --new-master-key requires a path");
+                    return ExitCode::from(2);
+                };
+                new_master_key = Some(path.clone());
+            }
+            "--generate-new-master-key" => {
+                i += 1;
+                let Some(path) = args.get(i) else {
+                    eprintln!("error: --generate-new-master-key requires a path");
+                    return ExitCode::from(2);
+                };
+                generate_new_master_key = Some(path.clone());
+            }
             "--retain" => {
                 i += 1;
                 let Some(raw) = args.get(i) else {
@@ -546,6 +583,33 @@ async fn main() -> ExitCode {
         };
     }
 
+    if (new_master_key.is_some() || generate_new_master_key.is_some() || dry_run)
+        && !rotate_master_key
+    {
+        eprintln!(
+            "error: --new-master-key, --generate-new-master-key, and --dry-run are only valid together with --rotate-master-key"
+        );
+        return ExitCode::from(2);
+    }
+    if rotate_master_key {
+        if self_check || bootstrap_admin || backup_once {
+            eprintln!("error: --rotate-master-key cannot be combined with other commands");
+            return ExitCode::from(2);
+        }
+        return match run_rotate_master_key(
+            &cfg,
+            new_master_key.as_deref(),
+            generate_new_master_key.as_deref(),
+            dry_run,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("rotate-master-key failed: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     if self_check {
         return match run_self_check(&cfg) {
             Ok(()) => ExitCode::SUCCESS,
@@ -585,4 +649,127 @@ async fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// Loads a rotation key file, requiring 0400/0600 permissions when the file grants
+/// any access to group/others is rejected. The file must hold 32 raw bytes or 64 hex chars.
+fn load_rotation_key(path: &str) -> Result<MasterKey, String> {
+    if !Path::new(path).is_file() {
+        return Err(format!("key file {path} does not exist"));
+    }
+    MasterKey::load_file(path, true).map_err(|e| e.to_string())
+}
+
+fn write_new_master_key(path: &str) -> Result<(), String> {
+    if Path::new(path).exists() {
+        return Err(format!(
+            "refusing to overwrite existing file {path} for --generate-new-master-key"
+        ));
+    }
+    let hex = subgrid_core::crypto::generate_psk_hex();
+    #[cfg(unix)]
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| format!("failed to create {path}: {e}"))?;
+        f.write_all(hex.as_bytes())
+            .and_then(|()| f.write_all(b"\n"))
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("failed to write {path}: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, format!("{hex}\n")).map_err(|e| format!("failed to write {path}: {e}"))?;
+    Ok(())
+}
+
+fn run_rotate_master_key(
+    cfg: &AppConfig,
+    new_key_path: Option<&str>,
+    generate_path: Option<&str>,
+    dry_run: bool,
+) -> Result<(), String> {
+    cfg.validate()?;
+    let Some(current_path) = cfg.server.master_key_file.as_deref() else {
+        return Err(
+            "--rotate-master-key requires server.master_key_file (the current master key)"
+                .to_owned(),
+        );
+    };
+    let target_path = match (new_key_path, generate_path) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "pass either --new-master-key or --generate-new-master-key, not both".to_owned(),
+            );
+        }
+        (Some(p), None) => p.to_owned(),
+        (None, Some(p)) => {
+            if dry_run {
+                return Err(
+                    "--generate-new-master-key cannot be combined with --dry-run (it writes a key file)"
+                        .to_owned(),
+                );
+            }
+            write_new_master_key(p)?;
+            println!("generated new master key file {p} (mode 0600)");
+            p.to_owned()
+        }
+        (None, None) => {
+            return Err(
+                "--rotate-master-key requires --new-master-key PATH or --generate-new-master-key PATH"
+                    .to_owned(),
+            );
+        }
+    };
+    if Path::new(current_path) == Path::new(&target_path) {
+        return Err("new master key path must differ from the current master_key_file".to_owned());
+    }
+    let old_key =
+        load_rotation_key(current_path).map_err(|e| format!("current master key: {e}"))?;
+    let new_key = load_rotation_key(&target_path).map_err(|e| format!("new master key: {e}"))?;
+
+    let db_path = Path::new(&cfg.server.database);
+    if cfg.server.database == ":memory:" || !db_path.is_file() {
+        return Err(format!(
+            "database {} does not exist; refusing to create an empty database for --rotate-master-key",
+            cfg.server.database
+        ));
+    }
+    let mut store = Store::open(db_path)
+        .map_err(|e| format!("failed to open sqlite {}: {e}", cfg.server.database))?;
+    let report = store
+        .rotate_master_key(
+            &old_key,
+            &new_key,
+            dry_run,
+            "cli:rotate-master-key",
+            now_unix(),
+        )
+        .map_err(|e| format!("master key rotation failed (database unchanged): {e}"))?;
+    let mut out = serde_json::to_value(&report).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert(
+            "new_master_key".to_owned(),
+            serde_json::Value::String(target_path.clone()),
+        );
+        obj.insert(
+            "next_step".to_owned(),
+            serde_json::Value::String(if dry_run {
+                "dry run only: database unchanged".to_owned()
+            } else {
+                format!(
+                    "stop subgrid-server, point server.master_key_file at {target_path}, then restart"
+                )
+            }),
+        );
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".to_owned())
+    );
+    Ok(())
 }

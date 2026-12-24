@@ -469,6 +469,7 @@ pub fn render_overview(
     )
 }
 
+#[allow(dead_code)]
 pub fn render_operators(
     version: &str,
     locale: Locale,
@@ -650,7 +651,9 @@ pub fn render_nodes(
                     bundle_btns = if can_onboard && n.status != "suspended" {
                         format!(
                             r#"<button type="button" class="sg-btn" data-issue-bundle="{id}" data-bundle-format="routeros_rsc">.rsc</button>
-                               <button type="button" class="sg-btn" data-issue-bundle="{id}" data-bundle-format="json">.json</button>"#,
+                               <button type="button" class="sg-btn" data-issue-bundle="{id}" data-bundle-format="json">.json</button>
+                               <button type="button" class="sg-btn" data-issue-bundle="{id}" data-bundle-format="openwrt">OpenWrt</button>
+                               <button type="button" class="sg-btn" data-issue-bundle="{id}" data-bundle-format="linux-systemd">systemd</button>"#,
                             id = escape_html(&n.id)
                         )
                     } else {
@@ -1566,6 +1569,300 @@ pub fn render_audit_browser(
         locale,
         version,
         "audit",
+        Some(current),
+        Some(csrf_token),
+        &body,
+    )
+}
+
+fn fmt_ts(ts: i64) -> String {
+    crate::http_v02::format_utc_iso(ts)
+}
+
+/// v0.2 Wave 2 bilingual operator / session / Passkey management view.
+#[allow(clippy::too_many_arguments)]
+pub fn render_operators_admin(
+    version: &str,
+    locale: Locale,
+    current: &OperatorRecord,
+    csrf_token: &str,
+    current_session_id: &str,
+    my_passkeys: &[PasskeyRecord],
+    operators: &[subgrid_store::operators::OperatorAdminView],
+    sessions: &[subgrid_store::operators::SessionAdminView],
+    passkeys: &[(String, subgrid_store::operators::PasskeyAdminView)],
+) -> String {
+    let zh = locale == Locale::ZhCn;
+    let t = |en: &'static str, cn: &'static str| if zh { cn } else { en };
+    let admin = current.access_level == OperatorLevel::Admin;
+    let active_admins = operators
+        .iter()
+        .filter(|o| o.operator.enabled && o.operator.access_level == OperatorLevel::Admin)
+        .count();
+
+    // Existing self-service Passkey registration panel (register + remove own).
+    let pk_rows = if my_passkeys.is_empty() {
+        format!(
+            r#"<li><span class="sg-muted">{}</span></li>"#,
+            t("No passkeys registered yet.", "尚未注册通行密钥。")
+        )
+    } else {
+        my_passkeys
+            .iter()
+            .map(|pk| {
+                let id_b64 = crate::webauthn::encode_b64url(&pk.credential_id);
+                format!(
+                    r#"<li><div><strong>{label}</strong><small class="sg-code">{id_short}…</small></div><button type="button" class="sg-btn" data-delete-passkey="{id_b64}">{remove}</button></li>"#,
+                    label = escape_html(&pk.label),
+                    id_short = escape_html(&id_b64.chars().take(16).collect::<String>()),
+                    id_b64 = escape_html(&id_b64),
+                    remove = t("Remove", "移除"),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let operators_panel = if admin {
+        let rows = operators
+            .iter()
+            .map(|view| {
+                let op = &view.operator;
+                let last_admin = op.enabled
+                    && op.access_level == OperatorLevel::Admin
+                    && active_admins <= 1;
+                let status = if op.enabled {
+                    t("enabled", "已启用")
+                } else {
+                    t("disabled", "已禁用")
+                };
+                let badge = if op.enabled { "sg-good" } else { "sg-warn" };
+                let toggle = if last_admin {
+                    format!(
+                        r#"<span class="sg-badge sg-warn" title="{tip}">{label}</span>"#,
+                        tip = t(
+                            "The last enabled admin cannot be disabled or demoted.",
+                            "最后一个启用的管理员不能被禁用或降级。"
+                        ),
+                        label = t("last admin protected", "最后管理员受保护"),
+                    )
+                } else {
+                    format!(
+                        r#"<button type="button" class="sg-btn" data-op-status="{id}" data-op-enabled="{next}">{label}</button>"#,
+                        id = escape_html(&op.id),
+                        next = if op.enabled { "false" } else { "true" },
+                        label = if op.enabled {
+                            t("Disable", "禁用")
+                        } else {
+                            t("Enable", "启用")
+                        },
+                    )
+                };
+                let opt = |level: &str| {
+                    if op.access_level.as_str() == level {
+                        " selected"
+                    } else {
+                        ""
+                    }
+                };
+                let role_form = format!(
+                    r#"<form class="sg-inline-form" data-op-role="{id}"><select name="access_level" aria-label="{role_lbl}"{disabled}><option value="viewer"{v}>viewer</option><option value="operator"{o}>operator</option><option value="admin"{a}>admin</option></select> <input type="number" name="capabilities" min="0" max="63" value="{caps}" aria-label="{caps_lbl}"{disabled}> <button type="submit" class="sg-btn"{disabled}>{apply}</button></form>"#,
+                    id = escape_html(&op.id),
+                    role_lbl = t("Role", "角色"),
+                    caps_lbl = t("Capabilities", "能力位"),
+                    disabled = if last_admin { " disabled" } else { "" },
+                    v = opt("viewer"),
+                    o = opt("operator"),
+                    a = opt("admin"),
+                    caps = op.capabilities,
+                    apply = t("Apply role", "应用角色"),
+                );
+                format!(
+                    "<tr><td><strong>{user}</strong><br><small class=\"sg-muted\">{name}</small></td><td>{role}</td><td>{caps}</td><td><span class=\"sg-badge {badge}\">{status}</span></td><td>{pkc}</td><td>{sc}</td><td><small>{created}</small><br><small class=\"sg-muted\">{updated}</small></td><td>{toggle} {role_form}</td></tr>",
+                    user = escape_html(&op.username),
+                    name = escape_html(&op.display_name),
+                    role = op.access_level.as_str(),
+                    caps = op.capabilities,
+                    pkc = view.passkey_count,
+                    sc = view.active_session_count,
+                    created = escape_html(&fmt_ts(op.created_at)),
+                    updated = escape_html(&fmt_ts(view.updated_at)),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            r#"<section class="sg-panel">
+          <div class="sg-panel-head">
+            <h2>{title}</h2>
+            <span class="sg-muted">{review_note}</span>
+          </div>
+          <p class="sg-muted">{guard_note}</p>
+          <div class="sg-table-wrap"><table class="sg-table">
+            <thead><tr><th>{h_user}</th><th>{h_role}</th><th>{h_caps}</th><th>{h_status}</th><th>{h_pk}</th><th>{h_sess}</th><th>{h_created} / {h_updated}</th><th>{h_actions}</th></tr></thead>
+            <tbody>{rows}</tbody>
+          </table></div>
+          <form class="sg-form" data-op-create>
+            <h3>{create_title}</h3>
+            <label>{h_user} <input name="username" required minlength="3" maxlength="64" autocomplete="off"></label>
+            <label>{h_display} <input name="display_name" maxlength="128" autocomplete="off"></label>
+            <label>{h_password} <input name="password" type="password" required minlength="10" autocomplete="new-password"></label>
+            <label>{h_role} <select name="access_level"><option value="viewer">viewer</option><option value="operator" selected>operator</option><option value="admin">admin</option></select></label>
+            <label>{h_caps} <input name="capabilities" type="number" min="0" max="63" value="0"></label>
+            <button type="submit" class="sg-btn sg-btn-primary">{create_btn}</button>
+          </form>
+          <p class="sg-status" data-op-admin-status aria-live="polite"></p>
+        </section>"#,
+            title = t("Operators (Admin)", "操作员（管理员）"),
+            review_note = t(
+                "Mutations require two-step review confirmation",
+                "变更需经两步复核确认"
+            ),
+            guard_note = t(
+                "Protection: the last enabled admin cannot be disabled or demoted.",
+                "保护机制：最后一个启用的管理员不能被禁用或降级。"
+            ),
+            h_user = t("Username", "用户名"),
+            h_display = t("Display name", "显示名"),
+            h_password = t("Initial password", "初始密码"),
+            h_role = t("Role", "角色"),
+            h_caps = t("Capabilities", "能力位"),
+            h_status = t("Status", "状态"),
+            h_pk = t("Passkeys", "通行密钥"),
+            h_sess = t("Sessions", "会话"),
+            h_created = t("Created", "创建时间"),
+            h_updated = t("Updated", "更新时间"),
+            h_actions = t("Actions", "操作"),
+            create_title = t("Create operator", "新建操作员"),
+            create_btn = t("Create", "创建"),
+        )
+    } else {
+        format!(
+            r#"<section class="sg-panel"><div class="sg-panel-head"><h2>{title}</h2></div><p class="sg-muted">{note}</p></section>"#,
+            title = t("Self-service", "自助管理"),
+            note = t(
+                "You can manage your own sessions and passkeys below. Operator administration requires the admin role.",
+                "您可以在下方管理自己的会话与通行密钥。操作员管理需要管理员角色。"
+            ),
+        )
+    };
+
+    let session_rows = if sessions.is_empty() {
+        format!(
+            r#"<tr><td colspan="7" class="sg-muted">{}</td></tr>"#,
+            t("No active sessions.", "没有活动会话。")
+        )
+    } else {
+        sessions
+            .iter()
+            .map(|s| {
+                let is_current = s.session_id == current_session_id;
+                format!(
+                    "<tr><td>{user}</td><td><code>{prefix}…</code>{cur}</td><td>{method}</td><td><small>{created}</small></td><td><small>{expires}</small></td><td><button type=\"button\" class=\"sg-btn\" data-session-revoke=\"{id}\">{revoke}</button> <button type=\"button\" class=\"sg-btn\" data-session-revoke-all=\"{id}\">{revoke_all}</button></td></tr>",
+                    user = escape_html(&s.username),
+                    prefix = escape_html(&s.session_id_prefix),
+                    cur = if is_current {
+                        format!(r#" <span class="sg-badge">{}</span>"#, t("current", "当前"))
+                    } else {
+                        String::new()
+                    },
+                    method = escape_html(&s.auth_method),
+                    created = escape_html(&fmt_ts(s.created_at)),
+                    expires = escape_html(&fmt_ts(s.expires_at)),
+                    id = escape_html(&s.session_id),
+                    revoke = t("Revoke", "撤销"),
+                    revoke_all = t("Revoke all for user", "撤销该用户全部会话"),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let passkey_rows = if passkeys.is_empty() {
+        format!(
+            r#"<tr><td colspan="4" class="sg-muted">{}</td></tr>"#,
+            t("No passkeys.", "没有通行密钥。")
+        )
+    } else {
+        passkeys
+            .iter()
+            .map(|(username, pk)| {
+                format!(
+                    r#"<tr><td>{user}</td><td>{label}<br><small class="sg-code">{id_short}…</small></td><td><small>{created}</small></td><td><form class="sg-inline-form" data-pk-rename="{cred}" data-pk-operator="{op}"><input name="label" maxlength="80" value="{label}" aria-label="{rename}" required> <button type="submit" class="sg-btn">{rename}</button></form> <button type="button" class="sg-btn" data-pk-remove="{cred}" data-pk-operator="{op}">{remove}</button></td></tr>"#,
+                    user = escape_html(username),
+                    label = escape_html(&pk.label),
+                    id_short = escape_html(&pk.credential_id_b64url.chars().take(16).collect::<String>()),
+                    created = escape_html(&fmt_ts(pk.created_at)),
+                    cred = escape_html(&pk.credential_id_b64url),
+                    op = escape_html(&pk.operator_id),
+                    rename = t("Rename", "重命名"),
+                    remove = t("Remove", "移除"),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let body = format!(
+        r#"<main class="sg-main">
+      <section class="sg-panel">
+        <div class="sg-panel-head">
+          <h2>{my_pk_title}</h2>
+          <button type="button" class="sg-btn sg-btn-primary" data-register-passkey-btn>{add_pk_btn}</button>
+        </div>
+        <ul class="sg-list">{pk_rows}</ul>
+        <p class="sg-status" data-passkey-status aria-live="polite"></p>
+      </section>
+      {operators_panel}
+      <section class="sg-panel">
+        <div class="sg-panel-head"><h2>{sessions_title}</h2></div>
+        <div class="sg-table-wrap"><table class="sg-table">
+          <thead><tr><th>{h_user}</th><th>{h_sid}</th><th>{h_method}</th><th>{h_created}</th><th>{h_expires}</th><th>{h_actions}</th></tr></thead>
+          <tbody>{session_rows}</tbody>
+        </table></div>
+        <p class="sg-status" data-session-status aria-live="polite"></p>
+      </section>
+      <section class="sg-panel">
+        <div class="sg-panel-head"><h2>{passkeys_title}</h2></div>
+        <div class="sg-table-wrap"><table class="sg-table">
+          <thead><tr><th>{h_user}</th><th>{h_label}</th><th>{h_created}</th><th>{h_actions}</th></tr></thead>
+          <tbody>{passkey_rows}</tbody>
+        </table></div>
+        <p class="sg-status" data-pk-admin-status aria-live="polite"></p>
+      </section>
+    </main>"#,
+        my_pk_title = t(
+            "My Passkeys (WebAuthn ES256)",
+            "我的通行密钥（WebAuthn ES256）"
+        ),
+        add_pk_btn = t("Register Passkey", "注册 Passkey"),
+        sessions_title = if admin {
+            t("Active sessions (all operators)", "活动会话（全部操作员）")
+        } else {
+            t("My active sessions", "我的活动会话")
+        },
+        passkeys_title = if admin {
+            t("Passkeys (all operators)", "通行密钥（全部操作员）")
+        } else {
+            t(
+                "My passkeys — rename or remove",
+                "我的通行密钥 — 重命名或移除",
+            )
+        },
+        h_user = t("Operator", "操作员"),
+        h_sid = t("Session", "会话"),
+        h_method = t("Method", "认证方式"),
+        h_created = t("Created (UTC)", "创建时间（UTC）"),
+        h_expires = t("Expires (UTC)", "过期时间（UTC）"),
+        h_label = t("Label", "标签"),
+        h_actions = t("Actions", "操作"),
+    );
+
+    render_shell(
+        t("Operators & Passkeys", "操作员与通行密钥"),
+        locale,
+        version,
+        "operators",
         Some(current),
         Some(csrf_token),
         &body,

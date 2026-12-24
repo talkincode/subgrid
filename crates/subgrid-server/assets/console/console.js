@@ -583,4 +583,132 @@
       }
     });
   });
+
+  // ---- v0.2 Wave 2: operator / session / passkey administration ----
+  (function () {
+    const show = (sel, msg) => {
+      const el = document.querySelector(sel);
+      if (el) el.textContent = msg;
+    };
+    async function call(method, url, body) {
+      const headers = { "X-CSRF-Token": csrfToken() };
+      if (body !== undefined) headers["Content-Type"] = "application/json";
+      const res = await fetch(url, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      });
+      const data = await res.json().catch(() => ({}));
+      return { res, data };
+    }
+    // Stages a reviewed mutation, then confirms it (two-step review).
+    async function reviewed(url, body, statusSel) {
+      const staged = await call("POST", url, body);
+      if (!staged.res.ok || !staged.data.review_token) {
+        show(statusSel, staged.data.error || "Request failed");
+        return;
+      }
+      if (staged.data.requires_passkey_step_up && !staged.data.step_up_active) {
+        show(statusSel, "Fresh passkey step-up is required before confirming this change.");
+        return;
+      }
+      if (!window.confirm("Confirm: " + (staged.data.summary || "apply change") + "?")) return;
+      const done = await call("POST", "/api/v1/reviews/confirm", { review_token: staged.data.review_token });
+      if (done.res.ok) window.location.reload();
+      else show(statusSel, done.data.error || "Confirmation failed");
+    }
+    const createForm = document.querySelector("[data-op-create]");
+    if (createForm) {
+      createForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const fd = new FormData(createForm);
+        const username = String(fd.get("username") || "").trim();
+        reviewed(
+          "/api/v1/operators",
+          {
+            username,
+            display_name: String(fd.get("display_name") || "").trim() || username,
+            password: String(fd.get("password") || ""),
+            access_level: String(fd.get("access_level") || "operator"),
+            capabilities: Number(fd.get("capabilities") || 0),
+            must_change_password: true,
+          },
+          "[data-op-admin-status]"
+        );
+      });
+    }
+    document.querySelectorAll("[data-op-status]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.getAttribute("data-op-status");
+        reviewed(
+          "/api/v1/operators/" + encodeURIComponent(id) + "/status",
+          { enabled: btn.getAttribute("data-op-enabled") === "true" },
+          "[data-op-admin-status]"
+        );
+      });
+    });
+    document.querySelectorAll("[data-op-role]").forEach((form) => {
+      form.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const id = form.getAttribute("data-op-role");
+        const fd = new FormData(form);
+        reviewed(
+          "/api/v1/operators/" + encodeURIComponent(id) + "/role",
+          {
+            access_level: String(fd.get("access_level") || "viewer"),
+            capabilities: Number(fd.get("capabilities") || 0),
+          },
+          "[data-op-admin-status]"
+        );
+      });
+    });
+    async function revokeSession(id, all) {
+      const { res, data } = await call(
+        "POST",
+        "/api/v1/operators/sessions/" + encodeURIComponent(id) + "/revoke",
+        { all }
+      );
+      if (res.ok) window.location.reload();
+      else show("[data-session-status]", data.error || "Failed to revoke session");
+    }
+    document.querySelectorAll("[data-session-revoke]").forEach((btn) => {
+      btn.addEventListener("click", () => revokeSession(btn.getAttribute("data-session-revoke"), false));
+    });
+    document.querySelectorAll("[data-session-revoke-all]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (window.confirm("Revoke all sessions for this operator?")) {
+          revokeSession(btn.getAttribute("data-session-revoke-all"), true);
+        }
+      });
+    });
+    document.querySelectorAll("[data-pk-rename]").forEach((form) => {
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const cred = form.getAttribute("data-pk-rename");
+        const op = form.getAttribute("data-pk-operator");
+        const label = String(new FormData(form).get("label") || "").trim();
+        const { res, data } = await call(
+          "POST",
+          "/api/v1/operators/" + encodeURIComponent(op) + "/passkeys/" + encodeURIComponent(cred) + "/rename",
+          { label }
+        );
+        if (res.ok) window.location.reload();
+        else show("[data-pk-admin-status]", data.error || "Failed to rename passkey");
+      });
+    });
+    document.querySelectorAll("[data-pk-remove]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!window.confirm("Remove this passkey?")) return;
+        const cred = btn.getAttribute("data-pk-remove");
+        const op = btn.getAttribute("data-pk-operator");
+        const { res, data } = await call(
+          "DELETE",
+          "/api/v1/operators/" + encodeURIComponent(op) + "/passkeys/" + encodeURIComponent(cred)
+        );
+        if (res.ok) window.location.reload();
+        else show("[data-pk-admin-status]", data.error || "Failed to remove passkey");
+      });
+    });
+  })();
+
 })();

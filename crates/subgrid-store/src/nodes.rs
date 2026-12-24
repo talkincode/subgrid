@@ -131,11 +131,31 @@ pub struct ReloadSnapshotRecord {
     pub created_at: i64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BundleFormat {
     RouterosRsc,
     Json,
+    /// OpenWrt shell/UCI provisioning script (`subgrid-openwrt-<node>.sh`).
+    Openwrt,
+    /// Linux systemd provisioning script (`subgrid-linux-<node>.sh`).
+    LinuxSystemd,
+}
+
+impl Serialize for BundleFormat {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for BundleFormat {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "unknown bundle format {raw:?}; expected routeros_rsc, json, openwrt, or linux-systemd"
+            ))
+        })
+    }
 }
 
 impl BundleFormat {
@@ -143,6 +163,8 @@ impl BundleFormat {
         match self {
             Self::RouterosRsc => "routeros_rsc",
             Self::Json => "json",
+            Self::Openwrt => "openwrt",
+            Self::LinuxSystemd => "linux_systemd",
         }
     }
 
@@ -150,11 +172,12 @@ impl BundleFormat {
         match raw {
             "routeros_rsc" | "rsc" => Some(Self::RouterosRsc),
             "json" => Some(Self::Json),
+            "openwrt" => Some(Self::Openwrt),
+            "linux_systemd" | "linux-systemd" | "systemd" => Some(Self::LinuxSystemd),
             _ => None,
         }
     }
 }
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OfflineBundleRecord {
     pub id: String,

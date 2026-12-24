@@ -14,6 +14,10 @@ session_ttl_secs = 43200
 # master_key_file = "/etc/subgrid/master.key"
 # External Ed25519 signing key file (must be mode 0400 or 0600) for signed config sync:
 # signing_key_file = "/etc/subgrid/signing.key"
+# Optional previous signing key kept during a signing-key rollover overlap window.
+# Its public key is published (status "previous") by GET /api/v1/sync/public-key so
+# operators can audit which keys are trusted; remove it once all spokes are re-pinned.
+# signing_key_previous_path = "/etc/subgrid/signing.key.previous"
 # WebAuthn Relying Party identity (defaults to "localhost" and derived origin):
 # rp_id = "subgrid.example.com"
 # rp_origin = "https://subgrid.example.com:8443"

@@ -106,6 +106,7 @@ fn setup_m3_harness() -> TestHarness {
         store: Arc::new(Mutex::new(store)),
         master_key: MasterKey::generate(),
         signing_key: HubSigningKey::generate(),
+        previous_signing_key: None,
         version: "0.1.0-test",
         clock: Arc::new(move || clock_clone.load(Ordering::SeqCst)),
         rate_limiter: crate::security::RateLimiter::default_limiter(),

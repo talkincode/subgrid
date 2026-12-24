@@ -7,6 +7,8 @@ pub mod diagnostics;
 pub mod hygiene;
 pub mod nodes;
 pub mod onboarding;
+pub mod operators;
+pub mod rotation;
 
 use rusqlite::{Connection, Result as SqlResult, params};
 use serde::{Deserialize, Serialize};
@@ -22,7 +24,9 @@ pub const M3_ONBOARDING_SYNC_SCHEMA: &str =
     include_str!("../migrations/004_m3_onboarding_sync.sql");
 pub const M4_DIAGNOSTICS_SCHEMA: &str = include_str!("../migrations/005_m4_diagnostics.sql");
 pub const M5_CLUSTER_BACKUP_SCHEMA: &str = include_str!("../migrations/006_m5_cluster_backup.sql");
-pub const LATEST_SCHEMA_VERSION: i64 = 6;
+pub const V02_WAVE2_SCHEMA: &str =
+    include_str!("../migrations/007_v02_wave2_operators_bundles.sql");
+pub const LATEST_SCHEMA_VERSION: i64 = 7;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -248,6 +252,10 @@ impl Store {
         }
         if version == 5 {
             conn.execute_batch(M5_CLUSTER_BACKUP_SCHEMA)?;
+            version = 6;
+        }
+        if version == 6 {
+            conn.execute_batch(V02_WAVE2_SCHEMA)?;
         }
         Ok(Self { conn })
     }

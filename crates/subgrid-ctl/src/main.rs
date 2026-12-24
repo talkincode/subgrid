@@ -43,12 +43,15 @@ Usage:
         --underlay CIDR        Local host underlay subnet for conflict check (repeatable)
         --token TOKEN          Scoped Pre-Auth Token (non-interactive enrollment)
         --hub-pubkey HEX       Pinned Hub Ed25519 public key (64 hex chars)
+        --next-hub-pubkey HEX  Next Hub key to also trust during signing-key rollover
         --ca-cert PATH         Optional PEM CA certificate for TLS 1.3 verification
         --config PATH          Output path for Subnetra config.json (default: /etc/subnetra/config.json)
         --state PATH           Output path for subgrid-ctl sync state (default: alongside config.json)
         --poll-interval SECS   Override Device Flow polling interval (seconds)
   subgrid-ctl login ...        Alias for `subgrid-ctl enroll` (Device Flow)
   subgrid-ctl join ...         Alias for `subgrid-ctl enroll` (Pre-Auth Token)
+  subgrid-ctl trust-keys --state PATH [--next-hub-pubkey HEX | --clear-next | --promote-next]
+      Show or update the Hub signing keys trusted by this spoke (rollover overlap)
   subgrid-ctl sync [OPTIONS]
       Fetch and strictly verify Ed25519-signed config.json, then atomically replace local file
       Options:
@@ -56,6 +59,7 @@ Usage:
         --server URL           Override control-plane base URL
         --token SYNC_TOKEN     Override per-node Bearer sync token
         --hub-pubkey HEX       Override pinned Hub Ed25519 public key (64 hex chars)
+        --next-hub-pubkey HEX  Override the trusted next Hub key (rollover overlap)
         --config PATH          Override target Subnetra config.json path
         --ca-cert PATH         Optional PEM CA certificate for TLS 1.3 verification
   subgrid-ctl hub-agent        [M5] mTLS remote hub agent
@@ -70,6 +74,10 @@ pub struct CtlState {
     pub sync_token: String,
     pub hub_public_key: String,
     pub hub_key_id: String,
+    /// Optional next Hub Ed25519 public key trusted during a signing-key rollover
+    /// overlap window (set explicitly via --next-hub-pubkey or trust-keys).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_hub_public_key: Option<String>,
     pub config_path: String,
     #[serde(default)]
     pub ca_cert: Option<String>,
@@ -176,14 +184,46 @@ pub fn verify_and_apply_sync_envelope(
     config_path: &Path,
     now: i64,
 ) -> Result<(), String> {
-    pinned_key
-        .verify_sync_envelope(envelope, Some(now))
-        .map_err(|e| format!("signature verification rejected: {e}"))?;
+    verify_and_apply_sync_envelope_multi(
+        envelope,
+        std::slice::from_ref(pinned_key),
+        config_path,
+        now,
+    )
+    .map(|_| ())
+}
+
+/// Verifies an envelope against the pinned key first, then any explicitly trusted
+/// next key (rollover overlap). Returns the index of the key that verified it.
+pub fn verify_and_apply_sync_envelope_multi(
+    envelope: &SignedSyncEnvelope,
+    trusted_keys: &[HubVerifyingKey],
+    config_path: &Path,
+    now: i64,
+) -> Result<usize, String> {
+    let mut errors = Vec::new();
+    let mut matched = None;
+    for (idx, key) in trusted_keys.iter().enumerate() {
+        match key.verify_sync_envelope(envelope, Some(now)) {
+            Ok(()) => {
+                matched = Some(idx);
+                break;
+            }
+            Err(e) => errors.push(format!("key_id={}: {e}", key.key_id())),
+        }
+    }
+    let Some(idx) = matched else {
+        return Err(format!(
+            "signature verification rejected: {}",
+            errors.join("; ")
+        ));
+    };
 
     let mut pretty = serde_json::to_vec_pretty(&envelope.config)
         .map_err(|e| format!("failed to serialize verified config: {e}"))?;
     pretty.push(b'\n');
-    write_file_atomic_0600(config_path, &pretty)
+    write_file_atomic_0600(config_path, &pretty)?;
+    Ok(idx)
 }
 
 fn build_tls_connector(ca_cert_path: Option<&Path>) -> Result<TlsConnector, String> {
@@ -352,6 +392,7 @@ struct EnrollArgs {
     underlays: Vec<String>,
     token: Option<String>,
     hub_pubkey: Option<String>,
+    next_hub_pubkey: Option<String>,
     ca_cert: Option<PathBuf>,
     config_path: PathBuf,
     state_path: Option<PathBuf>,
@@ -408,6 +449,11 @@ fn parse_enroll_args(args: &[String]) -> Result<EnrollArgs, String> {
             "--hub-pubkey" => {
                 i += 1;
                 out.hub_pubkey = Some(args.get(i).ok_or("--hub-pubkey requires hex")?.clone());
+            }
+            "--next-hub-pubkey" => {
+                i += 1;
+                out.next_hub_pubkey =
+                    Some(args.get(i).ok_or("--next-hub-pubkey requires hex")?.clone());
             }
             "--ca-cert" => {
                 i += 1;
@@ -616,7 +662,16 @@ async fn run_enroll(args: &[String]) -> Result<(), String> {
         }
     };
 
-    verify_and_apply_sync_envelope(&signed_config, &pinned_key, &opts.config_path, now_unix())?;
+    let next_key = match opts.next_hub_pubkey.as_deref() {
+        Some(hex) => Some(
+            HubVerifyingKey::from_hex(hex)
+                .map_err(|e| format!("invalid --next-hub-pubkey: {e}"))?,
+        ),
+        None => None,
+    };
+    let mut trusted = vec![pinned_key.clone()];
+    trusted.extend(next_key.iter().cloned());
+    verify_and_apply_sync_envelope_multi(&signed_config, &trusted, &opts.config_path, now_unix())?;
 
     let ctl_state = CtlState {
         server: server.to_owned(),
@@ -625,6 +680,7 @@ async fn run_enroll(args: &[String]) -> Result<(), String> {
         sync_token,
         hub_public_key: pinned_key.to_hex(),
         hub_key_id: pinned_key.key_id(),
+        next_hub_public_key: next_key.as_ref().map(HubVerifyingKey::to_hex),
         config_path: opts.config_path.display().to_string(),
         ca_cert: opts.ca_cert.as_ref().map(|p| p.display().to_string()),
     };
@@ -649,6 +705,7 @@ async fn run_sync(args: &[String]) -> Result<(), String> {
     let mut server_override: Option<String> = None;
     let mut token_override: Option<String> = None;
     let mut pubkey_override: Option<String> = None;
+    let mut next_pubkey_override: Option<String> = None;
     let mut config_override: Option<PathBuf> = None;
     let mut ca_cert_override: Option<PathBuf> = None;
 
@@ -670,6 +727,11 @@ async fn run_sync(args: &[String]) -> Result<(), String> {
             "--hub-pubkey" => {
                 i += 1;
                 pubkey_override = Some(args.get(i).ok_or("--hub-pubkey requires hex")?.clone());
+            }
+            "--next-hub-pubkey" => {
+                i += 1;
+                next_pubkey_override =
+                    Some(args.get(i).ok_or("--next-hub-pubkey requires hex")?.clone());
             }
             "--config" => {
                 i += 1;
@@ -704,6 +766,7 @@ async fn run_sync(args: &[String]) -> Result<(), String> {
     let sync_token = token_override
         .or_else(|| loaded_state.as_ref().map(|s| s.sync_token.clone()))
         .ok_or("missing --token (or --state)")?;
+    let explicit_pubkey = pubkey_override.is_some();
     let pubkey_hex = pubkey_override
         .or_else(|| loaded_state.as_ref().map(|s| s.hub_public_key.clone()))
         .ok_or("missing --hub-pubkey (or --state) — pinned Hub Ed25519 key is required for sync")?;
@@ -737,7 +800,45 @@ async fn run_sync(args: &[String]) -> Result<(), String> {
 
     let envelope: SignedSyncEnvelope = serde_json::from_str(&resp.body)
         .map_err(|e| format!("invalid signed sync envelope JSON: {e}"))?;
-    verify_and_apply_sync_envelope(&envelope, &pinned_key, &config_path, now_unix())?;
+    let next_hex = next_pubkey_override.or_else(|| {
+        loaded_state
+            .as_ref()
+            .and_then(|s| s.next_hub_public_key.clone())
+    });
+    let next_key = match next_hex.as_deref() {
+        Some(hex) => Some(
+            HubVerifyingKey::from_hex(hex)
+                .map_err(|e| format!("invalid next hub public key: {e}"))?,
+        ),
+        None => None,
+    };
+    let mut trusted = vec![pinned_key.clone()];
+    trusted.extend(next_key.iter().cloned());
+    let matched =
+        verify_and_apply_sync_envelope_multi(&envelope, &trusted, &config_path, now_unix())?;
+
+    // Rollover completion: when the envelope verified under the trusted next key,
+    // promote it to the pinned key and remember the old key as the overlap fallback.
+    if matched == 1
+        && let (Some(path), Some(mut st), Some(next)) = (
+            state_path.as_deref(),
+            loaded_state.clone(),
+            next_key.as_ref(),
+        )
+        && !explicit_pubkey
+    {
+        st.next_hub_public_key = Some(st.hub_public_key.clone());
+        st.hub_public_key = next.to_hex();
+        st.hub_key_id = next.key_id();
+        let mut bytes = serde_json::to_vec_pretty(&st)
+            .map_err(|e| format!("failed to encode ctl state: {e}"))?;
+        bytes.push(b'\n');
+        write_file_atomic_0600(path, &bytes)?;
+        println!(
+            "Hub signing key rollover detected: promoted next key {} to pinned (previous key kept for overlap)",
+            next.key_id()
+        );
+    }
 
     println!(
         "Synced verified config for '{}' (v{}, hub rev {}, key_id={}) -> {}",
@@ -950,6 +1051,13 @@ async fn main() -> ExitCode {
                 1
             }
         },
+        Some("trust-keys") => match run_trust_keys(&args[1..]) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("subgrid-ctl trust-keys error: {err}");
+                1
+            }
+        },
         Some("hub-agent") => {
             eprintln!(
                 "subgrid-ctl: use the dedicated `subgrid-hub-agent` binary for remote Hub mTLS sync."
@@ -962,6 +1070,92 @@ async fn main() -> ExitCode {
         }
     };
     ExitCode::from(code as u8)
+}
+
+fn run_trust_keys(args: &[String]) -> Result<(), String> {
+    let mut state_path: Option<PathBuf> = None;
+    let mut next: Option<String> = None;
+    let mut clear_next = false;
+    let mut promote_next = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--state" => {
+                i += 1;
+                state_path = Some(PathBuf::from(args.get(i).ok_or("--state requires a path")?));
+            }
+            "--next-hub-pubkey" => {
+                i += 1;
+                next = Some(args.get(i).ok_or("--next-hub-pubkey requires hex")?.clone());
+            }
+            "--clear-next" => clear_next = true,
+            "--promote-next" => promote_next = true,
+            other => return Err(format!("unknown trust-keys option: {other}")),
+        }
+        i += 1;
+    }
+    let path = state_path.ok_or("--state PATH is required")?;
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read state file {}: {e}", path.display()))?;
+    let mut st: CtlState = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid state JSON {}: {e}", path.display()))?;
+    let pinned = HubVerifyingKey::from_hex(&st.hub_public_key)
+        .map_err(|e| format!("invalid pinned hub public key in state: {e}"))?;
+
+    let mutations =
+        usize::from(next.is_some()) + usize::from(clear_next) + usize::from(promote_next);
+    if mutations > 1 {
+        return Err("pass only one of --next-hub-pubkey, --clear-next, --promote-next".to_owned());
+    }
+    let mut changed = false;
+    if let Some(hex) = next {
+        let key = HubVerifyingKey::from_hex(&hex)
+            .map_err(|e| format!("invalid --next-hub-pubkey: {e}"))?;
+        if key == pinned {
+            return Err("next hub public key is identical to the pinned key".to_owned());
+        }
+        st.next_hub_public_key = Some(key.to_hex());
+        changed = true;
+    } else if clear_next {
+        st.next_hub_public_key = None;
+        changed = true;
+    } else if promote_next {
+        let Some(n) = st.next_hub_public_key.clone() else {
+            return Err("no next hub public key is configured".to_owned());
+        };
+        let key = HubVerifyingKey::from_hex(&n)
+            .map_err(|e| format!("invalid next hub public key in state: {e}"))?;
+        st.next_hub_public_key = Some(st.hub_public_key.clone());
+        st.hub_public_key = key.to_hex();
+        st.hub_key_id = key.key_id();
+        changed = true;
+    }
+    if changed {
+        let mut bytes = serde_json::to_vec_pretty(&st)
+            .map_err(|e| format!("failed to encode ctl state: {e}"))?;
+        bytes.push(b'\n');
+        write_file_atomic_0600(&path, &bytes)?;
+    }
+    let pinned = HubVerifyingKey::from_hex(&st.hub_public_key)
+        .map_err(|e| format!("invalid pinned hub public key in state: {e}"))?;
+    println!(
+        "pinned hub key : {} (key_id={})",
+        pinned.to_hex(),
+        pinned.key_id()
+    );
+    match st.next_hub_public_key.as_deref() {
+        Some(n) => {
+            let key = HubVerifyingKey::from_hex(n)
+                .map_err(|e| format!("invalid next hub public key in state: {e}"))?;
+            println!(
+                "next hub key   : {} (key_id={})",
+                key.to_hex(),
+                key.key_id()
+            );
+        }
+        None => println!("next hub key   : (none)"),
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1044,6 +1238,97 @@ mod tests {
             original_bytes
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_key_verification_accepts_pinned_or_trusted_next_key_only() {
+        let dir = std::env::temp_dir().join(format!("subgrid-ctl-rollover-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let cfg_path = dir.join("rollover-config.json");
+        let old = HubSigningKey::generate();
+        let new = HubSigningKey::generate();
+        let rogue = HubSigningKey::generate();
+        let trusted = vec![old.verifying_key(), new.verifying_key()];
+
+        let by_old = make_signed_envelope(&old, 1400);
+        assert_eq!(
+            verify_and_apply_sync_envelope_multi(&by_old, &trusted, &cfg_path, 1_700_000_050)
+                .unwrap(),
+            0
+        );
+        let by_new = make_signed_envelope(&new, 1410);
+        assert_eq!(
+            verify_and_apply_sync_envelope_multi(&by_new, &trusted, &cfg_path, 1_700_000_050)
+                .unwrap(),
+            1
+        );
+        let before = fs::read(&cfg_path).unwrap();
+        let by_rogue = make_signed_envelope(&rogue, 1420);
+        assert!(
+            verify_and_apply_sync_envelope_multi(&by_rogue, &trusted, &cfg_path, 1_700_000_050)
+                .is_err()
+        );
+        assert_eq!(fs::read(&cfg_path).unwrap(), before);
+        // Without the next key, the new signature is rejected (old clients stay pinned).
+        assert!(
+            verify_and_apply_sync_envelope(&by_new, &old.verifying_key(), &cfg_path, 1_700_000_050)
+                .is_err()
+        );
+
+        // trust-keys persists and promotes the next key in state.
+        let state_path = dir.join("rollover-state.json");
+        let st = CtlState {
+            server: "http://127.0.0.1:8443".to_owned(),
+            node_id: "node-test".to_owned(),
+            node_name: "edge-sync-test".to_owned(),
+            sync_token: "synthetic".to_owned(),
+            hub_public_key: old.public_key_hex(),
+            hub_key_id: old.key_id(),
+            next_hub_public_key: None,
+            config_path: cfg_path.display().to_string(),
+            ca_cert: None,
+        };
+        fs::write(&state_path, serde_json::to_vec(&st).unwrap()).unwrap();
+        let sp = state_path.display().to_string();
+        run_trust_keys(&[
+            "--state".into(),
+            sp.clone(),
+            "--next-hub-pubkey".into(),
+            new.public_key_hex(),
+        ])
+        .unwrap();
+        let loaded: CtlState =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(
+            loaded.next_hub_public_key.as_deref(),
+            Some(new.public_key_hex().as_str())
+        );
+        assert!(
+            run_trust_keys(&[
+                "--state".into(),
+                sp.clone(),
+                "--next-hub-pubkey".into(),
+                old.public_key_hex()
+            ])
+            .is_err()
+        );
+        run_trust_keys(&["--state".into(), sp.clone(), "--promote-next".into()]).unwrap();
+        let loaded: CtlState =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert_eq!(loaded.hub_public_key, new.public_key_hex());
+        assert_eq!(
+            loaded.next_hub_public_key.as_deref(),
+            Some(old.public_key_hex().as_str())
+        );
+        run_trust_keys(&["--state".into(), sp.clone(), "--clear-next".into()]).unwrap();
+        let loaded: CtlState =
+            serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
+        assert!(loaded.next_hub_public_key.is_none());
+        // Legacy state files without next_hub_public_key still parse.
+        let legacy = r#"{"server":"s","node_id":"n","node_name":"x","sync_token":"t","hub_public_key":"k","hub_key_id":"i","config_path":"c"}"#;
+        let parsed: CtlState = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.next_hub_public_key.is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

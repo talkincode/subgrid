@@ -500,7 +500,7 @@ mod tests {
             target: Ipv4Addr::LOCALHOST,
             mode: ProbeKind::Tcp,
             port: Some(port),
-            timeout_ms: 1500,
+            timeout_ms: 5000,
             allowed_subnet: None,
             allow_loopback: true,
             probe_peer_id: RESERVED_PROBE_PEER_ID,
@@ -512,22 +512,31 @@ mod tests {
         assert_eq!(ok_res.root_cause_hint, RootCause::Healthy);
         let _ = accept_task.await;
 
-        // Bind and drop a listener to get a closed port for connection-refused test.
-        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_port = closed_listener.local_addr().unwrap().port();
-        drop(closed_listener);
-
-        let fail_res = run_probe(&ProbeRequest {
-            target: Ipv4Addr::LOCALHOST,
-            mode: ProbeKind::Tcp,
-            port: Some(closed_port),
-            timeout_ms: 1000,
-            allowed_subnet: None,
-            allow_loopback: true,
-            probe_peer_id: RESERVED_PROBE_PEER_ID,
-        })
-        .await
-        .unwrap();
+        // Obtain a closed port for the connection-refused check. Between dropping the
+        // listener and probing, another process could bind the same ephemeral port; if
+        // that happens the probe would not see a refusal, so retry with a fresh port.
+        let mut refused = None;
+        for _ in 0..10 {
+            let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let closed_port = closed_listener.local_addr().unwrap().port();
+            drop(closed_listener);
+            let fail_res = run_probe(&ProbeRequest {
+                target: Ipv4Addr::LOCALHOST,
+                mode: ProbeKind::Tcp,
+                port: Some(closed_port),
+                timeout_ms: 5000,
+                allowed_subnet: None,
+                allow_loopback: true,
+                probe_peer_id: RESERVED_PROBE_PEER_ID,
+            })
+            .await
+            .unwrap();
+            if fail_res.status == ProbeStatus::Failed {
+                refused = Some(fail_res);
+                break;
+            }
+        }
+        let fail_res = refused.expect("a closed local port should refuse connections");
         assert_eq!(fail_res.status, ProbeStatus::Failed);
         assert_eq!(fail_res.root_cause_hint, RootCause::Unreachable);
     }

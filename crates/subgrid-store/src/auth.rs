@@ -318,8 +318,8 @@ impl Store {
         tx.execute(
             "INSERT INTO operators
                 (id, username, display_name, password_hash, access_level, capabilities,
-                 passkey_required, enabled, revision, must_change_password, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 1, ?8, ?9)",
+                 passkey_required, enabled, revision, must_change_password, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 1, ?8, ?9, ?9)",
             params![
                 id,
                 input.username,
@@ -476,7 +476,8 @@ impl Store {
                  capabilities = ?2,
                  enabled = ?3,
                  passkey_required = ?4,
-                 revision = revision + 1
+                 revision = revision + 1,
+                 updated_at = ?6
              WHERE id = ?5",
             params![
                 access_level.as_str(),
@@ -484,6 +485,7 @@ impl Store {
                 i64::from(enabled),
                 i64::from(passkey_required),
                 operator_id,
+                now,
             ],
         )?;
 
@@ -511,9 +513,15 @@ impl Store {
             "UPDATE operators
              SET password_hash = ?1,
                  must_change_password = CASE WHEN ?2 = 1 THEN 0 ELSE must_change_password END,
-                 revision = revision + 1
+                 revision = revision + 1,
+                 updated_at = ?4
              WHERE id = ?3",
-            params![password_hash, i64::from(clear_must_change), operator_id],
+            params![
+                password_hash,
+                i64::from(clear_must_change),
+                operator_id,
+                now
+            ],
         )?;
         if changed == 0 {
             return Err(StoreError::NotFound);
