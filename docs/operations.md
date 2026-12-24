@@ -208,7 +208,8 @@ the AEAD AAD), and verified to decrypt to the identical plaintext under the new 
 fail under the old key — before the single SQLite transaction commits. A successful commit
 writes a `key.master.rotate` audit event. Plaintext PSKs are never logged or written.
 
-The running server keeps the old master key in memory, so rotation is an **offline** operation:
+The running server keeps the old master key in memory, so rotation is an **offline** operation: The server holds an exclusive lock on `<database>.lock` while it runs, and rotation
+refuses to proceed while that lock is held (see section 12).
 
 ```sh
 # 1. Generate the new key (0600, refuses to overwrite) or supply your own 32-byte/64-hex key.
@@ -267,6 +268,9 @@ key is retired.
    the old key as fallback, so a Hub rollback during the overlap still works.
 5. **Retire**: once every spoke reports the new `key_id`, remove `signing_key_previous_path`,
    restart, and clear spoke fallbacks with `subgrid-ctl trust-keys --state ... --clear-next`.
+   The restart after the switch records a `key.signing.rollover_detected` audit event, and the
+   admin Key Status panel / `GET /api/v1/keys/status` shows the active and previous `key_id`
+   (see section 13).
    Note: backup manifests and cluster sync are signed with the active key; update any pinned
    backup-verification public keys (`subgrid-ctl backup-verify --public-key`) accordingly.
 
@@ -299,3 +303,78 @@ run it as root, then securely delete it — it embeds the link PSK:
 - `subgrid-linux-<node>.sh` writes `/etc/subnetra/spoke.json` (`0600`) and the hardened unit
   `/etc/systemd/system/subnetrad-spoke.service`, then runs
   `systemctl daemon-reload && systemctl enable --now subnetrad-spoke`.
+
+
+## 12. Database Lock File & Safe Offline Master-Key Rotation
+
+A running `subgrid-server` takes an exclusive advisory lock on `<database>.lock` (next to the
+SQLite file, e.g. `/var/lib/subgrid/subgrid.db.lock`) with the standard-library
+`std::fs::File::try_lock` and holds it until exit. The operating system releases the lock when the
+process exits or crashes, so a leftover lock file never blocks the next start; do not delete it
+while the server is running.
+
+- A second `subgrid-server` started on the same database exits with
+  `database lock ... is already held: another subgrid-server appears to be running`.
+- `subgrid-server --rotate-master-key` (including `--dry-run`, and before
+  `--generate-new-master-key` writes any file) tries to take the same lock. If a live server holds
+  it, rotation is refused with `refusing to rotate the master key: ... stop subgrid-server first`.
+  This prevents re-wrapping PSK envelopes underneath a server that still holds the old master key
+  in memory.
+- `:memory:` databases have no lock file.
+
+## 13. Key Status & Signing-Key Rollover Audit
+
+On startup with a persistent `server.signing_key_file`, the server compares the active signing
+`key_id` with `system_metadata['active_signing_key_id']` (schema v8). The first observation is
+stored without an event; if the stored value differs, the server writes a
+`key.signing.rollover_detected` audit event whose detail contains `previous_key_id=...` and
+`new_key_id=...`, then updates the stored value. Restarts with an unchanged key write nothing.
+Ephemeral signing keys (no `signing_key_file`) are not tracked. Review rollovers in
+`/console/audit?action_prefix=key.signing` or `GET /api/v1/audit?action_prefix=key.signing`.
+
+Admins can inspect key state:
+
+- `GET /api/v1/keys/status` (Admin session only; others get `403`, unauthenticated `401`):
+  `active_signing_key_id`, `previous_signing_key_id` (or `null`), `overlap_active`,
+  `last_seen_signing_key_id`, and the `psk_version` distribution across nodes:
+  `total_nodes`, `min_psk_version`, `max_psk_version`, `versions: [{ "version", "count" }]`.
+- The read-only bilingual **Key Status** panel at the bottom of `/console/operators` (visible to
+  admins only).
+
+## 14. Prometheus `/metrics` Access & Optional Static Bearer Token
+
+`GET /metrics` returns `403` unless one of these holds:
+
+1. the client IP is loopback (`127.0.0.1`, `::1`, or IPv4-mapped loopback);
+2. the request carries an authenticated operator session with the Diagnostics capability (admins qualify);
+3. `server.metrics_bearer_token_path` is configured and the request sends
+   `Authorization: Bearer <token>` matching that token (constant-time comparison over SHA-256 digests).
+
+```sh
+openssl rand -hex 32 | sudo tee /etc/subgrid/metrics.token >/dev/null
+sudo chown subgrid:subgrid /etc/subgrid/metrics.token
+sudo chmod 0400 /etc/subgrid/metrics.token
+# subgrid.toml:  [server]  metrics_bearer_token_path = "/etc/subgrid/metrics.token"
+```
+
+The token file must be a regular file with mode `0400` or `0600`, and the trimmed token must be at
+least 16 characters without whitespace; otherwise the server (and `--self-check`) refuses to start.
+Rotate it by replacing the file and restarting. Prefer loopback or a TLS-terminated reverse proxy,
+because bearer tokens sent over plain HTTP can be observed on the wire (non-loopback console
+listeners always use TLS 1.3).
+
+Example Prometheus scrape config:
+
+```yaml
+scrape_configs:
+  - job_name: subgrid
+    scheme: https
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/subgrid-metrics.token
+    static_configs:
+      - targets: ["subgrid.example.com:8443"]
+```
+- Both scripts accept optional environment overrides at the top: `SUBNETRAD_BIN=/path/to/subnetrad`
+  (default: `subnetrad` from `PATH`, else `/usr/bin/subnetrad` on OpenWrt or `/usr/local/bin/subnetrad`
+  on Linux) and `TUN_DEV=<name>` (default `subnetra0`), so custom layouts need no script edits.

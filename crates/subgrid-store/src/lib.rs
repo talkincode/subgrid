@@ -5,6 +5,7 @@ pub mod backup;
 pub mod cluster;
 pub mod diagnostics;
 pub mod hygiene;
+pub mod metadata;
 pub mod nodes;
 pub mod onboarding;
 pub mod operators;
@@ -26,7 +27,8 @@ pub const M4_DIAGNOSTICS_SCHEMA: &str = include_str!("../migrations/005_m4_diagn
 pub const M5_CLUSTER_BACKUP_SCHEMA: &str = include_str!("../migrations/006_m5_cluster_backup.sql");
 pub const V02_WAVE2_SCHEMA: &str =
     include_str!("../migrations/007_v02_wave2_operators_bundles.sql");
-pub const LATEST_SCHEMA_VERSION: i64 = 7;
+pub const V02_WAVE3_SCHEMA: &str = include_str!("../migrations/008_v02_wave3_key_metadata.sql");
+pub const LATEST_SCHEMA_VERSION: i64 = 8;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -256,6 +258,10 @@ impl Store {
         }
         if version == 6 {
             conn.execute_batch(V02_WAVE2_SCHEMA)?;
+            version = 7;
+        }
+        if version == 7 {
+            conn.execute_batch(V02_WAVE3_SCHEMA)?;
         }
         Ok(Self { conn })
     }

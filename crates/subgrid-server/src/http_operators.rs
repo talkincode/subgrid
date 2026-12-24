@@ -726,6 +726,12 @@ pub(crate) async fn console_operators_admin(
                 .map(|pk| (session.operator.username.clone(), pk)),
         );
     }
+    drop(store);
+    let key_status = if admin {
+        crate::http_v02::collect_key_status(&state).ok()
+    } else {
+        None
+    };
     Html(console::render_operators_admin(
         state.version,
         locale,
@@ -736,6 +742,7 @@ pub(crate) async fn console_operators_admin(
         &operators,
         &sessions,
         &passkeys,
+        key_status.as_ref(),
     ))
     .into_response()
 }

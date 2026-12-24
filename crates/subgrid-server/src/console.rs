@@ -1591,6 +1591,7 @@ pub fn render_operators_admin(
     operators: &[subgrid_store::operators::OperatorAdminView],
     sessions: &[subgrid_store::operators::SessionAdminView],
     passkeys: &[(String, subgrid_store::operators::PasskeyAdminView)],
+    key_status: Option<&crate::http_v02::KeyStatus>,
 ) -> String {
     let zh = locale == Locale::ZhCn;
     let t = |en: &'static str, cn: &'static str| if zh { cn } else { en };
@@ -1830,6 +1831,7 @@ pub fn render_operators_admin(
         </table></div>
         <p class="sg-status" data-pk-admin-status aria-live="polite"></p>
       </section>
+      {key_status_panel}
     </main>"#,
         my_pk_title = t(
             "My Passkeys (WebAuthn ES256)",
@@ -1856,6 +1858,10 @@ pub fn render_operators_admin(
         h_expires = t("Expires (UTC)", "过期时间（UTC）"),
         h_label = t("Label", "标签"),
         h_actions = t("Actions", "操作"),
+        key_status_panel = match key_status.filter(|_| admin) {
+            Some(ks) => render_key_status_panel(locale, ks),
+            None => String::new(),
+        },
     );
 
     render_shell(
@@ -1866,5 +1872,95 @@ pub fn render_operators_admin(
         Some(current),
         Some(csrf_token),
         &body,
+    )
+}
+
+/// v0.2 Wave 3 bilingual, read-only Key Status panel (admins only) shown on
+/// `/console/operators`. Uses only existing CSS classes (strict CSP, no inline styles).
+pub fn render_key_status_panel(locale: Locale, ks: &crate::http_v02::KeyStatus) -> String {
+    let zh = locale == Locale::ZhCn;
+    let t = |en: &'static str, cn: &'static str| if zh { cn } else { en };
+    let none = t("none", "无");
+    let previous = ks
+        .previous_signing_key_id
+        .as_deref()
+        .map(escape_html)
+        .unwrap_or_else(|| none.to_owned());
+    let overlap = if ks.overlap_active {
+        format!(
+            r#"<span class="sg-badge sg-warn">{}</span>"#,
+            t("overlap active", "重叠期生效中")
+        )
+    } else {
+        format!(
+            r#"<span class="sg-badge sg-good">{}</span>"#,
+            t("single active key", "仅当前密钥")
+        )
+    };
+    let last_seen = ks
+        .last_seen_signing_key_id
+        .as_deref()
+        .map(escape_html)
+        .unwrap_or_else(|| none.to_owned());
+    let version_rows = if ks.versions.is_empty() {
+        format!(
+            r#"<tr><td colspan="2"><span class="sg-muted">{}</span></td></tr>"#,
+            t("No nodes yet.", "暂无节点。")
+        )
+    } else {
+        ks.versions
+            .iter()
+            .map(|v| format!("<tr><td>{}</td><td>{}</td></tr>", v.version, v.count))
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            )
+    };
+    let range = match (ks.min_psk_version, ks.max_psk_version) {
+        (Some(lo), Some(hi)) => format!("{lo} – {hi}"),
+        _ => none.to_owned(),
+    };
+    format!(
+        r#"<section class="sg-panel" id="key-status" data-key-status>
+        <div class="sg-panel-head"><h2>{title}</h2><span class="sg-muted">{api_hint} <a href="/api/v1/keys/status" class="sg-code">GET /api/v1/keys/status</a></span></div>
+        <div class="sg-table-wrap"><table class="sg-table">
+          <tbody>
+            <tr><th scope="row">{l_active}</th><td><span class="sg-code" data-active-key-id>{active}</span></td></tr>
+            <tr><th scope="row">{l_previous}</th><td><span class="sg-code">{previous}</span> {overlap}</td></tr>
+            <tr><th scope="row">{l_last_seen}</th><td><span class="sg-code">{last_seen}</span></td></tr>
+            <tr><th scope="row">{l_total}</th><td>{total}</td></tr>
+            <tr><th scope="row">{l_range}</th><td>{range}</td></tr>
+          </tbody>
+        </table></div>
+        <div class="sg-table-wrap"><table class="sg-table">
+          <thead><tr><th>{h_version}</th><th>{h_count}</th></tr></thead>
+          <tbody>{version_rows}</tbody>
+        </table></div>
+        <p class="sg-muted">{note}</p>
+      </section>"#,
+        title = t("Key Status", "密钥状态"),
+        api_hint = t("JSON:", "JSON 接口："),
+        l_active = t("Active signing key_id", "当前签名密钥 key_id"),
+        active = escape_html(&ks.active_signing_key_id),
+        l_previous = t("Previous signing key_id", "上一签名密钥 key_id"),
+        previous = previous,
+        overlap = overlap,
+        l_last_seen = t(
+            "Last recorded signing key_id (startup)",
+            "启动时最近记录的签名密钥 key_id"
+        ),
+        last_seen = last_seen,
+        l_total = t("Nodes", "节点数"),
+        total = ks.total_nodes,
+        l_range = t("PSK envelope version range", "PSK 信封版本范围"),
+        range = range,
+        h_version = t("psk_version", "psk_version"),
+        h_count = t("Nodes", "节点数"),
+        version_rows = version_rows,
+        note = t(
+            "Read-only. Master-key rotation is offline (subgrid-server --rotate-master-key, server stopped); signing-key rollovers are audited as key.signing.rollover_detected.",
+            "只读。主密钥轮换需离线执行（先停止服务，再运行 subgrid-server --rotate-master-key）；签名密钥更替会记录为 key.signing.rollover_detected 审计事件。"
+        ),
     )
 }

@@ -932,6 +932,21 @@ pub fn render_spoke_provision_script(
     out.push_str("#\n# Run as root, then securely delete this file.\n\n");
     out.push_str("set -eu\numask 077\n\n");
     out.push_str(
+        "# Operator overrides (optional): set before running to fit custom layouts, e.g.\n\
+         #   SUBNETRAD_BIN=/opt/subnetra/bin/subnetrad TUN_DEV=sn0 sh ./this-script.sh\n\
+         # SUBNETRAD_BIN: subnetrad binary used by the service unit.\n\
+         # TUN_DEV: name of the Subnetra tun device used for routes and (OpenWrt) UCI.\n",
+    );
+    // Explicit override wins; otherwise prefer subnetrad found on PATH, then the platform default.
+    let default_bin = match platform {
+        SpokeScriptPlatform::Openwrt => "/usr/bin/subnetrad",
+        SpokeScriptPlatform::LinuxSystemd => "/usr/local/bin/subnetrad",
+    };
+    out.push_str(&format!(
+        "if [ -z \"${{SUBNETRAD_BIN:-}}\" ]; then\n  SUBNETRAD_BIN=\"$(command -v subnetrad 2>/dev/null || true)\"\nfi\nSUBNETRAD_BIN=\"${{SUBNETRAD_BIN:-{default_bin}}}\"\n"
+    ));
+    out.push_str("TUN_DEV=\"${TUN_DEV:-subnetra0}\"\n\n");
+    out.push_str(
         "if [ \"$(id -u)\" -ne 0 ]; then\n  echo \"error: must run as root\" >&2\n  exit 1\nfi\n\n",
     );
 
@@ -950,7 +965,7 @@ pub fn render_spoke_provision_script(
     let route_lines = |out: &mut String| {
         for cidr in &remotes {
             out.push_str(&format!(
-                "ip route replace {cidr} via {hub_ip} dev subnetra0 2>/dev/null || echo \"note: add route {cidr} via {hub_ip} after subnetra0 is up\" >&2\n"
+                "ip route replace {cidr} via {hub_ip} dev \"$TUN_DEV\" 2>/dev/null || echo \"note: add route {cidr} via {hub_ip} after $TUN_DEV is up\" >&2\n"
             ));
         }
     };
@@ -966,7 +981,7 @@ pub fn render_spoke_provision_script(
             out.push_str("if command -v uci >/dev/null 2>&1; then\n");
             out.push_str("  uci -q get network.subnetra >/dev/null 2>&1 || uci set network.subnetra=interface\n");
             out.push_str("  uci set network.subnetra.proto='none'\n");
-            out.push_str("  uci set network.subnetra.device='subnetra0'\n");
+            out.push_str("  uci set network.subnetra.device=\"$TUN_DEV\"\n");
             out.push_str("  uci -q delete firewall.subnetra_zone || true\n");
             out.push_str("  uci set firewall.subnetra_zone=zone\n");
             out.push_str("  uci set firewall.subnetra_zone.name='subnetra'\n");
@@ -994,7 +1009,7 @@ pub fn render_spoke_provision_script(
             }
 
             out.push_str("# 4. Install the procd init script and enable/start the service.\n");
-            out.push_str("SG_BIN=\"$(command -v subnetrad || echo /usr/bin/subnetrad)\"\n");
+            out.push_str("SG_BIN=\"$SUBNETRAD_BIN\"\n");
             out.push_str("cat > /etc/init.d/subnetrad <<SUBGRID_INIT_EOF\n");
             out.push_str(
                 "#!/bin/sh /etc/rc.common\n# Subnetra spoke service (installed by Subgrid offline bundle)\n",
@@ -1024,7 +1039,7 @@ pub fn render_spoke_provision_script(
             }
             out.push_str("# 3. Install a hardened systemd unit and enable/start it.\n");
             out.push_str("if ! command -v systemctl >/dev/null 2>&1; then\n  echo \"error: systemctl not found\" >&2\n  exit 1\nfi\n");
-            out.push_str("SG_BIN=\"$(command -v subnetrad || echo /usr/local/bin/subnetrad)\"\n");
+            out.push_str("SG_BIN=\"$SUBNETRAD_BIN\"\n");
             out.push_str("SG_UNIT=/etc/systemd/system/subnetrad-spoke.service\n");
             out.push_str("cat > \"$SG_UNIT\" <<SUBGRID_UNIT_EOF\n");
             out.push_str(

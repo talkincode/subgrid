@@ -596,8 +596,10 @@ fn render_prometheus(state: &AppState) -> Result<String, String> {
 
 /// GET /metrics
 ///
-/// Allowed for loopback clients (local Prometheus / node exporter scrapers) or for an
-/// authenticated operator holding the Diagnostics capability (admins always qualify).
+/// Allowed for loopback clients (local Prometheus / node exporter scrapers), for an
+/// authenticated operator holding the Diagnostics capability (admins always qualify), or —
+/// when `server.metrics_bearer_token_path` is configured — for a request carrying
+/// `Authorization: Bearer <token>` that matches the configured token in constant time.
 /// Unknown peer addresses are treated as non-loopback (fail closed).
 pub async fn metrics(State(state): State<AppState>, req: axum::extract::Request) -> Response {
     let headers = req.headers().clone();
@@ -611,7 +613,8 @@ pub async fn metrics(State(state): State<AppState>, req: axum::extract::Request)
         ip.is_loopback()
             || matches!(ip, std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()))
     });
-    if !loopback {
+    let bearer_ok = !loopback && metrics_bearer_matches(&state, &headers);
+    if !loopback && !bearer_ok {
         let Ok(session) = require_session(&state, &headers) else {
             return (
                 StatusCode::FORBIDDEN,
@@ -649,4 +652,94 @@ pub async fn metrics(State(state): State<AppState>, req: axum::extract::Request)
         )
             .into_response(),
     }
+}
+
+/// Constant-time comparison of the presented `Authorization: Bearer` token against the
+/// configured metrics token. Both sides are SHA-256 hashed first so the comparison time
+/// does not depend on token length. Returns false when no token is configured.
+fn metrics_bearer_matches(state: &AppState, headers: &HeaderMap) -> bool {
+    use sha2::{Digest, Sha256};
+    use subtle::ConstantTimeEq;
+    let Some(expected) = state.metrics_bearer_token.as_deref() else {
+        return false;
+    };
+    let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let Some((scheme, presented)) = value.trim().split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    let presented = presented.trim();
+    if presented.is_empty() {
+        return false;
+    }
+    let a = Sha256::digest(presented.as_bytes());
+    let b = Sha256::digest(expected.as_bytes());
+    bool::from(a.ct_eq(&b))
+}
+
+/// GET /api/v1/keys/status — Admin-only key status summary.
+///
+/// Reports the active signing `key_id`, the previous (overlap) signing `key_id` if
+/// configured, whether the rollover overlap window is active, and the distribution of
+/// stored link-PSK envelope versions (`psk_version`) across all nodes.
+pub async fn api_keys_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let session = match require_session(&state, &headers) {
+        Ok(s) => s,
+        Err(err) => return err.into_response(),
+    };
+    if let Err(err) = crate::http::require_admin(&state, &session, "keys.status") {
+        return err.into_response();
+    }
+    match collect_key_status(&state) {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"code": "keys_status_failed", "error": err})),
+        )
+            .into_response(),
+    }
+}
+
+/// Shared key status snapshot used by the API and the console panel.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct KeyStatus {
+    pub active_signing_key_id: String,
+    pub previous_signing_key_id: Option<String>,
+    pub overlap_active: bool,
+    pub last_seen_signing_key_id: Option<String>,
+    pub total_nodes: u64,
+    pub min_psk_version: Option<u32>,
+    pub max_psk_version: Option<u32>,
+    pub versions: Vec<subgrid_store::metadata::PskVersionCount>,
+}
+
+pub fn collect_key_status(state: &AppState) -> Result<KeyStatus, String> {
+    let store = state
+        .store
+        .lock()
+        .map_err(|_| "store lock poisoned".to_owned())?;
+    let dist = store
+        .psk_version_distribution()
+        .map_err(|e| e.to_string())?;
+    let last_seen = store
+        .get_metadata(subgrid_store::metadata::ACTIVE_SIGNING_KEY_ID)
+        .map_err(|e| e.to_string())?;
+    let previous = state.previous_signing_key.as_ref().map(|k| k.key_id());
+    Ok(KeyStatus {
+        active_signing_key_id: state.signing_key.key_id(),
+        overlap_active: previous.is_some(),
+        previous_signing_key_id: previous,
+        last_seen_signing_key_id: last_seen,
+        total_nodes: dist.total_nodes,
+        min_psk_version: dist.min_psk_version,
+        max_psk_version: dist.max_psk_version,
+        versions: dist.versions,
+    })
 }

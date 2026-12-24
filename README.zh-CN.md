@@ -6,7 +6,7 @@
 
 Subgrid 采用 **Rust + 零框架服务端渲染（SSR）控制台**（无 React/Vue、无 npm 构建链），沿用 [Radix](https://github.com/talkincode/radix) 的布局骨架、双主题、双语与 Passkey 安全范式。它统一纳管本机默认 Hub、远程 Hub 集群与三类 Spoke 节点（通用主机 / 网络设备 / 边缘节点），同时严守 `subnetrad` ≤512 KB 纯 Zig 数据平面红线。
 
-> **生产就绪控制平面（M0–M5 + 安全加固完成）。** 已落地：RFC 1918 权威 IPAM、Subnetra Hub/Spoke 配置编译器、MikroTik RouterOS `.rsc` 生成器、ChaCha20-Poly1305 链路 PSK 信封加密、Ed25519 同步/集群/备份签名验签、被动探活状态机与丢包增量根因分类器，以及 HA Pattern A/B `EpochGuard`（`subgrid-core`）；SQLite `STRICT` v6 表结构、分级 RBAC、Argon2id + WebAuthn ES256 Passkey、会话版本失效、两阶段审查确认、节点 CRUD（改名/改类型严格保留 IP 与加密 PSK）、`lan_groups`、重载与回滚快照、一次性离线配置包、RFC 8628 Device Flow 预留与释放、作用域 Pre-Auth Token、哈希化节点同步凭证、被动遥测快照、主动探测记录、远端 Hub 集群注册与单调 Epoch 栅栏、经校验的 SQLite 在线备份与灾备恢复，以及审计日志（`subgrid-store`）；独立隔离的只读主动 TCP/ICMP/PMTU 探针（`subgrid-probe`）；远端 Hub TLS 1.3 mTLS 同步代理（`subgrid-hub-agent`）；纯 TLS 1.3 控制台与集群 mTLS 监听、HTTP 安全响应头（CSP/HSTS/no-store）、1 MiB 请求体上限、有界未认证接口限流、备份校验路径隔离、Hub `config.json` 原子编译/`--check` 校验/替换/UDS 热重载与失败自动回滚，以及中英双语无框架 SSR 控制台（`subgrid-server`）；以及 `subgrid-ctl doctor`、`enroll`、`sync`、`backup-verify` 与 `restore`。
+> **生产就绪控制平面（M0–M5 + 安全加固完成）。** 已落地：RFC 1918 权威 IPAM、Subnetra Hub/Spoke 配置编译器、MikroTik RouterOS `.rsc` 生成器、ChaCha20-Poly1305 链路 PSK 信封加密、Ed25519 同步/集群/备份签名验签、被动探活状态机与丢包增量根因分类器，以及 HA Pattern A/B `EpochGuard`（`subgrid-core`）；SQLite `STRICT` v8 表结构、分级 RBAC、Argon2id + WebAuthn ES256 Passkey、会话版本失效、两阶段审查确认、节点 CRUD（改名/改类型严格保留 IP 与加密 PSK）、`lan_groups`、重载与回滚快照、一次性离线配置包、RFC 8628 Device Flow 预留与释放、作用域 Pre-Auth Token、哈希化节点同步凭证、被动遥测快照、主动探测记录、远端 Hub 集群注册与单调 Epoch 栅栏、经校验的 SQLite 在线备份与灾备恢复，以及审计日志（`subgrid-store`）；独立隔离的只读主动 TCP/ICMP/PMTU 探针（`subgrid-probe`）；远端 Hub TLS 1.3 mTLS 同步代理（`subgrid-hub-agent`）；纯 TLS 1.3 控制台与集群 mTLS 监听、HTTP 安全响应头（CSP/HSTS/no-store）、1 MiB 请求体上限、有界未认证接口限流、备份校验路径隔离、Hub `config.json` 原子编译/`--check` 校验/替换/UDS 热重载与失败自动回滚，以及中英双语无框架 SSR 控制台（`subgrid-server`）；以及 `subgrid-ctl doctor`、`enroll`、`sync`、`backup-verify` 与 `restore`。
 
 ## 信息架构图
 
@@ -119,7 +119,16 @@ scripts/dev-local.sh --reset    # 先清空 .dev-local/ 工作目录
 - `/console/audit` 是可筛选、可分页的中英双语审计浏览器；`GET /api/v1/audit` 支持 `action_prefix`、
   `actor`、`target_type`、`since`、`until`、`limit`（最大 500）、`offset` 与 `format=json|csv`
   （CSV 下载会对电子表格公式注入做中和）。
-- `GET /metrics` 输出 Prometheus 文本指标：仅对回环客户端，或已登录且具备诊断权限的操作员（含管理员）开放，其余一律返回 `403`。
+- `GET /metrics` 输出 Prometheus 文本指标：对回环客户端，或已登录且具备诊断权限的操作员（含管理员）开放；
+  若配置了可选的 `server.metrics_bearer_token_path`，携带匹配的 `Authorization: Bearer <token>` 的请求也可访问
+  （令牌文件须为 `0400`/`0600`，至少 16 个字符）。其余一律返回 `403`。
+- 运行中的服务会对 `<database>.lock` 持有独占建议锁；只要该锁被持有，`--rotate-master-key`（含 `--dry-run`）
+  和第二个服务实例都会被拒绝启动/执行。
+- 启动时会把当前签名密钥 `key_id` 与上次记录的值比较，发生变化时写入 `key.signing.rollover_detected` 审计事件。
+  管理员可通过 `GET /api/v1/keys/status` 或 `/console/operators` 页面底部的**密钥状态**面板查看当前/上一签名
+  `key_id`、重叠期状态以及各节点 `psk_version` 分布。
+- OpenWrt 与 Linux systemd 一次性离线包脚本支持通过环境变量 `SUBNETRAD_BIN` 与 `TUN_DEV` 覆盖默认路径/设备名。
+  CI（`.github/workflows/ci.yml`）在 Ubuntu 与 macOS 上运行 fmt、clippy（`-D warnings`）与测试。
 
 ## 生产部署与文档索引
 

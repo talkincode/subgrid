@@ -44,6 +44,8 @@ pub struct AppState {
     pub clock: ClockFn,
     pub rate_limiter: RateLimiter,
     pub background_stats: Arc<crate::scheduler::BackgroundStats>,
+    /// Optional static bearer token accepted by `GET /metrics` from non-loopback scrapers.
+    pub metrics_bearer_token: Option<Arc<String>>,
     #[cfg(test)]
     pub probe_loopback_target_for_tests: bool,
 }
@@ -87,6 +89,7 @@ impl AppState {
             clock: Arc::new(now_unix),
             rate_limiter: RateLimiter::default_limiter(),
             background_stats: Arc::new(crate::scheduler::BackgroundStats::default()),
+            metrics_bearer_token: None,
             #[cfg(test)]
             probe_loopback_target_for_tests: false,
         }
@@ -104,6 +107,7 @@ impl AppState {
             clock,
             rate_limiter: RateLimiter::default_limiter(),
             background_stats: Arc::new(crate::scheduler::BackgroundStats::default()),
+            metrics_bearer_token: None,
             #[cfg(test)]
             probe_loopback_target_for_tests: false,
         }
@@ -118,6 +122,7 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/metrics", get(crate::http_v02::metrics))
+        .route("/api/v1/keys/status", get(crate::http_v02::api_keys_status))
         .route("/", get(root_redirect))
         .route("/console/login", get(console_login))
         .route("/console", get(console_overview))

@@ -34,6 +34,10 @@ session_ttl_secs = 43200
 diagnostics_poll_interval_secs = 30
 hygiene_sweep_interval_secs = 300
 diagnostics_retention_days = 30
+# Optional static bearer token file for Prometheus scrapes of GET /metrics from
+# non-loopback clients (Authorization: Bearer <token>). Must be mode 0400 or 0600 and
+# contain at least 16 characters. Loopback clients and Diagnostics operators never need it.
+# metrics_bearer_token_path = "/etc/subgrid/metrics.token"
 
 [ipam]
 supernet = "10.70.0.0/16"

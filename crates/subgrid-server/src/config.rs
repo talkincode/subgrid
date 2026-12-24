@@ -59,6 +59,10 @@ pub struct ServerConfig {
     /// Retention window in days for diagnostics history and terminal Device Flow rows.
     #[serde(default = "default_diagnostics_retention_days")]
     pub diagnostics_retention_days: u32,
+    /// Optional static bearer token file for Prometheus `GET /metrics` scrapes from
+    /// non-loopback clients. Must be mode `0400`/`0600` and hold >= 16 characters.
+    #[serde(default)]
+    pub metrics_bearer_token_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -202,6 +206,7 @@ impl AppConfig {
                 diagnostics_poll_interval_secs: default_diagnostics_poll_interval(),
                 hygiene_sweep_interval_secs: default_hygiene_sweep_interval(),
                 diagnostics_retention_days: default_diagnostics_retention_days(),
+                metrics_bearer_token_path: None,
             },
             ipam: IpamConfig {
                 supernet: "10.70.0.0/16".to_owned(),
@@ -298,4 +303,52 @@ impl AppConfig {
         }
         Ok(())
     }
+}
+
+/// Minimum length (after trimming) of a metrics bearer token.
+pub const MIN_METRICS_BEARER_TOKEN_LEN: usize = 16;
+/// Upper bound on the token file size; anything larger is certainly not a token.
+const MAX_METRICS_BEARER_TOKEN_FILE_BYTES: u64 = 4096;
+
+/// Loads and validates the optional metrics bearer token file: regular file, mode
+/// `0400`/`0600` on Unix, and a non-empty trimmed token of at least 16 characters
+/// without interior whitespace or control characters.
+pub fn load_metrics_bearer_token(path: &str) -> Result<String, String> {
+    let p = Path::new(path);
+    let meta = fs::metadata(p)
+        .map_err(|e| format!("failed to stat server.metrics_bearer_token_path {path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "server.metrics_bearer_token_path {path} is not a regular file"
+        ));
+    }
+    if meta.len() > MAX_METRICS_BEARER_TOKEN_FILE_BYTES {
+        return Err(format!(
+            "server.metrics_bearer_token_path {path} is too large to be a bearer token"
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "metrics bearer token {path} has overly permissive mode {mode:04o}; expected 0400 or 0600"
+            ));
+        }
+    }
+    let raw = fs::read_to_string(p)
+        .map_err(|e| format!("failed to read metrics bearer token {path}: {e}"))?;
+    let token = raw.trim();
+    if token.chars().count() < MIN_METRICS_BEARER_TOKEN_LEN {
+        return Err(format!(
+            "metrics bearer token {path} must contain at least {MIN_METRICS_BEARER_TOKEN_LEN} characters"
+        ));
+    }
+    if token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "metrics bearer token {path} must not contain whitespace or control characters"
+        ));
+    }
+    Ok(token.to_owned())
 }

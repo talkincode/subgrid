@@ -28,17 +28,84 @@ fn server_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_subgrid-server"))
 }
 
+/// Sibling-crate binaries have no `CARGO_BIN_EXE_*` variable, so always ask cargo to
+/// (incrementally) build them in the same profile and target directory as this test.
+/// Cargo is a no-op when the binary is already up to date, and rebuilds it when any
+/// source changed, so a stale binary left over from an earlier checkout is never used.
 fn ensure_sibling_bin(pkg: &str, bin: &str) -> PathBuf {
-    let target_dir = server_bin().parent().expect("target dir").to_path_buf();
+    static BUILT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let server = server_bin();
+    let target_dir = server.parent().expect("target dir").to_path_buf();
     let path = target_dir.join(bin);
-    if !path.exists() {
-        let status = Command::new("cargo")
-            .args(["build", "-p", pkg, "--bin", bin])
-            .status()
-            .expect("cargo build sibling binary");
-        assert!(status.success(), "failed to build {bin}");
+    let mut built = BUILT.lock().unwrap_or_else(|e| e.into_inner());
+    if built.iter().any(|b| b == bin) {
+        return path;
     }
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let mut cmd = Command::new(cargo);
+    cmd.args(["build", "-p", pkg, "--bin", bin, "--manifest-path"])
+        .arg(&manifest);
+    // Mirror the profile of the server binary under test (target/<profile>/...).
+    let profile_dir = target_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("debug");
+    if profile_dir == "release" {
+        cmd.arg("--release");
+    }
+    if let Some(root) = target_dir.parent().filter(|p| {
+        p.file_name().and_then(|n| n.to_str()) != Some("target") || profile_dir != "debug"
+    }) {
+        // Handles CARGO_TARGET_DIR and cross-compilation target triples.
+        let base = if matches!(profile_dir, "debug" | "release") {
+            root.to_path_buf()
+        } else {
+            root.parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| root.to_path_buf())
+        };
+        cmd.arg("--target-dir").arg(base);
+    }
+    let status = cmd.status().expect("cargo build sibling binary");
+    assert!(status.success(), "failed to build {bin}");
+    assert!(
+        path.exists(),
+        "{bin} was not produced at {}",
+        path.display()
+    );
+    built.push(bin.to_owned());
     path
+}
+
+/// Kills and reaps a spawned child process on drop, so a panicking assertion can never
+/// leak `subgrid-server` or `subgrid-hub-agent` as an orphan process.
+struct ChildGuard(std::process::Child);
+
+impl ChildGuard {
+    fn kill_and_wait(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl std::ops::Deref for ChildGuard {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ChildGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+    }
 }
 
 fn make_temp_dir(label: &str) -> PathBuf {
@@ -321,12 +388,14 @@ config_path = "{hcfg}"
     )
     .unwrap();
 
-    let mut srv_child = Command::new(&srv_bin)
-        .args(["--config", cfg_toml.to_str().unwrap()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn subgrid-server");
+    let mut srv_child = ChildGuard(
+        Command::new(&srv_bin)
+            .args(["--config", cfg_toml.to_str().unwrap()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn subgrid-server"),
+    );
 
     // Wait for both TCP ports to accept connections.
     for _ in 0..40 {

@@ -11,6 +11,7 @@ mod http_m4;
 mod http_m5;
 mod http_operators;
 mod http_v02;
+mod lockfile;
 mod reload;
 mod scheduler;
 mod security;
@@ -30,6 +31,8 @@ mod tests_m5;
 mod tests_v02;
 #[cfg(test)]
 mod tests_wave2;
+#[cfg(test)]
+mod tests_wave3;
 mod tls;
 mod uds;
 mod webauthn;
@@ -72,7 +75,8 @@ Usage:
   subgrid-server [--config PATH] --rotate-master-key (--new-master-key PATH | --generate-new-master-key PATH) [--dry-run]
       Offline re-wrap of every envelope-encrypted link PSK from the current master.key to a
       new 32-byte (or 64-hex) key, in one SQLite transaction with verification before commit.
-      --dry-run performs and verifies all work, then rolls back. Stop the server first.
+      --dry-run performs and verifies all work, then rolls back. Stop the server first:
+      rotation refuses to run while <database>.lock is held by a live server.
   subgrid-server --version | --help
 ";
 
@@ -176,6 +180,14 @@ fn run_self_check(cfg: &AppConfig) -> Result<(), String> {
     }
     if let Some(sk_path) = cfg.server.signing_key_file.as_deref() {
         HubSigningKey::load_file(sk_path, true).map_err(|e| e.to_string())?;
+    }
+    if let Some(tok_path) = cfg
+        .server
+        .metrics_bearer_token_path
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+    {
+        config::load_metrics_bearer_token(tok_path)?;
     }
     if let (Some(cert), Some(key)) = (&cfg.server.tls_cert, &cfg.server.tls_key) {
         tls::load_tls13_acceptor(cert, key)?;
@@ -317,7 +329,21 @@ async fn serve_tls13(
 
 async fn run_server(cfg: AppConfig) -> Result<(), String> {
     cfg.validate()?;
-    let store = Store::open(&cfg.server.database)
+    // Hold the exclusive <database>.lock for the whole server lifetime so offline
+    // master-key rotation (and a second server instance) cannot race this process.
+    let _db_lock = lockfile::DatabaseLock::try_acquire(&cfg.server.database, "subgrid-server")
+        .map_err(|e| match e {
+            lockfile::LockError::Held(path) => format!(
+                "database lock {} is already held: another subgrid-server appears to be running on database {}; stop it first",
+                path.display(),
+                cfg.server.database
+            ),
+            other => other.to_string(),
+        })?;
+    if let Some(lock) = _db_lock.as_ref() {
+        println!("database lock acquired: {}", lock.path().display());
+    }
+    let mut store = Store::open(&cfg.server.database)
         .map_err(|e| format!("failed to open sqlite {}: {e}", cfg.server.database))?;
     let now = now_unix();
     store
@@ -364,6 +390,11 @@ async fn run_server(cfg: AppConfig) -> Result<(), String> {
         Some(path) => HubSigningKey::load_file(path, true).map_err(|e| e.to_string())?,
         None => HubSigningKey::generate(),
     };
+    let persistent_signing_key = cfg
+        .server
+        .signing_key_file
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty());
     let previous_signing_key = match cfg.server.signing_key_previous_path.as_deref() {
         Some(path) if !path.trim().is_empty() => Some(
             HubSigningKey::load_file(path, true)
@@ -371,8 +402,32 @@ async fn run_server(cfg: AppConfig) -> Result<(), String> {
         ),
         _ => None,
     };
+    let metrics_bearer_token = match cfg.server.metrics_bearer_token_path.as_deref() {
+        Some(path) if !path.trim().is_empty() => Some(std::sync::Arc::new(
+            config::load_metrics_bearer_token(path)?,
+        )),
+        _ => None,
+    };
+    // Signing-key rollover audit: remember the last active key_id across restarts.
+    // Ephemeral (unconfigured) signing keys change on every start and are not tracked.
+    if persistent_signing_key {
+        match store.observe_active_signing_key(&signing_key.key_id(), now_unix()) {
+            Ok(subgrid_store::metadata::SigningKeyObservation::FirstSeen) => {
+                println!("active signing key_id {} recorded", signing_key.key_id());
+            }
+            Ok(subgrid_store::metadata::SigningKeyObservation::Unchanged) => {}
+            Ok(subgrid_store::metadata::SigningKeyObservation::RolledOver { previous_key_id }) => {
+                println!(
+                    "signing key rollover detected: {previous_key_id} -> {} (audit event key.signing.rollover_detected)",
+                    signing_key.key_id()
+                );
+            }
+            Err(err) => eprintln!("warning: signing key rollover check failed: {err}"),
+        }
+    }
     let mut app_state = AppState::with_keys(cfg, store, master_key, signing_key, VERSION);
     app_state.previous_signing_key = previous_signing_key;
+    app_state.metrics_bearer_token = metrics_bearer_token;
     let app = build_router(app_state.clone());
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let background = scheduler::spawn_background_tasks(app_state.clone(), shutdown_rx.clone());
@@ -694,6 +749,23 @@ fn run_rotate_master_key(
     dry_run: bool,
 ) -> Result<(), String> {
     cfg.validate()?;
+    let db_path = Path::new(&cfg.server.database);
+    if cfg.server.database == ":memory:" || !db_path.is_file() {
+        return Err(format!(
+            "database {} does not exist; refusing to create an empty database for --rotate-master-key",
+            cfg.server.database
+        ));
+    }
+    // Refuse to rotate underneath a live server: it keeps the old master key in memory and
+    // would keep writing envelopes under it. Checked before any key file is generated.
+    let _db_lock = lockfile::DatabaseLock::try_acquire(&cfg.server.database, "rotate-master-key")
+        .map_err(|e| match e {
+            lockfile::LockError::Held(path) => format!(
+                "refusing to rotate the master key: {} is held by a running subgrid-server; stop subgrid-server first (systemctl stop subgrid-server), then retry",
+                path.display()
+            ),
+            other => other.to_string(),
+        })?;
     let Some(current_path) = cfg.server.master_key_file.as_deref() else {
         return Err(
             "--rotate-master-key requires server.master_key_file (the current master key)"
@@ -732,13 +804,6 @@ fn run_rotate_master_key(
         load_rotation_key(current_path).map_err(|e| format!("current master key: {e}"))?;
     let new_key = load_rotation_key(&target_path).map_err(|e| format!("new master key: {e}"))?;
 
-    let db_path = Path::new(&cfg.server.database);
-    if cfg.server.database == ":memory:" || !db_path.is_file() {
-        return Err(format!(
-            "database {} does not exist; refusing to create an empty database for --rotate-master-key",
-            cfg.server.database
-        ));
-    }
     let mut store = Store::open(db_path)
         .map_err(|e| format!("failed to open sqlite {}: {e}", cfg.server.database))?;
     let report = store
