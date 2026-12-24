@@ -174,9 +174,17 @@ pub async fn api_diagnostics_poll(
     Ok(Json(report).into_response())
 }
 
+fn default_probe_kind() -> String {
+    "icmp".to_owned()
+}
+
 #[derive(Deserialize)]
 pub struct RunProbeBody {
+    /// Probe mode: icmp (default when omitted or empty), tcp, or pmtu.
+    /// Accepts the aliases kind and probe_type.
+    #[serde(default = "default_probe_kind", alias = "kind", alias = "probe_type")]
     pub mode: String,
+    /// TCP port; only used (and required) for TCP probes.
     pub port: Option<u16>,
     pub timeout_ms: Option<u64>,
 }
@@ -196,7 +204,12 @@ pub async fn api_diagnostics_node_probe(
         "diagnostics.probe",
     )?;
 
-    let mode = ProbeKind::parse(body.mode.trim()).ok_or_else(|| {
+    let mode_raw = if body.mode.trim().is_empty() {
+        "icmp"
+    } else {
+        body.mode.trim()
+    };
+    let mode = ProbeKind::parse(mode_raw).ok_or_else(|| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
             "invalid_probe_mode",
@@ -299,6 +312,11 @@ pub async fn console_diagnostics(
             &session.csrf_token,
             q.alert.as_deref(),
         ),
+        q.tab.as_deref().or(if q.alert.is_some() {
+            Some("alerts")
+        } else {
+            None
+        }),
     ))
     .into_response()
 }

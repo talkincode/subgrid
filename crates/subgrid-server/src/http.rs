@@ -744,6 +744,7 @@ async fn console_asset(AxumPath(path): AxumPath<String>) -> Response {
 #[derive(Deserialize)]
 pub(crate) struct LangQuery {
     pub(crate) lang: Option<String>,
+    pub(crate) tab: Option<String>,
 }
 
 async fn console_login(State(state): State<AppState>, Query(q): Query<LangQuery>) -> Html<String> {
@@ -1027,14 +1028,85 @@ async fn api_change_password(
 // WebAuthn Passkey Registration, Login & Step-Up
 // ---------------------------------------------------------------------------
 
+#[derive(Deserialize, Default)]
+struct PasskeyRegisterStartReq {
+    #[serde(default)]
+    current_password: String,
+}
+
+/// POST /api/v1/auth/passkey/register/start.
+///
+/// Registering a passkey adds a new login credential, so the signed-in operator must
+/// re-enter the current password. A missing/empty password is rejected with 400 and a
+/// wrong password with 401 (invalid_current_password); both are audited as
+/// auth.passkey.register_denied and no WebAuthn challenge is issued.
 async fn api_passkey_register_start(
     State(state): State<AppState>,
     headers: HeaderMap,
+    body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
     let session = require_session(&state, &headers)?;
     verify_csrf(&state, &session, &headers)?;
     let now = state.now();
-    let store = state.store.lock().expect("store lock");
+    let req: PasskeyRegisterStartReq = if body.iter().all(u8::is_ascii_whitespace) {
+        PasskeyRegisterStartReq::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|_| {
+            ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_json",
+                "request body must be JSON with current_password",
+            )
+        })?
+    };
+    let deny = |store: &Store, reason: &str| {
+        let _ = store.record_audit(
+            &session.operator.id,
+            "auth.passkey.register_denied",
+            "operator",
+            &session.operator.id,
+            "denied",
+            reason,
+            now,
+        );
+    };
+    if req.current_password.is_empty() {
+        let store = state.store.lock().map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "store lock poisoned",
+            )
+        })?;
+        deny(&store, "invalid_current_password: current password missing");
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_current_password",
+            "current password is required to register a passkey",
+        ));
+    }
+    let store = state.store.lock().map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_error",
+            "store lock poisoned",
+        )
+    })?;
+    let verified = store
+        .operator_password_hash(&session.operator.id)
+        .map(|hash| subgrid_store::auth::verify_password(&req.current_password, &hash))
+        .unwrap_or(false);
+    if !verified {
+        deny(
+            &store,
+            "invalid_current_password: current password mismatch",
+        );
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_current_password",
+            "current password is incorrect",
+        ));
+    }
     let chg = store
         .create_auth_challenge(
             ChallengePurpose::PasskeyRegister,

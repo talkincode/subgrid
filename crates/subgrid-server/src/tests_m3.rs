@@ -666,7 +666,7 @@ async fn m3_preauth_token_and_signed_sync_e2e_with_roles_and_disabled_node() {
     let (st, _, en_html) = send_req(
         &h.app,
         Method::GET,
-        "/console/onboarding?lang=en",
+        "/console/onboarding?lang=en&tab=tokens",
         Some(&onb_cookie),
         None,
         None,
@@ -674,9 +674,19 @@ async fn m3_preauth_token_and_signed_sync_e2e_with_roles_and_disabled_node() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(en_html.contains("Device Flow Requests (RFC 8628)"));
     assert!(en_html.contains("data-create-enrtok-form"));
-    assert!(en_html.contains(&pinned_vk.to_hex()));
+    let (_, _, df_html) = send_req(
+        &h.app,
+        Method::GET,
+        "/console/onboarding?lang=en",
+        Some(&onb_cookie),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(df_html.contains("Device Flow Requests (RFC 8628)"));
+    assert!(df_html.contains(&pinned_vk.to_hex()));
 
     let (st, _, zh_viewer_html) = send_req(
         &h.app,

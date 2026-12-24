@@ -35,6 +35,7 @@ use subgrid_store::{OperatorCapability, StoreError};
 #[derive(Deserialize)]
 pub struct ConsoleLangQuery {
     pub lang: Option<String>,
+    pub tab: Option<String>,
 }
 
 pub async fn console_nodes(
@@ -61,6 +62,7 @@ pub async fn console_nodes(
         &session.csrf_token,
         &nodes,
         &groups,
+        q.tab.as_deref(),
     ))
     .into_response()
 }

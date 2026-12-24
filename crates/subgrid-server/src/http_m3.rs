@@ -734,6 +734,7 @@ pub(crate) async fn console_onboarding(
         &state.signing_key.key_id(),
         &state.signing_key.public_key_hex(),
         state.version,
+        query.tab.as_deref(),
     ))
     .into_response()
 }

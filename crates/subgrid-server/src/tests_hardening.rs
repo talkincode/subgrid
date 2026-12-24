@@ -190,7 +190,7 @@ async fn backup_verify_rejects_traversal_outside_paths_and_escaping_symlinks() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/console/cluster")
+                .uri("/console/cluster?tab=backups")
                 .header(header::COOKIE, format!("subgrid_session={cookie}"))
                 .body(Body::empty())
                 .unwrap(),

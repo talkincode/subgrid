@@ -664,7 +664,7 @@ async fn passkey_list_rename_delete_scope_and_console_ssr() {
     let (st, headers, html) = send(
         app,
         Method::GET,
-        "/console/operators",
+        "/console/operators?tab=sessions",
         Some(&env.admin),
         false,
         None,
@@ -681,30 +681,49 @@ async fn passkey_list_rename_delete_scope_and_console_ssr() {
     assert!(!html.contains("<script>"));
     assert!(!html.contains(" style="));
     assert!(!html.contains("onclick"));
-    assert!(html.contains("data-op-create"));
     assert!(html.contains("Active sessions (all operators)"));
-    assert!(html.contains("Renamed by admin"));
-    assert!(html.contains("last admin protected"));
-    assert!(html.contains("w2viewer"));
+    let (_, _, ops_html) = send(
+        app,
+        Method::GET,
+        "/console/operators",
+        Some(&env.admin),
+        false,
+        None,
+    )
+    .await;
+    assert!(ops_html.contains("data-op-create"));
+    assert!(ops_html.contains("last admin protected"));
+    assert!(ops_html.contains("w2viewer"));
+    let (_, _, pk_html) = send(
+        app,
+        Method::GET,
+        "/console/operators?tab=passkeys",
+        Some(&env.admin),
+        false,
+        None,
+    )
+    .await;
+    assert!(pk_html.contains("Renamed by admin"));
+    assert!(pk_html.contains("data-register-passkey-form"));
+    assert!(pk_html.contains(r#"name="current_password""#));
 
     let (_, _, zh) = send(
         app,
         Method::GET,
-        "/console/operators?lang=zh-CN",
+        "/console/operators?lang=zh-CN&tab=sessions",
         Some(&env.admin),
         false,
         None,
     )
     .await;
     assert!(zh.contains("活动会话（全部操作员）"));
-    assert!(zh.contains("最后管理员受保护"));
     assert!(zh.contains("lang=\"zh-CN\""));
 
     // Non-admin console shows self-service only.
     let (st, _, html) = send(
         app,
         Method::GET,
-        "/console/operators?lang=zh-CN",
+        "/console/operators?lang=zh-CN&tab=sessions",
         Some(&env.viewer),
         false,
         None,

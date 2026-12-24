@@ -204,8 +204,14 @@ async fn keys_status_api_shape_rbac_and_overlap() {
 async fn console_operators_key_status_panel_is_admin_only_bilingual_and_csp_clean() {
     let env = setup(None);
     let active = env.state.signing_key.key_id();
-    let (st, headers, html) =
-        get(&env.app, "/console/operators", Some(&env.admin), None, None).await;
+    let (st, headers, html) = get(
+        &env.app,
+        "/console/operators?tab=keys",
+        Some(&env.admin),
+        None,
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let csp = headers["content-security-policy"].to_str().unwrap();
     assert!(!csp.contains("unsafe-inline"), "{csp}");
@@ -219,7 +225,7 @@ async fn console_operators_key_status_panel_is_admin_only_bilingual_and_csp_clea
 
     let (_, _, zh) = get(
         &env.app,
-        "/console/operators?lang=zh-CN",
+        "/console/operators?lang=zh-CN&tab=keys",
         Some(&env.admin),
         None,
         None,

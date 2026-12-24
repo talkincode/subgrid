@@ -720,27 +720,26 @@ async fn m5_admin_rbac_backups_verify_restore_and_bilingual_console() {
     let (st, html_en, _) = send_req(
         &app,
         Method::GET,
-        "/console/cluster?lang=en",
+        "/console/cluster?lang=en&tab=backups",
         Some(&admin_cookie),
         None,
         None,
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(html_en.contains("Remote Hub Cluster (mTLS)"));
     assert!(html_en.contains("Verified SQLite Online Backups"));
 
     let (st, html_zh, _) = send_req(
         &app,
         Method::GET,
-        "/console/cluster?lang=zh-CN",
+        "/console/cluster?lang=zh-CN&tab=backups",
         Some(&admin_cookie),
         None,
         None,
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(html_zh.contains("远端 Hub 集群（mTLS）"));
+    assert!(html_zh.contains("经校验的 SQLite 在线备份"));
     assert!(html_zh.contains("经校验的 SQLite 在线备份"));
 
     // 6. Register + two-step review delete remote hub

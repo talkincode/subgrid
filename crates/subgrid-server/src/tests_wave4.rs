@@ -453,7 +453,7 @@ async fn diagnostics_console_embeds_csp_safe_svg_topology_bilingual() {
     let (st, headers, html) = send(
         &h.app,
         Method::GET,
-        "/console/diagnostics",
+        "/console/diagnostics?tab=topology",
         Some(&diag),
         None,
         None,
@@ -474,14 +474,23 @@ async fn diagnostics_console_embeds_csp_safe_svg_topology_bilingual() {
     assert!(svg.contains("spoke-a"));
     assert!(svg.contains("1 LAN: 192.168.50.0/24"));
     assert!(html.contains("Live Network Topology"));
-    assert!(html.contains("data-alert-status=\"not_configured\""));
-    assert!(!html.contains("data-alert-test-form"));
-    assert!(start < html.find("Peer Liveness").unwrap());
+    let (_, _, alerts_html) = send(
+        &h.app,
+        Method::GET,
+        "/console/diagnostics?tab=alerts",
+        Some(&diag),
+        None,
+        None,
+    )
+    .await;
+    assert!(alerts_html.contains("data-alert-status=\"not_configured\""));
+    assert!(!alerts_html.contains("data-alert-test-form"));
+    assert!(!alerts_html.contains("<svg class=\"sg-topology\""));
 
     let (_, _, zh) = send(
         &h.app,
         Method::GET,
-        "/console/diagnostics?lang=zh-CN",
+        "/console/diagnostics?lang=zh-CN&tab=topology",
         Some(&diag),
         None,
         None,
@@ -489,7 +498,16 @@ async fn diagnostics_console_embeds_csp_safe_svg_topology_bilingual() {
     .await;
     assert!(zh.contains("实时网络拓扑"));
     assert!(zh.contains("图例"));
-    assert!(zh.contains("未配置"));
+    let (_, _, zh_alerts) = send(
+        &h.app,
+        Method::GET,
+        "/console/diagnostics?lang=zh-CN&tab=alerts",
+        Some(&diag),
+        None,
+        None,
+    )
+    .await;
+    assert!(zh_alerts.contains("未配置"));
 
     let (st, _, topo) = send(
         &h.app,
@@ -525,7 +543,7 @@ async fn diagnostics_console_empty_topology_state() {
     let (_, _, html) = send(
         &h.app,
         Method::GET,
-        "/console/diagnostics",
+        "/console/diagnostics?tab=topology",
         Some(&diag),
         None,
         None,
@@ -548,7 +566,7 @@ async fn test_alert_is_hmac_signed_and_audited() {
     let (_, _, html) = send(
         &h.app,
         Method::GET,
-        "/console/diagnostics",
+        "/console/diagnostics?tab=alerts",
         Some(&diag),
         None,
         None,

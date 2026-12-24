@@ -342,7 +342,7 @@ async fn e2e_passkey_registration_login_step_up_and_two_step_review() {
         "/api/v1/auth/passkey/register/start",
         Some(&a_cookie),
         Some(&a_csrf),
-        None,
+        Some(json!({ "current_password": "synthetic-admin-pass-1" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -744,4 +744,96 @@ async fn e2e_tls13_console_listener_serves_https_and_rejects_non_loopback_plaint
 
     let _ = server_task.await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn passkey_registration_requires_current_password_and_audits_denial() {
+    let (state, _clock) = test_state();
+    let store = state.store.clone();
+    let app = build_router(state);
+    let (cookie, csrf) = login_password(&app, "admin", "synthetic-admin-pass-1").await;
+
+    // Missing body -> 400, no challenge.
+    let (st, _, body) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/auth/passkey/register/start",
+        Some(&cookie),
+        Some(&csrf),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["code"], "invalid_current_password");
+    assert!(v.get("challenge").is_none());
+
+    // Empty password -> 400.
+    let (st, _, body) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/auth/passkey/register/start",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({ "current_password": "" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+    // Wrong password -> 401.
+    let (st, _, body) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/auth/passkey/register/start",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({ "current_password": "wrong-password-xyz" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["code"], "invalid_current_password");
+    assert!(v.get("challenge").is_none());
+
+    let denied = {
+        let st = store.lock().unwrap();
+        st.list_audit_events(200, None)
+            .unwrap()
+            .into_iter()
+            .filter(|e| {
+                e.action == "auth.passkey.register_denied"
+                    && e.detail.contains("invalid_current_password")
+            })
+            .count()
+    };
+    assert_eq!(denied, 3);
+
+    // Correct password -> challenge issued.
+    let (st, _, body) = send_req(
+        &app,
+        Method::POST,
+        "/api/v1/auth/passkey/register/start",
+        Some(&cookie),
+        Some(&csrf),
+        Some(json!({ "current_password": "synthetic-admin-pass-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(v["challenge"].is_string());
+
+    // Console passkey tab shows the current password field.
+    let (_, _, html) = send_req(
+        &app,
+        Method::GET,
+        "/console/operators?tab=passkeys&lang=zh-CN",
+        Some(&cookie),
+        None,
+        None,
+    )
+    .await;
+    assert!(html.contains("data-register-passkey-form"));
+    assert!(html.contains(r#"name="current_password""#));
+    assert!(html.contains(r#"autocomplete="current-password""#));
+    assert!(html.contains("当前密码"));
 }

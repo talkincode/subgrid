@@ -678,3 +678,64 @@ async fn m4_rbac_csrf_and_bilingual_diagnostics_console() {
     assert!(html_zh.contains("被动探活与丢包根因诊断"));
     assert!(html_zh.contains("spoke-alpha"));
 }
+
+#[tokio::test]
+async fn active_probe_defaults_to_icmp_and_console_probe_tab_selects_icmp() {
+    let h = setup_m4_harness().await;
+    let (cookie, csrf) = login(&h.app, "diag_op", "synthetic-diag-pass-1").await;
+
+    for payload in [
+        json!({}),
+        json!({ "kind": "icmp" }),
+        json!({ "probe_type": "" }),
+    ] {
+        let (st, raw) = send_req(
+            &h.app,
+            Method::POST,
+            &format!("/api/v1/diagnostics/nodes/{}/probe", h.node_id),
+            Some(&cookie),
+            Some(&csrf),
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{payload} -> {raw}");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["probe_run"]["probe_kind"], "icmp", "{raw}");
+    }
+
+    let (st, html) = send_req(
+        &h.app,
+        Method::GET,
+        "/console/diagnostics?tab=probe",
+        Some(&cookie),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(html.contains(r#"<option value="icmp" selected>ICMP</option>"#));
+    let icmp = html.find(r#"<option value="icmp" selected>"#).unwrap();
+    let tcp = html.find(r#"<option value="tcp">TCP</option>"#).unwrap();
+    let pmtu = html.find(r#"<option value="pmtu">PMTU</option>"#).unwrap();
+    assert!(icmp < tcp && tcp < pmtu);
+    assert!(html.contains("TCP port (optional)"));
+    assert!(html.contains(r#"class="sg-tabs""#));
+}
+
+#[tokio::test]
+async fn console_tabs_are_ssr_and_non_admin_operator_tabs_fall_back() {
+    let h = setup_m4_harness().await;
+    let (cookie, _) = login(&h.app, "diag_op", "synthetic-diag-pass-1").await;
+    let (st, html) = send_req(
+        &h.app,
+        Method::GET,
+        "/console/diagnostics?tab=bogus",
+        Some(&cookie),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(html.contains(r#"tab=liveness" aria-current="page""#));
+    assert!(!html.contains("<svg class=\"sg-topology\""));
+}

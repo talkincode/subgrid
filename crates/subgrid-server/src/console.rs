@@ -459,6 +459,75 @@ fn normalize_body(body: &str) -> String {
     trimmed.to_owned()
 }
 
+/// One entry of a horizontal page tab bar (pure SSR links, zero JS).
+pub(crate) struct TabItem<'a> {
+    pub key: &'a str,
+    pub label: &'a str,
+    pub count: Option<usize>,
+}
+
+/// Resolve the requested tab against the allowed list, falling back to the first
+/// (default) tab for unknown, empty or unauthorized values.
+pub(crate) fn resolve_tab<'a>(requested: Option<&str>, allowed: &[&'a str]) -> &'a str {
+    let req = requested.map(str::trim).unwrap_or("");
+    allowed
+        .iter()
+        .copied()
+        .find(|k| *k == req)
+        .unwrap_or_else(|| allowed.first().copied().unwrap_or(""))
+}
+
+/// Radix-style horizontal tab bar rendered as plain links (?tab=...), zero JS.
+pub(crate) fn render_tabs(
+    base: &str,
+    locale: Locale,
+    active: &str,
+    items: &[TabItem<'_>],
+    aria: &str,
+) -> String {
+    let lang = locale.html_lang();
+    let mut out = format!(
+        r#"<nav class="sg-tabs" aria-label="{}">"#,
+        escape_html(aria)
+    );
+    for item in items {
+        let current = if item.key == active {
+            r#" aria-current="page""#
+        } else {
+            ""
+        };
+        let count = item
+            .count
+            .map(|c| format!(r#"<span class="sg-tab-count">{c}</span>"#))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            r#"<a class="sg-tab" href="{base}?lang={lang}&amp;tab={key}"{current}>{label}{count}</a>"#,
+            key = escape_html(item.key),
+            label = escape_html(item.label),
+        ));
+    }
+    out.push_str("</nav>");
+    out
+}
+
+/// Make the no-JS language switcher keep extra query parameters (e.g. the active tab
+/// or audit filters). With JS enabled, console.js rebuilds the links from the URL.
+pub(crate) fn keep_query_in_lang_links(html: String, extra: &[(&str, &str)]) -> String {
+    let suffix: String = extra
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| format!("&amp;{}={}", escape_html(k), escape_html(v)))
+        .collect();
+    if suffix.is_empty() {
+        return html;
+    }
+    html.replace(r#"href="?lang=en""#, &format!(r#"href="?lang=en{suffix}""#))
+        .replace(
+            r#"href="?lang=zh-CN""#,
+            &format!(r#"href="?lang=zh-CN{suffix}""#),
+        )
+}
+
 /// Standard page header row: title, one-line muted subtitle, optional actions.
 pub(crate) fn page_head(title: &str, subtitle: &str, actions: &str) -> String {
     let sub = if subtitle.is_empty() {
@@ -853,6 +922,7 @@ pub fn render_forbidden(version: &str, locale: Locale, current: &OperatorRecord)
     render_shell(title, locale, version, "", Some(current), None, &body)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_nodes(
     cfg: &AppConfig,
     version: &str,
@@ -861,6 +931,7 @@ pub fn render_nodes(
     csrf_token: &str,
     nodes: &[NodeRecord],
     groups: &[LanGroupRecord],
+    tab: Option<&str>,
 ) -> String {
     let (title, nodes_title, add_node_title, groups_title, add_group_title, btn_add, btn_group) =
         match locale {
@@ -1063,9 +1134,53 @@ pub fn render_nodes(
     let suspended = nodes.iter().filter(|n| n.status == "suspended").count();
     let exported: usize = nodes.iter().map(|n| n.exports.len()).sum();
 
-    let body = format!(
-        r#"{pagehead}
-      <section class="sg-kpi-grid sg-kpi-3">
+    let tab = resolve_tab(tab, &["nodes", "lan-groups"]);
+    let tabs = render_tabs(
+        "/console/nodes",
+        locale,
+        tab,
+        &[
+            TabItem {
+                key: "nodes",
+                label: tt("Nodes", "节点"),
+                count: Some(nodes.len()),
+            },
+            TabItem {
+                key: "lan-groups",
+                label: tt("LAN Groups", "局域网互通组"),
+                count: Some(groups.len()),
+            },
+        ],
+        tt("Nodes sections", "节点页面分区"),
+    );
+    let panel = if tab == "lan-groups" {
+        format!(
+            r#"<section class="sg-kpi-grid sg-kpi-3">
+        <article class="sg-kpi"><div class="sg-kpi-label">{groups_title}</div><div class="sg-kpi-value">{group_count}</div><div class="sg-kpi-meta">Symmetric routed_hub ACL</div></article>
+        <article class="sg-kpi"><div class="sg-kpi-label">{k_nodes}</div><div class="sg-kpi-value">{node_count}</div><div class="sg-kpi-meta">{k_suspended}: {suspended}</div></article>
+      </section>
+      {create_group_panel}
+      <section class="sg-panel">
+          <div class="sg-panel-head">
+            <h2>{groups_title}</h2>
+            <span class="sg-muted">{group_count} groups</span>
+          </div>
+          <div class="sg-table-wrap"><table class="sg-table">
+            <thead><tr><th>{h_group}</th><th>{h_members}</th><th class="sg-th-actions">{h_actions}</th></tr></thead>
+            <tbody>{group_rows}</tbody>
+          </table></div>
+      </section>"#,
+            k_nodes = tt("Managed nodes", "受管节点"),
+            k_suspended = tt("Suspended", "已暂停"),
+            h_actions = tt("Actions", "操作"),
+            h_group = tt("Group", "互通组"),
+            h_members = tt("Members", "成员"),
+            node_count = nodes.len(),
+            group_count = groups.len()
+        )
+    } else {
+        format!(
+            r#"      <section class="sg-kpi-grid sg-kpi-3">
         <article class="sg-kpi"><div class="sg-kpi-label">{k_nodes}</div><div class="sg-kpi-value">{node_count}</div><div class="sg-kpi-meta">{k_suspended}: {suspended}</div></article>
         <article class="sg-kpi"><div class="sg-kpi-label">{groups_title}</div><div class="sg-kpi-value">{group_count}</div><div class="sg-kpi-meta">Symmetric routed_hub ACL</div></article>
         <article class="sg-kpi"><div class="sg-kpi-label">{k_exports}</div><div class="sg-kpi-value">{exported}</div><div class="sg-kpi-meta">{subnet}</div></article>
@@ -1081,18 +1196,28 @@ pub fn render_nodes(
             <tbody>{node_rows}</tbody>
           </table></div>
           <p class="sg-status" data-bundle-status aria-live="polite"></p>
-      </section>
-      {create_group_panel}
-      <section class="sg-panel">
-          <div class="sg-panel-head">
-            <h2>{groups_title}</h2>
-            <span class="sg-muted">{group_count} groups</span>
-          </div>
-          <div class="sg-table-wrap"><table class="sg-table">
-            <thead><tr><th>{h_group}</th><th>{h_members}</th><th class="sg-th-actions">{h_actions}</th></tr></thead>
-            <tbody>{group_rows}</tbody>
-          </table></div>
       </section>"#,
+            k_nodes = tt("Managed nodes", "受管节点"),
+            k_suspended = tt("Suspended", "已暂停"),
+            k_exports = tt("Exported LAN CIDRs", "导出局域网网段"),
+            subnet = escape_html(&cfg.ipam.default_hub_subnet),
+            h_node = tt("Node", "节点"),
+            h_type = tt("Type", "类型"),
+            h_ip = tt("Overlay IP", "Overlay IP"),
+            h_exports = tt("Exported LANs", "导出局域网"),
+            h_status = tt("Status", "状态"),
+            h_actions = tt("Actions", "操作"),
+            node_count = nodes.len(),
+            group_count = groups.len()
+        )
+    };
+
+    let body = format!(
+        r#"{pagehead}
+{tabs}
+      {panel}"#,
+        tabs = tabs,
+        panel = panel,
         pagehead = page_head(
             title,
             tt(
@@ -1100,31 +1225,20 @@ pub fn render_nodes(
                 "创建分支节点、签发一次性离线配置包，并将局域网编组实现对称互通。"
             ),
             "",
-        ),
-        k_nodes = tt("Managed nodes", "受管节点"),
-        k_suspended = tt("Suspended", "已暂停"),
-        k_exports = tt("Exported LAN CIDRs", "导出局域网网段"),
-        subnet = escape_html(&cfg.ipam.default_hub_subnet),
-        h_node = tt("Node", "节点"),
-        h_type = tt("Type", "类型"),
-        h_ip = tt("Overlay IP", "Overlay IP"),
-        h_exports = tt("Exported LANs", "导出局域网"),
-        h_status = tt("Status", "状态"),
-        h_actions = tt("Actions", "操作"),
-        h_group = tt("Group", "互通组"),
-        h_members = tt("Members", "成员"),
-        node_count = nodes.len(),
-        group_count = groups.len(),
+        )
     );
 
-    render_shell(
-        title,
-        locale,
-        version,
-        "nodes",
-        Some(current),
-        Some(csrf_token),
-        &body,
+    keep_query_in_lang_links(
+        render_shell(
+            title,
+            locale,
+            version,
+            "nodes",
+            Some(current),
+            Some(csrf_token),
+            &body,
+        ),
+        &[("tab", tab)],
     )
 }
 
@@ -1317,6 +1431,7 @@ pub fn render_onboarding(
     signing_key_id: &str,
     signing_public_key: &str,
     version: &str,
+    tab: Option<&str>,
 ) -> String {
     let can_onboard = operator.access().allows(OperatorCapability::Onboarding);
     let (
@@ -1501,9 +1616,86 @@ pub fn render_onboarding(
         .iter()
         .filter(|t| t.revoked_at.is_none() && t.used_count < t.max_uses)
         .count();
-    let body = format!(
-        r#"{pagehead}
-        <section class="sg-kpi-grid sg-kpi-3">
+    let pagehead = page_head(
+        title,
+        tt(
+            "Approve RFC 8628 device requests, issue scoped pre-auth tokens and pin the Hub signing key.",
+            "审批 RFC 8628 设备接入请求、签发作用域预授权令牌，并核对 Hub 签名公钥。",
+        ),
+        "",
+    );
+    let k_pending = tt("Pending requests", "待审批请求");
+    let k_requests = tt("Total requests", "请求总数");
+    let req_total = requests.len();
+    let k_active_tokens = tt("Active pre-auth tokens", "有效预授权令牌");
+    let k_tokens = tt("Issued", "已签发");
+    let tok_total = tokens.len();
+    let k_key = tt("Signing key ID", "签名密钥 ID");
+    let key_short = escape_html(signing_key_id);
+    let h_code = tt("Code", "代码");
+    let h_node = tt("Node", "节点");
+    let h_type = tt("Type", "类型");
+    let h_ip = tt("Reserved IP", "预留 IP");
+    let h_underlay = tt("Underlay", "底层网段");
+    let h_state = tt("State", "状态");
+    let h_actions = tt("Actions", "操作");
+    let h_scope = tt("Scope", "作用域");
+    let h_group = tt("LAN group", "局域网组");
+    let h_uses = tt("Uses", "使用次数");
+    let h_desc = tt("Description", "描述");
+    let h_status = tt("Status", "状态");
+    let l_pub = tt("Public key (Ed25519)", "公钥（Ed25519）");
+    let key_id = escape_html(signing_key_id);
+    let pub_key = escape_html(signing_public_key);
+    let tab = resolve_tab(tab, &["device-flow", "tokens"]);
+    let tabs = render_tabs(
+        "/console/onboarding",
+        locale,
+        tab,
+        &[
+            TabItem {
+                key: "device-flow",
+                label: tt("Device Flow", "Device Flow 接入"),
+                count: Some(pending),
+            },
+            TabItem {
+                key: "tokens",
+                label: tt("Pre-Auth Tokens", "预授权令牌"),
+                count: Some(active_tokens),
+            },
+        ],
+        tt("Onboarding sections", "接入页面分区"),
+    );
+    let panel = if tab == "tokens" {
+        format!(
+            r#"        <section class="sg-kpi-grid sg-kpi-3">
+            <article class="sg-kpi"><div class="sg-kpi-label">{k_pending}</div><div class="sg-kpi-value">{pending}</div><div class="sg-kpi-meta">{k_requests}: {req_total}</div></article>
+            <article class="sg-kpi"><div class="sg-kpi-label">{k_active_tokens}</div><div class="sg-kpi-value">{active_tokens}</div><div class="sg-kpi-meta">{k_tokens}: {tok_total}</div></article>
+            <article class="sg-kpi"><div class="sg-kpi-label">{k_key}</div><div class="sg-kpi-value sg-kpi-code">{key_short}</div><div class="sg-kpi-meta">Ed25519</div></article>
+        </section>
+        {create_tok_form}
+        <section class="sg-card">
+            <h2>{tok_heading}</h2>
+            <div class="sg-table-wrap"><table class="sg-table">
+                <thead>
+                    <tr>
+                        <th>ID</th>
+                        <th>{h_scope}</th>
+                        <th>{h_group}</th>
+                        <th class="sg-num">{h_uses}</th>
+                        <th>{h_desc}</th>
+                        <th>{h_status}</th>
+                        <th class="sg-th-actions">{h_actions}</th>
+                    </tr>
+                </thead>
+                <tbody>{tok_rows}</tbody>
+            </table></div>
+        </section>
+"#,
+        )
+    } else {
+        format!(
+            r#"        <section class="sg-kpi-grid sg-kpi-3">
             <article class="sg-kpi"><div class="sg-kpi-label">{k_pending}</div><div class="sg-kpi-value">{pending}</div><div class="sg-kpi-meta">{k_requests}: {req_total}</div></article>
             <article class="sg-kpi"><div class="sg-kpi-label">{k_active_tokens}</div><div class="sg-kpi-value">{active_tokens}</div><div class="sg-kpi-meta">{k_tokens}: {tok_total}</div></article>
             <article class="sg-kpi"><div class="sg-kpi-label">{k_key}</div><div class="sg-kpi-value sg-kpi-code">{key_short}</div><div class="sg-kpi-meta">Ed25519</div></article>
@@ -1526,72 +1718,33 @@ pub fn render_onboarding(
                 <tbody>{df_rows}</tbody>
             </table></div>
         </section>
-        {create_tok_form}
-        <section class="sg-card">
-            <h2>{tok_heading}</h2>
-            <div class="sg-table-wrap"><table class="sg-table">
-                <thead>
-                    <tr>
-                        <th>ID</th>
-                        <th>{h_scope}</th>
-                        <th>{h_group}</th>
-                        <th class="sg-num">{h_uses}</th>
-                        <th>{h_desc}</th>
-                        <th>{h_status}</th>
-                        <th class="sg-th-actions">{h_actions}</th>
-                    </tr>
-                </thead>
-                <tbody>{tok_rows}</tbody>
-            </table></div>
-        </section>
         <section class="sg-card">
             <h2>{key_heading}</h2>
             <dl class="sg-facts">
               <dt>Key ID</dt><dd><code>{key_id}</code></dd>
               <dt>{l_pub}</dt><dd><code>{pub_key}</code></dd>
             </dl>
-        </section>"#,
-        pagehead = page_head(
-            title,
-            tt(
-                "Approve RFC 8628 device requests, issue scoped pre-auth tokens and pin the Hub signing key.",
-                "审批 RFC 8628 设备接入请求、签发作用域预授权令牌，并核对 Hub 签名公钥。"
-            ),
-            "",
-        ),
-        k_pending = tt("Pending requests", "待审批请求"),
-        k_requests = tt("Total requests", "请求总数"),
-        req_total = requests.len(),
-        k_active_tokens = tt("Active pre-auth tokens", "有效预授权令牌"),
-        k_tokens = tt("Issued", "已签发"),
-        tok_total = tokens.len(),
-        k_key = tt("Signing key ID", "签名密钥 ID"),
-        key_short = escape_html(signing_key_id),
-        h_code = tt("Code", "代码"),
-        h_node = tt("Node", "节点"),
-        h_type = tt("Type", "类型"),
-        h_ip = tt("Reserved IP", "预留 IP"),
-        h_underlay = tt("Underlay", "底层网段"),
-        h_state = tt("State", "状态"),
-        h_actions = tt("Actions", "操作"),
-        h_scope = tt("Scope", "作用域"),
-        h_group = tt("LAN group", "局域网组"),
-        h_uses = tt("Uses", "使用次数"),
-        h_desc = tt("Description", "描述"),
-        h_status = tt("Status", "状态"),
-        l_pub = tt("Public key (Ed25519)", "公钥（Ed25519）"),
-        key_id = escape_html(signing_key_id),
-        pub_key = escape_html(signing_public_key),
-    );
+        </section>
+"#,
+        )
+    };
 
-    render_shell(
-        title,
-        locale,
-        version,
-        "onboarding",
-        Some(operator),
-        Some(csrf_token),
-        &body,
+    let body = format!(
+        r#"{pagehead}
+{tabs}
+{panel}"#
+    );
+    keep_query_in_lang_links(
+        render_shell(
+            title,
+            locale,
+            version,
+            "onboarding",
+            Some(operator),
+            Some(csrf_token),
+            &body,
+        ),
+        &[("tab", tab)],
     )
 }
 
@@ -1607,6 +1760,7 @@ pub fn render_diagnostics_page(
     version: &str,
     topology_svg: &str,
     alerts_panel: &str,
+    tab: Option<&str>,
 ) -> String {
     let (
         title,
@@ -1652,7 +1806,81 @@ pub fn render_diagnostics_page(
         ),
     };
 
+    let zh_probe = locale == Locale::ZhCn;
+    let probe_mode_lbl = if zh_probe {
+        "探测模式"
+    } else {
+        "Probe mode"
+    };
+    let port_lbl = if zh_probe {
+        "TCP 端口（可选，仅 TCP 探测使用）"
+    } else {
+        "TCP port (optional, only used by TCP probes)"
+    };
+    let port_ph = if zh_probe {
+        "TCP 端口（可选）"
+    } else {
+        "TCP port (optional)"
+    };
+
     let peer_rows = if items.is_empty() {
+        format!(r#"<tr><td colspan="6" class="sg-muted">{empty_peers}</td></tr>"#)
+    } else {
+        items
+            .iter()
+            .map(|item| {
+                let (age_str, traffic_str, drops_str, explanation) =
+                    if let Some(snap) = &item.latest_snapshot {
+                        let age = snap
+                            .last_handshake_secs
+                            .map(|s| format!("{s}s"))
+                            .unwrap_or_else(|| "—".to_owned());
+                        let traffic = format!(
+                            "+{} rx / +{} tx",
+                            snap.drop_deltas.rx_packets_delta, snap.drop_deltas.tx_packets_delta
+                        );
+                        let drops = format!(
+                            "total +{} (auth {}, mtu {}, route {}, nat {})",
+                            snap.drop_deltas.total_drops_delta(),
+                            snap.drop_deltas.auth_drops_delta + snap.drop_deltas.replay_drops_delta,
+                            snap.drop_deltas.mtu_drops_delta,
+                            snap.drop_deltas.route_drops_delta,
+                            snap.drop_deltas.nat_keepalive_drops_delta,
+                        );
+                        (age, traffic, drops, snap.explanation.clone())
+                    } else {
+                        (
+                            "—".to_owned(),
+                            "—".to_owned(),
+                            "—".to_owned(),
+                            "Awaiting first passive UDS poll.".to_owned(),
+                        )
+                    };
+
+                format!(
+                    r#"<tr>
+                        <td><strong>{}</strong><small class="sg-cell-sub"><code>{}</code></small></td>
+                        <td>{}</td>
+                        <td><code>{}</code></td>
+                        <td class="sg-num">{}</td>
+                        <td><code>{}</code><small class="sg-cell-sub">{}</small></td>
+                        <td class="sg-explain">{}</td>
+                    </tr>"#,
+                    escape_html(&item.node.name),
+                    escape_html(&item.node.overlay_ip),
+                    state_badge(item.liveness_state.as_str()),
+                    escape_html(item.root_cause.as_str()),
+                    escape_html(&age_str),
+                    escape_html(&traffic_str),
+                    escape_html(&drops_str),
+                    escape_html(&explanation),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let probe_peer_rows = if items.is_empty() {
         format!(r#"<tr><td colspan="7" class="sg-muted">{empty_peers}</td></tr>"#)
     } else {
         items
@@ -1696,12 +1924,12 @@ pub fn render_diagnostics_page(
                         <td class="sg-explain">{}</td>
                         <td class="sg-cell-actions">
                             <form class="sg-form-inline sg-probe-form" data-probe-form="{}">
-                                <select name="mode" class="sg-input" aria-label="Probe mode">
+                                <select name="mode" class="sg-input" aria-label="{probe_mode_lbl}" data-probe-mode>
+                                    <option value="icmp" selected>ICMP</option>
                                     <option value="tcp">TCP</option>
                                     <option value="pmtu">PMTU</option>
-                                    <option value="icmp">ICMP</option>
                                 </select>
-                                <input name="port" type="number" min="1" max="65535" value="443" class="sg-input sg-input-sm" placeholder="Port" aria-label="Port">
+                                <input name="port" type="number" min="1" max="65535" class="sg-input sg-input-sm" placeholder="{port_ph}" aria-label="{port_lbl}" title="{port_lbl}">
                                 <button type="submit" class="sg-btn sg-btn-sm">{run_probe_lbl}</button>
                             </form>
                         </td>
@@ -1760,26 +1988,70 @@ pub fn render_diagnostics_page(
         Locale::En => ("Live Network Topology", "Open topology page"),
         Locale::ZhCn => ("实时网络拓扑", "打开拓扑页面"),
     };
-    let lang = locale.html_lang();
     let zh = locale == Locale::ZhCn;
     let tt = |en: &'static str, cn: &'static str| if zh { cn } else { en };
     let poll_action =
         format!(r#"<button type="button" class="sg-btn" data-diag-poll-btn>{poll_btn}</button>"#);
-    let body = format!(
-        r#"{pagehead}
-        <section class="sg-grid" aria-label="{summary_heading}">
-            <div class="sg-stat sg-stat-online"><span class="sg-stat-label">{lbl_online}</span><strong>{c_online}</strong></div>
-            <div class="sg-stat sg-stat-degraded"><span class="sg-stat-label">{lbl_degraded}</span><strong>{c_degraded}</strong></div>
-            <div class="sg-stat sg-stat-offline"><span class="sg-stat-label">{lbl_offline}</span><strong>{c_offline}</strong></div>
-            <div class="sg-stat"><span class="sg-stat-label">{lbl_unknown}</span><strong>{c_unknown}</strong></div>
-        </section>
-        <section class="sg-card sg-topology-card">
-            <h2>{topo_heading} <a class="sg-muted sg-topo-pagelink" href="/console/topology?lang={lang}">{topo_link} →</a></h2>
-            {topology_svg}
-        </section>
-        <section class="sg-card">
+    let pagehead = page_head(
+        title,
+        tt(
+            "Passive liveness from the Hub UDS, drop-counter root causes, isolated active probes and webhook alerts.",
+            "基于 Hub UDS 的被动探活、丢包计数根因分类、隔离主动探测与 Webhook 告警。",
+        ),
+        &poll_action,
+    );
+    let hub = escape_html(hub_id);
+    let h_node = tt("Node / Overlay IP", "节点 / Overlay IP");
+    let h_live = tt("Liveness", "在线状态");
+    let h_cause = tt("Root cause", "根因");
+    let h_seen = tt("Last seen", "最近可见");
+    let h_traffic = tt("Traffic &amp; drop deltas", "流量与丢包增量");
+    let h_explain = tt("Explanation", "说明");
+    let h_probe = tt("Active probe", "主动探测");
+    let h_nodeid = tt("Node ID", "节点 ID");
+    let h_target = tt("Target IP", "目标 IP");
+    let h_mode = tt("Mode", "模式");
+    let h_status = tt("Status", "状态");
+    let h_hint = tt("Hint", "提示");
+    let h_detail = tt("Detail", "详情");
+    let c_online = counts.online;
+    let c_degraded = counts.degraded;
+    let c_offline = counts.offline;
+    let c_unknown = counts.unknown;
+    let tab = resolve_tab(tab, &["liveness", "topology", "probe", "alerts"]);
+    let lang = locale.html_lang();
+    let tabs = render_tabs(
+        "/console/diagnostics",
+        locale,
+        tab,
+        &[
+            TabItem {
+                key: "liveness",
+                label: tt("Peer Liveness", "对等体探活"),
+                count: Some(items.len()),
+            },
+            TabItem {
+                key: "topology",
+                label: tt("Topology", "网络拓扑"),
+                count: None,
+            },
+            TabItem {
+                key: "probe",
+                label: tt("Active Probe", "主动探测"),
+                count: Some(recent_probes.len()),
+            },
+            TabItem {
+                key: "alerts",
+                label: tt("Webhook Alerts", "Webhook 告警"),
+                count: None,
+            },
+        ],
+        tt("Diagnostics sections", "诊断页面分区"),
+    );
+    let probe_peers = format!(
+        r#"<section class="sg-card">
             <h2>{peers_heading}</h2>
-            <p class="sg-muted sg-card-sub">{summary_heading} · Hub <code>{hub}</code> <span class="sg-status" data-diag-status aria-live="polite"></span></p>
+            <p class="sg-muted sg-card-sub">{probe_hint} · Hub <code>{hub}</code> <span class="sg-status" data-diag-status aria-live="polite"></span></p>
             <div class="sg-table-wrap"><table class="sg-table">
                 <thead>
                     <tr>
@@ -1789,13 +2061,27 @@ pub fn render_diagnostics_page(
                         <th class="sg-num">{h_seen}</th>
                         <th>{h_traffic}</th>
                         <th>{h_explain}</th>
-                        <th>{h_probe}</th>
+                        <th class="sg-th-actions">{h_probe}</th>
                     </tr>
                 </thead>
-                <tbody>{peer_rows}</tbody>
+                <tbody>{probe_peer_rows}</tbody>
             </table></div>
+        </section>"#,
+        probe_hint = tt(
+            "Default probe mode is ICMP; the TCP port is optional and only used by TCP probes.",
+            "默认探测模式为 ICMP；TCP 端口为可选，仅 TCP 探测使用。",
+        ),
+    );
+    let panel = match tab {
+        "topology" => format!(
+            r#"        <section class="sg-card sg-topology-card">
+            <h2>{topo_heading} <a class="sg-muted sg-topo-pagelink" href="/console/topology?lang={lang}">{topo_link} →</a></h2>
+            {topology_svg}
         </section>
-        {alerts_panel}
+"#,
+        ),
+        "probe" => format!(
+            r#"{probe_peers}
         <section class="sg-card">
             <h2>{probes_heading}</h2>
             <div class="sg-table-wrap"><table class="sg-table">
@@ -1812,43 +2098,56 @@ pub fn render_diagnostics_page(
                 </thead>
                 <tbody>{probe_rows}</tbody>
             </table></div>
-        </section>"#,
-        pagehead = page_head(
-            title,
-            tt(
-                "Passive liveness from the Hub UDS, drop-counter root causes, isolated active probes and webhook alerts.",
-                "基于 Hub UDS 的被动探活、丢包计数根因分类、隔离主动探测与 Webhook 告警。"
-            ),
-            &poll_action,
+        </section>"#
         ),
-        hub = escape_html(hub_id),
-        h_node = tt("Node / Overlay IP", "节点 / Overlay IP"),
-        h_live = tt("Liveness", "在线状态"),
-        h_cause = tt("Root cause", "根因"),
-        h_seen = tt("Last seen", "最近可见"),
-        h_traffic = tt("Traffic &amp; drop deltas", "流量与丢包增量"),
-        h_explain = tt("Explanation", "说明"),
-        h_probe = tt("Active probe", "主动探测"),
-        h_nodeid = tt("Node ID", "节点 ID"),
-        h_target = tt("Target IP", "目标 IP"),
-        h_mode = tt("Mode", "模式"),
-        h_status = tt("Status", "状态"),
-        h_hint = tt("Hint", "提示"),
-        h_detail = tt("Detail", "详情"),
-        c_online = counts.online,
-        c_degraded = counts.degraded,
-        c_offline = counts.offline,
-        c_unknown = counts.unknown,
-    );
+        "alerts" => format!(
+            r#"        {alerts_panel}
+"#,
+        ),
+        _ => format!(
+            r#"        <section class="sg-grid" aria-label="{summary_heading}">
+            <div class="sg-stat sg-stat-online"><span class="sg-stat-label">{lbl_online}</span><strong>{c_online}</strong></div>
+            <div class="sg-stat sg-stat-degraded"><span class="sg-stat-label">{lbl_degraded}</span><strong>{c_degraded}</strong></div>
+            <div class="sg-stat sg-stat-offline"><span class="sg-stat-label">{lbl_offline}</span><strong>{c_offline}</strong></div>
+            <div class="sg-stat"><span class="sg-stat-label">{lbl_unknown}</span><strong>{c_unknown}</strong></div>
+        </section>
+        <section class="sg-card">
+            <h2>{peers_heading}</h2>
+            <p class="sg-muted sg-card-sub">{summary_heading} · Hub <code>{hub}</code> <span class="sg-status" data-diag-status aria-live="polite"></span></p>
+            <div class="sg-table-wrap"><table class="sg-table">
+                <thead>
+                    <tr>
+                        <th>{h_node}</th>
+                        <th>{h_live}</th>
+                        <th>{h_cause}</th>
+                        <th class="sg-num">{h_seen}</th>
+                        <th>{h_traffic}</th>
+                        <th>{h_explain}</th>
+                    </tr>
+                </thead>
+                <tbody>{peer_rows}</tbody>
+            </table></div>
+        </section>
+"#,
+        ),
+    };
 
-    render_shell(
-        title,
-        locale,
-        version,
-        "diagnostics",
-        Some(operator),
-        Some(csrf_token),
-        &body,
+    let body = format!(
+        r#"{pagehead}
+{tabs}
+{panel}"#
+    );
+    keep_query_in_lang_links(
+        render_shell(
+            title,
+            locale,
+            version,
+            "diagnostics",
+            Some(operator),
+            Some(csrf_token),
+            &body,
+        ),
+        &[("tab", tab)],
     )
 }
 
@@ -2035,6 +2334,7 @@ pub fn render_operators_admin(
     sessions: &[subgrid_store::operators::SessionAdminView],
     passkeys: &[(String, subgrid_store::operators::PasskeyAdminView)],
     key_status: Option<&crate::http_v02::KeyStatus>,
+    tab: Option<&str>,
 ) -> String {
     let zh = locale == Locale::ZhCn;
     let t = |en: &'static str, cn: &'static str| if zh { cn } else { en };
@@ -2253,18 +2553,113 @@ pub fn render_operators_admin(
             .join("\n")
     };
 
-    let body = format!(
-        r#"{pagehead}
-      {operators_panel}
-      <section class="sg-panel">
+    let my_pk_title = t(
+        "My Passkeys (WebAuthn ES256)",
+        "我的通行密钥（WebAuthn ES256）",
+    );
+    let add_pk_btn = t("Register Passkey", "注册 Passkey");
+    let sessions_title = if admin {
+        t("Active sessions (all operators)", "活动会话（全部操作员）")
+    } else {
+        t("My active sessions", "我的活动会话")
+    };
+    let passkeys_title = if admin {
+        t("Passkeys (all operators)", "通行密钥（全部操作员）")
+    } else {
+        t(
+            "My passkeys — rename or remove",
+            "我的通行密钥 — 重命名或移除",
+        )
+    };
+    let h_user = t("Operator", "操作员");
+    let h_sid = t("Session", "会话");
+    let h_method = t("Method", "认证方式");
+    let h_created = t("Created (UTC)", "创建时间（UTC）");
+    let h_expires = t("Expires (UTC)", "过期时间（UTC）");
+    let h_label = t("Label", "标签");
+    let h_actions = t("Actions", "操作");
+    let pagehead = page_head(
+        t("Operators &amp; Passkeys", "操作员与通行密钥"),
+        t(
+            "Manage console operators, active sessions, WebAuthn passkeys and review key status.",
+            "管理控制台操作员、活动会话、WebAuthn 通行密钥，并查看密钥状态。",
+        ),
+        "",
+    );
+    let key_status_panel = match key_status.filter(|_| admin) {
+        Some(ks) => render_key_status_panel(locale, ks),
+        None => String::new(),
+    };
+    let allowed: &[&str] = if admin {
+        &["operators", "passkeys", "sessions", "keys"]
+    } else {
+        &["passkeys", "sessions"]
+    };
+    let tab = resolve_tab(tab, allowed);
+    let mut tab_items = Vec::new();
+    if admin {
+        tab_items.push(TabItem {
+            key: "operators",
+            label: t("Operators", "操作员"),
+            count: Some(operators.len()),
+        });
+    }
+    tab_items.push(TabItem {
+        key: "passkeys",
+        label: t("Passkeys", "通行密钥"),
+        count: Some(passkeys.len()),
+    });
+    tab_items.push(TabItem {
+        key: "sessions",
+        label: t("Sessions", "会话"),
+        count: Some(sessions.len()),
+    });
+    if admin {
+        tab_items.push(TabItem {
+            key: "keys",
+            label: t("Key Status", "密钥状态"),
+            count: None,
+        });
+    }
+    let tabs = render_tabs(
+        "/console/operators",
+        locale,
+        tab,
+        &tab_items,
+        t("Operators sections", "操作员页面分区"),
+    );
+    let pk_label_lbl = t("Passkey label", "通行密钥标签");
+    let pk_label_ph = t("e.g. Security Key", "例如：安全密钥");
+    let cur_pw_lbl = t("Current Password", "当前密码");
+    let pw_hint = t(
+        "Registering a passkey requires your current password.",
+        "注册通行密钥需要验证您的当前密码。",
+    );
+    let my_panel = format!(
+        r#"      <section class="sg-panel">
         <div class="sg-panel-head">
           <h2>{my_pk_title}</h2>
-          <button type="button" class="sg-btn sg-btn-primary" data-register-passkey-btn>{add_pk_btn}</button>
         </div>
+        <form class="sg-form sg-passkey-register" data-register-passkey-form>
+          <div class="sg-form-grid">
+            <label>{pk_label_lbl}<input name="label" maxlength="80" autocomplete="off" placeholder="{pk_label_ph}"></label>
+            <label>{cur_pw_lbl}<input name="current_password" type="password" autocomplete="current-password" required></label>
+          </div>
+          <p class="sg-muted sg-form-hint">{pw_hint}</p>
+          <div class="sg-form-actions"><button type="submit" class="sg-btn sg-btn-primary" data-register-passkey-btn>{add_pk_btn}</button></div>
+        </form>
         <ul class="sg-list">{pk_rows}</ul>
         <p class="sg-status" data-passkey-status aria-live="polite"></p>
       </section>
-      <section class="sg-panel">
+"#,
+    );
+    let panel = match tab {
+        "operators" => format!(
+            r#"      {operators_panel}
+"#,
+        ),
+        "sessions" => format!(
+            r#"      <section class="sg-panel">
         <div class="sg-panel-head"><h2>{sessions_title}</h2></div>
         <div class="sg-table-wrap"><table class="sg-table">
           <thead><tr><th>{h_user}</th><th>{h_sid}</th><th>{h_method}</th><th>{h_created}</th><th>{h_expires}</th><th>{h_actions}</th></tr></thead>
@@ -2272,6 +2667,14 @@ pub fn render_operators_admin(
         </table></div>
         <p class="sg-status" data-session-status aria-live="polite"></p>
       </section>
+"#,
+        ),
+        "keys" => format!(
+            r#"      {key_status_panel}
+"#,
+        ),
+        _ => format!(
+            r#"{my_panel}
       <section class="sg-panel">
         <div class="sg-panel-head"><h2>{passkeys_title}</h2></div>
         <div class="sg-table-wrap"><table class="sg-table">
@@ -2279,56 +2682,26 @@ pub fn render_operators_admin(
           <tbody>{passkey_rows}</tbody>
         </table></div>
         <p class="sg-status" data-pk-admin-status aria-live="polite"></p>
-      </section>
-      {key_status_panel}
-    </main>"#,
-        my_pk_title = t(
-            "My Passkeys (WebAuthn ES256)",
-            "我的通行密钥（WebAuthn ES256）"
+      </section>"#,
         ),
-        add_pk_btn = t("Register Passkey", "注册 Passkey"),
-        sessions_title = if admin {
-            t("Active sessions (all operators)", "活动会话（全部操作员）")
-        } else {
-            t("My active sessions", "我的活动会话")
-        },
-        passkeys_title = if admin {
-            t("Passkeys (all operators)", "通行密钥（全部操作员）")
-        } else {
-            t(
-                "My passkeys — rename or remove",
-                "我的通行密钥 — 重命名或移除",
-            )
-        },
-        h_user = t("Operator", "操作员"),
-        h_sid = t("Session", "会话"),
-        h_method = t("Method", "认证方式"),
-        h_created = t("Created (UTC)", "创建时间（UTC）"),
-        h_expires = t("Expires (UTC)", "过期时间（UTC）"),
-        h_label = t("Label", "标签"),
-        h_actions = t("Actions", "操作"),
-        pagehead = page_head(
-            t("Operators &amp; Passkeys", "操作员与通行密钥"),
-            t(
-                "Manage console operators, active sessions, WebAuthn passkeys and review key status.",
-                "管理控制台操作员、活动会话、WebAuthn 通行密钥，并查看密钥状态。"
-            ),
-            "",
-        ),
-        key_status_panel = match key_status.filter(|_| admin) {
-            Some(ks) => render_key_status_panel(locale, ks),
-            None => String::new(),
-        },
-    );
+    };
 
-    render_shell(
-        t("Operators & Passkeys", "操作员与通行密钥"),
-        locale,
-        version,
-        "operators",
-        Some(current),
-        Some(csrf_token),
-        &body,
+    let body = format!(
+        r#"{pagehead}
+{tabs}
+{panel}"#
+    );
+    keep_query_in_lang_links(
+        render_shell(
+            t("Operators & Passkeys", "操作员与通行密钥"),
+            locale,
+            version,
+            "operators",
+            Some(current),
+            Some(csrf_token),
+            &body,
+        ),
+        &[("tab", tab)],
     )
 }
 

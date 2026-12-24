@@ -743,6 +743,7 @@ pub(crate) async fn console_operators_admin(
         &sessions,
         &passkeys,
         key_status.as_ref(),
+        q.tab.as_deref(),
     ))
     .into_response()
 }

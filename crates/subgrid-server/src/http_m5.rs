@@ -2,7 +2,9 @@
 //! strict TLS 1.3 mTLS agent sync/heartbeat endpoints, verified SQLite online
 //! backup/verify APIs, and bilingual `/console/cluster` SSR page.
 
-use crate::console::{Locale, escape_html, render_shell};
+use crate::console::{
+    Locale, TabItem, escape_html, keep_query_in_lang_links, render_shell, render_tabs, resolve_tab,
+};
 use crate::http::{
     ApiError, AppState, extract_locale, require_admin, require_session,
     require_step_up_if_enrolled, verify_csrf,
@@ -52,6 +54,7 @@ pub struct EpochBumpReq {
 #[derive(Deserialize)]
 pub struct ConsoleLangQuery {
     pub lang: Option<String>,
+    pub tab: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -856,9 +859,58 @@ pub async fn console_cluster(
 
     let zh = locale == Locale::ZhCn;
     let tt = |en: &'static str, cn: &'static str| if zh { cn } else { en };
-    let body = format!(
-        r#"{pagehead}
-<section class="sg-card">
+    let pagehead = crate::console::page_head(
+        title,
+        tt(
+            "Remote Hub cluster membership, the HA fencing epoch and verified SQLite online backups.",
+            "远端 Hub 集群成员、高可用栅栏 Epoch 与经校验的 SQLite 在线备份。",
+        ),
+        "",
+    );
+    let l_hub = "Hub";
+    let l_epoch = "Epoch";
+    let l_by = tt("Promoted by", "提升者");
+    let l_pub = tt("Ed25519 signing public key", "Ed25519 签名公钥");
+    let l_role = tt("Cluster role", "集群角色");
+    let l_pattern = tt("HA pattern", "高可用模式");
+    let l_endpoint = tt("Endpoint URL", "端点 URL");
+    let hub_id = escape_html(hub_id);
+    let epoch_by = escape_html(epoch_by);
+    let pubkey = escape_html(&pubkey_hex);
+    let tab = resolve_tab(q.tab.as_deref(), &["hubs", "backups"]);
+    let tabs = render_tabs(
+        "/console/cluster",
+        locale,
+        tab,
+        &[
+            TabItem {
+                key: "hubs",
+                label: tt("Cluster & Remote Hubs", "集群与远端 Hub"),
+                count: Some(hubs.len()),
+            },
+            TabItem {
+                key: "backups",
+                label: tt("Backups", "备份"),
+                count: Some(backups.len()),
+            },
+        ],
+        tt("Cluster sections", "集群页面分区"),
+    );
+    let panel = if tab == "backups" {
+        format!(
+            r#"<section class="sg-card">
+  <div class="sg-card-row"><h2>{bkp_h}</h2><button type="button" class="sg-btn" data-sg-action="backup-create">{bkp_btn}</button></div>
+  <p id="cluster-status" class="sg-status" role="status"></p>
+  <div class="sg-table-wrap"><table class="sg-table">
+    <thead><tr><th>{col_bkp_id}</th><th>{col_bkp_schema}</th><th>{col_bkp_sha}</th><th class="sg-th-actions">{col_actions}</th></tr></thead>
+    <tbody>{bkp_rows}</tbody>
+  </table></div>
+</section>
+"#,
+        )
+    } else {
+        format!(
+            r#"<section class="sg-card">
   <div class="sg-epoch-row">
     <div>
       <h2>{epoch_h}</h2>
@@ -890,42 +942,26 @@ pub async fn console_cluster(
   </form>
   </div>
 </details>
-<section class="sg-card">
-  <div class="sg-card-row"><h2>{bkp_h}</h2><button type="button" class="sg-btn" data-sg-action="backup-create">{bkp_btn}</button></div>
-  <p id="cluster-status" class="sg-status" role="status"></p>
-  <div class="sg-table-wrap"><table class="sg-table">
-    <thead><tr><th>{col_bkp_id}</th><th>{col_bkp_schema}</th><th>{col_bkp_sha}</th><th class="sg-th-actions">{col_actions}</th></tr></thead>
-    <tbody>{bkp_rows}</tbody>
-  </table></div>
-</section>"#,
-        pagehead = crate::console::page_head(
-            title,
-            tt(
-                "Remote Hub cluster membership, the HA fencing epoch and verified SQLite online backups.",
-                "远端 Hub 集群成员、高可用栅栏 Epoch 与经校验的 SQLite 在线备份。"
-            ),
-            "",
-        ),
-        l_hub = "Hub",
-        l_epoch = "Epoch",
-        l_by = tt("Promoted by", "提升者"),
-        l_pub = tt("Ed25519 signing public key", "Ed25519 签名公钥"),
-        l_role = tt("Cluster role", "集群角色"),
-        l_pattern = tt("HA pattern", "高可用模式"),
-        l_endpoint = tt("Endpoint URL", "端点 URL"),
-        hub_id = escape_html(hub_id),
-        epoch_by = escape_html(epoch_by),
-        pubkey = escape_html(&pubkey_hex),
-    );
+"#,
+        )
+    };
 
-    Html(render_shell(
-        title,
-        locale,
-        state.version,
-        "cluster",
-        Some(&session.operator),
-        Some(&session.csrf_token),
-        &body,
+    let body = format!(
+        r#"{pagehead}
+{tabs}
+{panel}"#
+    );
+    Html(keep_query_in_lang_links(
+        render_shell(
+            title,
+            locale,
+            state.version,
+            "cluster",
+            Some(&session.operator),
+            Some(&session.csrf_token),
+            &body,
+        ),
+        &[("tab", tab)],
     ))
     .into_response()
 }

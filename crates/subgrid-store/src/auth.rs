@@ -377,6 +377,26 @@ impl Store {
         Ok(out)
     }
 
+    /// Return the stored Argon2id password hash of an operator, for re-verifying the
+    /// current password before sensitive self-service actions (e.g. passkey registration).
+    /// Unlike [`Store::authenticate_password`] this does not apply login policy such as
+    /// `passkey_required`; disabled operators are still rejected.
+    pub fn operator_password_hash(&self, operator_id: &str) -> Result<String, StoreError> {
+        let row: Option<(String, bool)> = self
+            .conn
+            .query_row(
+                "SELECT password_hash, enabled FROM operators WHERE id = ?1",
+                params![operator_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((hash, true)) => Ok(hash),
+            Some((_, false)) => Err(StoreError::OperatorDisabled),
+            None => Err(StoreError::NotFound),
+        }
+    }
+
     /// Authenticate with username + password (Argon2id).
     /// Rejects disabled operators and operators with `passkey_required = 1`.
     pub fn authenticate_password(

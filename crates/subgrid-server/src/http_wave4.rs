@@ -121,6 +121,7 @@ pub async fn api_alerts_test(
 pub struct ConsoleAlertTestQuery {
     pub lang: Option<String>,
     pub alert: Option<String>,
+    pub tab: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -171,7 +172,7 @@ pub async fn console_alerts_test(
         _ => "failed",
     };
     Redirect::to(&format!(
-        "/console/diagnostics?lang={lang}&alert={flash}#alerts"
+        "/console/diagnostics?lang={lang}&tab=alerts&alert={flash}#alerts"
     ))
     .into_response()
 }

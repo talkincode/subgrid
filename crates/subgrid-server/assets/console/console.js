@@ -177,18 +177,52 @@
     });
   }
 
+  const regForm = document.querySelector("[data-register-passkey-form]");
   const regBtn = document.querySelector("[data-register-passkey-btn]");
   const pkStatus = document.querySelector("[data-passkey-status]");
-  if (regBtn && window.PublicKeyCredential) {
-    regBtn.addEventListener("click", async () => {
+  const pkZh = document.documentElement.lang.toLowerCase().startsWith("zh");
+  const pkMsg = (en, zh) => (pkZh ? zh : en);
+  if (regBtn && !window.PublicKeyCredential && pkStatus) {
+    pkStatus.textContent = pkMsg(
+      "This browser does not support Passkeys (WebAuthn).",
+      "当前浏览器不支持通行密钥（WebAuthn）。",
+    );
+  }
+  if (regForm && regBtn && window.PublicKeyCredential) {
+    regForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const pwInput = regForm.querySelector('input[name="current_password"]');
+      const labelInput = regForm.querySelector('input[name="label"]');
+      const currentPassword = pwInput ? pwInput.value : "";
+      const label = (labelInput && labelInput.value.trim()) || "Passkey";
+      if (!currentPassword) {
+        if (pkStatus) {
+          pkStatus.textContent = pkMsg(
+            "Enter your current password to register a passkey.",
+            "请输入当前密码以注册通行密钥。",
+          );
+        }
+        if (pwInput) pwInput.focus();
+        return;
+      }
+      regBtn.disabled = true;
       try {
-        const label = window.prompt("Label for this Passkey:", "Security Key") || "Passkey";
         const startRes = await fetch("/api/v1/auth/passkey/register/start", {
           method: "POST",
-          headers: { "X-CSRF-Token": csrfToken() },
+          headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken() },
+          body: JSON.stringify({ current_password: currentPassword }),
         });
-        const opts = await startRes.json();
-        if (!startRes.ok) throw new Error(opts.error || "Failed to start registration");
+        const opts = await startRes.json().catch(() => ({}));
+        if (pwInput) pwInput.value = "";
+        if (!startRes.ok) {
+          if (pkStatus) {
+            pkStatus.textContent =
+              opts.code === "invalid_current_password"
+                ? pkMsg("Current password is incorrect or missing.", "当前密码错误或未填写。")
+                : opts.error || pkMsg("Failed to start registration", "无法开始注册");
+          }
+          return;
+        }
         const cred = await navigator.credentials.create({
           publicKey: {
             challenge: b64urlToBytes(opts.challenge),
@@ -218,10 +252,13 @@
           window.location.reload();
         } else {
           const err = await finRes.json().catch(() => ({}));
-          if (pkStatus) pkStatus.textContent = err.error || "Registration failed";
+          if (pkStatus) pkStatus.textContent = err.error || pkMsg("Registration failed", "注册失败");
         }
       } catch (err) {
-        if (pkStatus) pkStatus.textContent = err.message || "Registration cancelled";
+        if (pwInput) pwInput.value = "";
+        if (pkStatus) pkStatus.textContent = err.message || pkMsg("Registration cancelled", "注册已取消");
+      } finally {
+        regBtn.disabled = false;
       }
     });
   }
@@ -484,9 +521,9 @@
       e.preventDefault();
       const nodeId = form.getAttribute("data-probe-form");
       const fd = new FormData(form);
-      const mode = String(fd.get("mode") || "tcp");
+      const mode = String(fd.get("mode") || "icmp");
       const portRaw = String(fd.get("port") || "").trim();
-      const port = portRaw ? Number(portRaw) : null;
+      const port = portRaw ? Number(portRaw) : mode === "tcp" ? 443 : null;
       if (diagStatus) diagStatus.textContent = "Running isolated " + mode + " probe...";
       const res = await fetch("/api/v1/diagnostics/nodes/" + encodeURIComponent(nodeId) + "/probe", {
         method: "POST",
