@@ -71,6 +71,8 @@ flowchart TB
 
 ## 本地验证
 
+提交前请先[启用公开仓库脱敏检查](CONTRIBUTING.md#public-repository-checks)，并人工核对暂存区内容。
+
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings

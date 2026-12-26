@@ -71,6 +71,8 @@ flowchart TB
 
 ## Quick start (local verification)
 
+Before committing, [enable the public repository checks](CONTRIBUTING.md#public-repository-checks) and review the staged changes.
+
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings

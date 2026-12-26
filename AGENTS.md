@@ -4,6 +4,10 @@ Read the [roadmap](docs/roadmap.md) and [architecture](docs/architecture.md) fir
 
 Do not depend on GitHub Actions workflows for development, verification, or release readiness. Run builds, clippy, test suites, schema checks, and self-checks locally.
 
+## Public repository checks
+
+Before the first commit in each clone, enable the [local hook](CONTRIBUTING.md#public-repository-checks). Before every commit, review the staged diff for customer information, internal hosts, local paths and sensitive artifacts, including binary attachments. Run `python3 scripts/check-public.py` on the final index and require a clean result. Never bypass the hook. Remove or sanitize findings, re-stage, and check again. Never paste credentials into logs, issues or reviews.
+
 ## Data-plane boundary (non-negotiable)
 
 Subgrid is the **control plane and NOC console** for [Subnetra](https://github.com/jamiesun/subnetra). It must **never** weaken or replace Subnetra's stateless, dependency-free, single-threaded Zig data plane (`subnetrad`). Control flows exclusively through validated config generation + atomic reload and the local `0600` Unix Domain Socket (`status --json`, `policy add`, `policy show`, `save`).
