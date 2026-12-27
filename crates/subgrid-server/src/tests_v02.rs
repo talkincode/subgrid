@@ -640,3 +640,59 @@ fn managed_host_receipts_fail_closed_and_recover() {
     assert!(render(111).contains("subgrid_host_clock_ok 1"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn security_posture_is_read_only_localized_and_capability_gated() {
+    let env = setup();
+    for uri in ["/api/v1/security", "/console/security"] {
+        for cookie in [&env.viewer, &env.auditor, &env.diag_only] {
+            assert_eq!(
+                get(&env.app, uri, Some(cookie), None).await.0,
+                StatusCode::FORBIDDEN
+            );
+        }
+    }
+    let (status, headers, body) = get(&env.app, "/api/v1/security", Some(&env.admin), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers[header::CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .contains("no-store")
+    );
+    let summary: Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        summary["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["kind"] == "hub_policy" && c["status"] == "disabled")
+    );
+    let before = env
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .count_audit_logs(&Default::default())
+        .unwrap();
+    for (lang, title) in [("en", "Security posture"), ("zh-CN", "安全态势")] {
+        let (status, _, body) = get(
+            &env.app,
+            &format!("/console/security?lang={lang}"),
+            Some(&env.admin),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains(title));
+    }
+    assert_eq!(
+        before,
+        env.state
+            .store
+            .lock()
+            .unwrap()
+            .count_audit_logs(&Default::default())
+            .unwrap()
+    );
+}

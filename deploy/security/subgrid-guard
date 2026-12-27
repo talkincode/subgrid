@@ -11,6 +11,7 @@ import stat
 import subprocess as sp
 import sys
 import tempfile
+import time
 
 
 def require(condition, message):
@@ -128,14 +129,14 @@ def apply(policy):
     return digest
 
 
-def save(directory, record):
+def save(directory, record, filename="active.json"):
     fd, temp = tempfile.mkstemp(dir=directory)
     try:
         with os.fdopen(fd, "w") as out:
             json.dump(record, out)
             out.flush()
             os.fsync(out.fileno())
-        os.replace(temp, directory / "active.json")
+        os.replace(temp, directory / filename)
         directory_fd = os.open(directory, os.O_DIRECTORY)
         try:
             os.fsync(directory_fd)
@@ -163,7 +164,20 @@ def main():
     )
     lock = (root / "lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX)
+    report = {"status": "unavailable"}
+    try:
+        enforce(args, root, report)
+    finally:
+        # Rejected candidates do not supersede evidence for an active policy.
+        if args.action != "install" or report["status"] == "verified":
+            report["sample_ns"] = time.time_ns()
+            report["checked_at"] = report["sample_ns"] // 10**9
+            save(root, report, "guard.health.json")
+
+
+def enforce(args, root, report):
     pin = private(root / "pin.json")
+    report.update(node_id=pin["node_id"], hub_id=pin["hub_id"])
     config = json.loads(args.config.read_bytes())
     require(
         config["local_tun_ip"] == pin["destination"]
@@ -173,6 +187,7 @@ def main():
     path = root / "active.json"
     record = private(path) if path.exists() else None
     current = verify(record["envelope"], pin) if record else None
+    repaired_at = record.get("repaired_at") if record else None
     if args.action == "install":
         require(args.policy, "provide --policy")
         envelope = private(args.policy)
@@ -184,15 +199,28 @@ def main():
     else:
         require(current, "install a signed policy before starting the tunnel")
         policy, envelope = current, record["envelope"]
+    report.update(
+        node_id=policy["node_id"],
+        hub_id=policy["hub_id"],
+        revision=policy["revision"],
+        repaired_at=repaired_at,
+        payload_sha256=hashlib.sha256(envelope["payload"].encode()).hexdigest(),
+    )
+    if args.action != "install":
         if args.action in ("check", "reconcile"):
             if fingerprint() == record["digest"]:
+                report["status"] = "verified"
                 print("verified management revision", policy["revision"])
                 return
+            report["status"] = "drift"
             print("management policy drift", file=sys.stderr)
             require(args.action == "reconcile", "live policy differs from baseline")
     try:
         digest = apply(policy)
-        save(root, {"envelope": envelope, "digest": digest})
+        if report["status"] == "drift":
+            repaired_at = int(time.time())
+        save(root, {"envelope": envelope, "digest": digest, "repaired_at": repaired_at})
+        report.update(status="verified", repaired_at=repaired_at)
     except Exception:
         # A failed nft batch is atomic. Compensate a readback or persistence failure too.
         if current:

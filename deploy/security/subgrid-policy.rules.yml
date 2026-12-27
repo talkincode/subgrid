@@ -1,0 +1,23 @@
+groups:
+  - name: subgrid-policy
+    rules:
+      - alert: SubgridPolicyDrift
+        expr: subgrid_security_checks{status=~"drift|review"} > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Review {{ $labels.kind }} on {{ $labels.instance }} ({{ $value }} affected)"
+      - alert: SubgridPolicyEvidenceMissing
+        expr: subgrid_security_checks{status=~"missing|stale|invalid|unavailable"} > 0
+        for: 45s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Check {{ $labels.kind }} evidence on {{ $labels.instance }} ({{ $labels.status }})"
+      - alert: SubgridPolicyPending
+        expr: subgrid_security_checks{status="pending"} > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Check pending {{ $labels.kind }} activation on {{ $labels.instance }}"

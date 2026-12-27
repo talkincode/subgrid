@@ -61,6 +61,24 @@ pub fn spawn_background_tasks(state: AppState, shutdown: watch::Receiver<bool>) 
     let stats = state.background_stats.clone();
     let mut handles = Vec::new();
 
+    if state.cfg.server.managed_policy_checks || state.cfg.server.managed_host_checks {
+        let st = state.clone();
+        let mut stop = shutdown.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                let app = st.clone();
+                let result =
+                    tokio::task::spawn_blocking(move || crate::posture::observe(&app)).await;
+                if !matches!(result, Ok(Ok(()))) {
+                    eprintln!("security observation failed");
+                }
+                if !sleep_or_shutdown(&mut stop, Duration::from_secs(10)).await {
+                    break;
+                }
+            }
+        }));
+    }
+
     let poll_secs = state.cfg.server.diagnostics_poll_interval_secs;
     if poll_secs > 0 {
         let st = state.clone();

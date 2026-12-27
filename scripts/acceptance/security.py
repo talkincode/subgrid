@@ -67,9 +67,47 @@ def security(d, ids, spokes, paths, start_spoke, api, ping, net, run, apply):
         ping("site2", "10.70.0.4", "10.70.0.3")
         ping("site1", "10.70.0.3", "10.70.0.4")
 
+    def posture():
+        return api("GET", "/api/v1/security")
+
+    def expect(kind, status):
+        row = next(
+            c
+            for c in posture()["checks"]
+            if c["kind"] == kind and (kind != "spoke" or c["target_id"] == ids[1])
+        )
+        assert row["status"] == status, (kind, status, row)
+        return row
+
+    def transition(kind, action, status, after=0):
+        for _ in range(70):
+            matches = [
+                e
+                for e in posture()["changes"]
+                if e["action"] == action
+                and e["target_type"] == kind
+                and status in e["detail"]
+                and e["id"] > after
+            ]
+            if matches:
+                return matches[0]["id"]
+            time.sleep(0.2)
+        raise AssertionError((kind, action, status))
+
     check_baseline()
+    expect("hub_policy", "verified")
     drops.write_text('["172.16.2.1/32"]')
     check_baseline(False)
+    expect("hub_policy", "drift")
+    drift_event = transition("hub_policy", "security.attention", "Drift")
+    drops.write_text("[]")
+    check_baseline()
+    expect("hub_policy", "verified")
+    transition("hub_policy", "security.recovered", "Drift", drift_event)
+    print(
+        "PASS live Hub policy drift and audited recovery without interrupting forwarding"
+    )
+    drops.write_text('["172.16.2.1/32"]')
     for _ in range(2):
         apply()
         check_baseline()
@@ -176,16 +214,87 @@ def security(d, ids, spokes, paths, start_spoke, api, ping, net, run, apply):
         "grants": [{"source": ids[0], "protocol": "tcp", "port": 0}],
     }
     api("POST", "/api/v1/nodes/review", ticket, 400)
+    reports = d / "security-reports"
+    reports.mkdir(mode=0o700)
+    evidence = reports / f"{target}.json"
+
+    def collect(raw=None, ok=True):
+        result = sp.run(
+            [
+                tools / "subgrid-receive",
+                "--directory",
+                reports,
+                "--node",
+                target,
+                "--hub",
+                "hub-default",
+            ],
+            input=raw or (root / "guard.health.json").read_bytes(),
+            timeout=5,
+        )
+        assert (result.returncode == 0) == ok
+
     deny = publish(1, [])
+    expect("spoke", "missing")
     guard("install", "--policy", deny)
+    collect()
+    expect("spoke", "verified")
+    first = evidence.read_bytes()
+    good = json.loads(first)
+    collect(first)
+    collect(json.dumps(dict(good, node_id=ids[0])).encode(), ok=False)
+    collect(json.dumps(dict(good, extra="unexpected")).encode(), ok=False)
+    assert evidence.read_bytes() == first
+    for patch, bad in [
+        ({"checked_at": good["checked_at"] - 120}, "stale"),
+        ({"node_id": ids[0]}, "invalid"),
+        ({"hub_id": "other"}, "invalid"),
+        ({"checked_at": good["checked_at"] + 600}, "invalid"),
+        ({"payload_sha256": "0" * 64}, "drift"),
+    ]:
+        evidence.write_text(json.dumps(dict(good, **patch)))
+        expect("spoke", bad)
+    evidence.unlink()
+    collect()
+    evidence.chmod(0o644)
+    expect("spoke", "invalid")
+    evidence.unlink()
+    evidence.symlink_to(root / "guard.health.json")
+    expect("spoke", "invalid")
+    evidence.unlink()
+    collect()
+    expect("spoke", "verified")
+    print(
+        "PASS missing, expired, wrong-subject, invalid, mismatched, shared and symlink evidence"
+    )
     echo(False)
     api("POST", "/api/v1/nodes/review", dict(ticket, grants=[]), 409)
+    # Observe a verified checkpoint before exercising the two separate drift causes.
+    for _ in range(70):
+        events = [
+            e
+            for e in posture()["changes"]
+            if e["target_type"] == "spoke"
+            and e["target_id"] == target
+            and e["action"]
+            in ("security.observed", "security.recovered", "security.attention")
+        ]
+        if events and "-> Verified" in events[0]["detail"]:
+            break
+        time.sleep(0.2)
+    else:
+        raise AssertionError("missing verified spoke checkpoint")
     allow = publish(
         2,
         [
             {"source": ids[0], "protocol": "tcp", "port": 19191},
             {"source": ids[0], "protocol": "udp", "port": 19193},
         ],
+    )
+    drift = expect("spoke", "drift")
+    assert (drift["expected_revision"], drift["reported_revision"]) == (2, 1)
+    mismatch_event = transition(
+        "spoke", "security.attention", "expected=2 reported=1", events[0]["id"]
     )
     wrong = d / "invalid.json"
     changed = json.loads(allow.read_text())
@@ -196,6 +305,14 @@ def security(d, ids, spokes, paths, start_spoke, api, ping, net, run, apply):
     echo(False)
     guard("install", "--policy", allow)
     guard("install", "--policy", deny, ok=False)
+    collect()
+    expect("spoke", "verified")
+    activated_event = transition(
+        "spoke", "security.recovered", "expected=2 reported=2", mismatch_event
+    )
+    print(
+        "PASS audited revision mismatch and matching installation before firewall drift"
+    )
 
     def tcp(port, allowed):
         server = sp.Popen(
@@ -243,14 +360,38 @@ except socket.timeout:
     udp(19191, False)
     run(*net("site2", "nft", "delete", "table", "inet", "subgrid_guard"))
     guard("check", ok=False)
+    collect()
+    expect("spoke", "drift")
+    drift_event = transition("spoke", "security.attention", "Drift", activated_event)
     guard("reconcile")
     guard("check")
+    collect()
+    collect(first, ok=False)
+    assert expect("spoke", "verified")["repaired_at"]
+    print(
+        "PASS private report import, sender mismatch, duplicate delivery and rejected late report"
+    )
+    transition("spoke", "security.reconciled", "spoke guard repaired", drift_event)
+    transition("spoke", "security.recovered", "Drift", drift_event)
+    print("PASS spoke revision mismatch, nftables drift, repair and recovery audit")
     echo(False)
     guard("restore")
     tcp(19191, True)
     tcp(19192, False)
     allow_echo = publish(3, [{"source": ids[0], "protocol": "icmp"}])
+    assert any(
+        e["action"] == "management.publish" and "added=1 removed=2" in e["detail"]
+        for e in posture()["changes"]
+    )
     guard("install", "--policy", allow_echo)
+    collect()
+    expect("spoke", "verified")
+    api("PATCH", f"/api/v1/nodes/{ids[0]}", {"enabled": False})
+    expect("spoke", "review")
+    api("PATCH", f"/api/v1/nodes/{ids[0]}", {"enabled": True})
+    expect("spoke", "verified")
+    apply()
+    print("PASS audited grant delta and suspended source review")
     tcp(19191, False)
     paths(True)
     print(
@@ -273,6 +414,15 @@ except socket.timeout:
         "/api/v1/reviews/confirm",
         {"review_token": pending["review_token"]},
         409,
+    )
+    summary = posture()
+    assert any(c["target_id"] == target for c in summary["checks"])
+    assert any(
+        e["action"] == "link.rotate" and e["target_id"] == target
+        for e in summary["changes"]
+    )
+    assert "psk" not in json.dumps(summary).lower() and "signature" not in json.dumps(
+        summary
     )
     assert not (d / "hub.json.prev").exists()
     assert link("link_rotate")["psk_version"] == rot["psk_version"] + 1
@@ -301,6 +451,15 @@ except socket.timeout:
     review(retire)
     api("GET", f"/api/v1/nodes/{target}", expected=404)
     ping("site2", dst, src, False)
+    summary = posture()
+    assert all(c["target_id"] != target for c in summary["checks"])
+    assert any(
+        e["action"] == "link.retire" and e["target_id"] == target
+        for e in summary["changes"]
+    )
+    assert "psk" not in json.dumps(summary).lower() and "signature" not in json.dumps(
+        summary
+    )
     assert not (d / "hub.json.prev").exists()
     print(
         "PASS retirement failed safely, then removed live peer and deleted its record"

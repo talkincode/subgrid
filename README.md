@@ -53,6 +53,8 @@ Admins can publish signed management allowlists, rotate a link key or retire a n
 
 The optional [Linux host profile](docs/host-assurance.md) runs the daemon under a dedicated account, checks synchronization and permissions, and exports Hub health to Prometheus. Verify signed archives before deployment. See the [128-spoke recovery exercise](docs/host-assurance-acceptance.md) for measurements and limits.
 
+Open **Security posture** to compare inventory with the applied Hub revision, check for policy drift and review recent changes. Operators need both Audit and Diagnostics. Enable [policy monitoring and report collection](docs/security-posture.md) to verify live Hub checks and signed-policy deployment on Linux spokes. A published policy alone does not confirm enforcement.
+
 ## Deployment
 
 Build the four binaries in `target/release/` and check them locally. The server embeds the English and Simplified Chinese console, including its HTML, CSS and JavaScript. No Node.js toolchain is required.

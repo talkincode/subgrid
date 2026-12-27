@@ -53,6 +53,8 @@ Subgrid 为每个 Spoke 分配一个 RFC 1918 私网 `/32` 地址和独立的链
 
 可选的 [Linux 主机部署方案](docs/host-assurance.md) 让守护进程使用专用非 root 账号，核对时钟同步与权限，并通过 Prometheus 提供 Hub 健康指标。部署前请验证签名归档。实测数据和适用范围见 [128 节点主备恢复验收](docs/host-assurance-acceptance.md)。
 
+在「安全态势」中可核对节点与局域网组是否已生效，查看策略偏差和近期变更。运维员需要同时具备审计和诊断权限。启用[策略监测和回执采集](docs/security-posture.md)后，可核验 Hub 现场检查结果和 Linux 分支的签名策略部署情况。仅签发策略无法确认现场是否已执行。
+
 ## 部署
 
 在本机构建并检查 `target/release/` 下的四个程序。服务端已内嵌中英文控制台的 HTML、CSS 和 JavaScript，无需安装 Node.js。

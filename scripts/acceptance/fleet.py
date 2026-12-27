@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import statistics
 import subprocess as sp
 import time
@@ -127,7 +128,46 @@ def fleet(d, count, duration, budget):
         start(d, i, cfg)
     print("PASS provisioned real spokes", count)
 
+    # Check persisted observations too. HTTP reads can succeed while audit writes fail.
+    with sqlite3.connect(f"file:{d}/test.db?mode=ro", uri=True) as db:
+        for _ in range(120):
+            rows = db.execute(
+                "SELECT count(*) FROM system_metadata WHERE key GLOB 'security-posture/*/spoke/*'"
+            ).fetchone()[0]
+            if rows == count:
+                break
+            time.sleep(0.1)
+        assert rows == count, (rows, count)
+    print("PASS persisted security observations", count)
+    owner = "primary"
+
     def online():
+        run(
+            *net(
+                owner,
+                Path(os.environ["SUBGRID_SECURITY_DIR"]) / "subgrid-hub-policy",
+                "check",
+                "--config",
+                d / "hub.json",
+                "--socket",
+                d / "hub.sock",
+                "--baseline",
+                d / "hub.drops",
+            )
+        )
+        checks = api("GET", "/api/v1/security")["checks"]
+        assert all(
+            row["status"] == "verified"
+            for row in checks
+            if row["kind"] in ("hub_policy", "inventory")
+        )
+        assert (
+            sum(
+                row["kind"] == "spoke" and row["status"] == "unpublished"
+                for row in checks
+            )
+            == count
+        )
         rows = api("POST", "/api/v1/diagnostics/poll")["snapshots"]
         return len(rows) == count and all(r["liveness_state"] == "online" for r in rows)
 
@@ -182,22 +222,15 @@ def fleet(d, count, duration, budget):
         run(*net(old, "ip", "link", "set", "wan", "down"))
         supervisor(old, "stop")
         assert not (d / "hub.sock").exists() and sample(group)[0] == 0
+        checks = api("GET", "/api/v1/security")["checks"]
+        assert (
+            next(row for row in checks if row["kind"] == "hub_policy")["status"]
+            != "verified"
+        )
         run(*net(new, "ip", "link", "set", "wan", "up"))
         run(*net(new, "ping", "-nqc1", "-W1", "192.0.2.2"))
         supervisor(new, "restart")
-        run(
-            *net(
-                new,
-                Path(os.environ["SUBGRID_SECURITY_DIR"]) / "subgrid-hub-policy",
-                "check",
-                "--config",
-                d / "hub.json",
-                "--socket",
-                d / "hub.sock",
-                "--baseline",
-                d / "hub.drops",
-            )
-        )
+        owner = new
         recover(t0, new)
 
 

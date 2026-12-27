@@ -126,6 +126,69 @@ impl Store {
     }
 }
 
+impl Store {
+    /// Observations are one row per check to stay within the v8 metadata limit.
+    pub fn posture_rows(&self, prefix: &str) -> Result<Vec<(String, String)>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key,value FROM system_metadata WHERE substr(key,1,length(?1))=?1")?;
+        Ok(stmt
+            .query_map([prefix], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?)
+    }
+
+    pub fn remove_posture_row(&self, key: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM system_metadata WHERE key=?1 AND key GLOB 'security-posture/*'",
+            [key],
+        )?;
+        Ok(())
+    }
+
+    /// Select the exact committed baseline. Failed attempts can share its revision.
+    pub fn security_baseline(
+        &self,
+        hub: &str,
+        revision: i64,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT config_sha256,policy_json FROM hub_reload_snapshots
+             WHERE hub_id=?1 AND revision=?2 AND status='applied' ORDER BY rowid DESC LIMIT 1",
+                params![hub, revision],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Keep operational errors and free-form audit details out of the summary.
+    pub fn security_changes(&self) -> Result<Vec<crate::auth::AuditEvent>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id,actor_id,action,target_type,target_id,outcome,created_at,
+                CASE WHEN action GLOB 'security.*' OR action='management.publish' THEN detail ELSE '' END
+             FROM audit_events WHERE action GLOB 'security.*' OR action IN (
+                'management.publish','link.rotate','link.retire','hub.reload','hub.reload_rollback',
+                'lan_group.create','lan_group.update','lan_group.delete','node.delete','node.update',
+                'node.create','key.signing.rollover_detected')
+             ORDER BY id DESC LIMIT 20")?;
+        Ok(stmt
+            .query_map([], |r| {
+                Ok(crate::auth::AuditEvent {
+                    id: r.get(0)?,
+                    actor_id: r.get(1)?,
+                    action: r.get(2)?,
+                    target_type: r.get(3)?,
+                    target_id: r.get(4)?,
+                    outcome: r.get(5)?,
+                    created_at: r.get(6)?,
+                    detail: r.get(7)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

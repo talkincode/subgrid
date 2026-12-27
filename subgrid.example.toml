@@ -4,6 +4,8 @@
 [server]
 # Enable after installing the managed Linux Hub checks and timer.
 # managed_host_checks = true
+# Enable after installing the updated policy helpers and receipt collection.
+# managed_policy_checks = true
 console_bind = "127.0.0.1:8443"
 database = "data/subgrid.db"
 default_locale = "en"

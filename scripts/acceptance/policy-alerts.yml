@@ -1,0 +1,46 @@
+rule_files:
+  - ../../deploy/security/subgrid-policy.rules.yml
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'subgrid_security_checks{instance="lab",kind="hub_policy",status="drift"}'
+        values: '1 0'
+      - series: 'subgrid_security_checks{instance="lab",kind="spoke",status="stale"}'
+        values: '1 1 1 1 0'
+      - series: 'subgrid_security_checks{instance="lab",kind="inventory",status="pending"}'
+        values: '1+0x20 0'
+    alert_rule_test:
+      - eval_time: 0s
+        alertname: SubgridPolicyDrift
+        exp_alerts:
+          - exp_labels: {instance: lab, kind: hub_policy, status: drift, severity: critical}
+            exp_annotations:
+              summary: Review hub_policy on lab (1 affected)
+      - eval_time: 15s
+        alertname: SubgridPolicyDrift
+        exp_alerts: []
+      - eval_time: 30s
+        alertname: SubgridPolicyEvidenceMissing
+        exp_alerts: []
+      - eval_time: 45s
+        alertname: SubgridPolicyEvidenceMissing
+        exp_alerts:
+          - exp_labels: {instance: lab, kind: spoke, status: stale, severity: warning}
+            exp_annotations:
+              summary: Check spoke evidence on lab (stale)
+      - eval_time: 1m
+        alertname: SubgridPolicyEvidenceMissing
+        exp_alerts: []
+      - eval_time: 4m45s
+        alertname: SubgridPolicyPending
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: SubgridPolicyPending
+        exp_alerts:
+          - exp_labels: {instance: lab, kind: inventory, status: pending, severity: warning}
+            exp_annotations:
+              summary: Check pending inventory activation on lab
+      - eval_time: 5m15s
+        alertname: SubgridPolicyPending
+        exp_alerts: []

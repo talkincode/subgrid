@@ -2,6 +2,24 @@
 
 All notable changes to Subgrid are documented in this file.
 
+## [0.5.0] - 2026-12-27
+
+### Added
+
+- A bilingual security posture view and read-only API for operators with both Audit
+  and Diagnostics access. Compare inventory, Hub policy and signed spoke deployments.
+- Private guard report import, policy drift and recovery events, grant change counts
+  and three Prometheus alert rules. Each check has its own persisted audit checkpoint.
+- [Local acceptance](docs/security-posture-acceptance.md) with live Subnetra v0.11.3
+  processes, systemd, mTLS, 128 active spokes and controlled failover.
+
+### Upgrade
+
+- Follow the [monitoring guide](docs/security-posture.md) to update the helpers and
+  configure authenticated report delivery before enabling `server.managed_policy_checks`.
+  Monitoring is opt-in. The existing host check setting is independent.
+- SQLite remains at schema v8. The Subnetra daemon and wire protocol are unchanged.
+
 ## [0.4.0] - 2026-12-27
 
 ### Added

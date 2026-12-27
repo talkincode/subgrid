@@ -96,6 +96,26 @@ impl Policy {
                 let body = self.validate_next(store, hub)?;
                 // Keep the exact signed document. A later suspension or signing-key
                 // rollover must not silently change an already reviewed revision.
+                let previous = load(store, &self.node_id)?;
+                let prior = previous
+                    .as_ref()
+                    .map(|p| {
+                        serde_json::from_str::<Value>(p.envelope["payload"].as_str().unwrap_or(""))
+                            .map_err(|_| StoreError::InvalidInput("invalid prior policy".into()))
+                    })
+                    .transpose()?;
+                let old = prior
+                    .as_ref()
+                    .map(|v| {
+                        v["grants"]
+                            .as_array()
+                            .ok_or_else(|| StoreError::InvalidInput("invalid prior grants".into()))
+                    })
+                    .transpose()?
+                    .map_or(&[][..], Vec::as_slice);
+                let new = body["grants"].as_array().expect("resolved grant list");
+                let added = new.iter().filter(|rule| !old.contains(rule)).count();
+                let removed = old.iter().filter(|rule| !new.contains(rule)).count();
                 let envelope = signed(state, body);
                 let data = json!({"revision":self.revision,"envelope":envelope}).to_string();
                 store.set_metadata(&self.key(), &data, now)?;
@@ -112,7 +132,11 @@ impl Policy {
                     "node",
                     &self.node_id,
                     "ok",
-                    &format!("revision={} grants={}", self.revision, self.grants.len()),
+                    &format!(
+                        "revision={} grants={} added={added} removed={removed}",
+                        self.revision,
+                        self.grants.len()
+                    ),
                     now,
                 )?;
                 Ok(envelope)

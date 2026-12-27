@@ -76,6 +76,7 @@ console_bind = "127.0.0.1:{PORT}"
 database = "{d}/test.db"
 master_key_file = "{d}/master"
 signing_key_file = "{d}/signing"
+managed_policy_checks = true
 diagnostics_poll_interval_secs = 0
 hygiene_sweep_interval_secs = 0
 [ipam]
@@ -118,6 +119,7 @@ def exercise(d):
         "must_change_password": False}, 202)
     api("POST", "/api/v1/reviews/confirm", {"review_token": review["review_token"]})
     api("POST", "/api/v1/auth/login", {"username": "viewer", "password": viewer_pw})
+    api("GET", "/api/v1/security", expected=403)
     api("POST", "/api/v1/hub/reload/review", expected=403)
     api("POST", "/api/v1/hub/reload", expected=403)
     api("POST", "/api/v1/nodes/review", {"kind":"management","node_id":"test","revision":1,"grants":[]},403)
@@ -149,6 +151,14 @@ def exercise(d):
     assert not (d/"hub.sock").exists() and not (d/"hub.json").exists()
     print("PASS initial activation failure stops candidate and removes new config")
     result = apply()["reload"]
+    summary = api("GET", "/api/v1/security")
+    assert {c["kind"]: c["status"] for c in summary["checks"]} == {
+        "hub_policy": "verified",
+        "inventory": "verified",
+        "spoke": "unpublished",
+        "clock": "disabled",
+        "service": "disabled",
+    }, [(c["kind"], c["status"]) for c in summary["checks"]]
     assert result["peer_count"] == 2 and result["hub_role"] == "routed_hub"
     assert (d/"hub.sock").stat().st_mode & 0o777 == 0o600
     assert (d/"hub.json").stat().st_mode & 0o777 == 0o600
@@ -206,6 +216,9 @@ def exercise(d):
     print("PASS two real downloaded spokes, bidirectional management and LAN traffic, live diagnostics")
     good = (d/"hub.json").read_bytes()
     api("DELETE", f"/api/v1/lan-groups/{group}")
+    checks = api("GET", "/api/v1/security")["checks"]
+    assert next(c for c in checks if c["kind"] == "inventory")["status"] == "pending"
+    print("PASS authorized posture, viewer denial and pending LAN change")
     (d/"hub.fail").touch()
     failed = apply(502)
     assert "rollback_ok=true" in json.dumps(failed)

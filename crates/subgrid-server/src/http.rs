@@ -169,6 +169,8 @@ pub fn build_router(state: AppState) -> Router {
             "/console/sublink/device/{user_code}/deny",
             post(crate::http_sublink::console_sublink_device_deny),
         )
+        .route("/console/security", get(crate::posture::page))
+        .route("/api/v1/security", get(crate::posture::api))
         .route("/console/diagnostics", get(http_m4::console_diagnostics))
         .route(
             "/console/topology",

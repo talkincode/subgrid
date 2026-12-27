@@ -18,6 +18,12 @@ The server signs versioned per-spoke management policies using inventory identit
 
 The optional [managed host profile](host-assurance.md) keeps the controller unprivileged. A local systemd check gates startup and records clock and process health. The co-located server reads bounded status data for Prometheus. A separate offline Ed25519 release key binds archives to an approved repository, tag, commit, target and digest. Deployment trusts pre-provisioned public keys.
 
+## Security posture
+
+The [read-only security view](security-posture.md) separates inventory changes from enforcement evidence. It compares active nodes and LAN groups to the applied revision, binds the local policy helper’s report to that revision and socket, and compares imported spoke reports with the exact signed payloads. Trusted deployment automation supplies the sender identity and transports reports. The server neither polls remote shells nor applies rules from this view.
+
+When monitoring is enabled, the observer persists one compact entry per check in schema v8 metadata. Each observation batch and its audit events commit together. An authorized page read or scrape recomputes current status without changing this history. The metrics expose aggregate counts. The console and API require both audit and diagnostics access at operator level or above.
+
 ## Authoritative IPAM
 
 Subnetra's `privatePrefix()` accepts only canonical RFC 1918 prefixes (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). Subgrid rejects CGNAT (`100.64.0.0/10`) and overlapping prefixes.

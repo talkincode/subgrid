@@ -1,0 +1,114 @@
+#!/usr/bin/python3 -I
+"""Import one guard report from an authenticated host-management channel."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+import time
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--node", required=True, help="Node ID bound to the sender")
+    parser.add_argument("--hub", required=True)
+    parser.add_argument(
+        "--directory", type=Path, default=Path("/var/lib/subgrid/security-reports")
+    )
+    args = parser.parse_args()
+    os.umask(0o077)
+    require(re.fullmatch(r"node_[0-9a-f]{24}", args.node), "invalid inventory ID")
+    root = args.directory
+    meta = root.lstat()
+    require(
+        stat.S_ISDIR(meta.st_mode)
+        and meta.st_uid == os.geteuid()
+        and stat.S_IMODE(meta.st_mode) == 0o700,
+        "expected a dedicated private directory",
+    )
+    data = sys.stdin.buffer.read(4097)
+    require(len(data) <= 4096, "report too large")
+    row = json.loads(data)
+    allowed = {
+        "node_id",
+        "hub_id",
+        "checked_at",
+        "sample_ns",
+        "revision",
+        "repaired_at",
+        "payload_sha256",
+        "status",
+    }
+    require(isinstance(row, dict) and set(row) <= allowed, "invalid report fields")
+    require(
+        row["node_id"] == args.node and row["hub_id"] == args.hub, "unexpected sender"
+    )
+    stamp = row["sample_ns"]
+    require(
+        type(stamp) is int
+        and type(row["checked_at"]) is int
+        and row["checked_at"] == stamp // 10**9
+        and 0 <= int(time.time()) - row["checked_at"] <= 90,
+        "invalid report time",
+    )
+    require(row["status"] in ("verified", "drift", "unavailable"), "invalid status")
+    if row["status"] != "unavailable":
+        require(
+            type(row["revision"]) is int
+            and 0 < row["revision"] < 2**64
+            and re.fullmatch("[a-f0-9]{64}", row["payload_sha256"]),
+            "invalid policy evidence",
+        )
+    repaired = row.get("repaired_at")
+    require(
+        repaired is None or type(repaired) is int and 0 < repaired <= row["checked_at"],
+        "invalid repair time",
+    )
+    path = root / (args.node + ".json")
+    fd = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if path.exists() or path.is_symlink():
+            old = path.lstat()
+            require(
+                stat.S_ISREG(old.st_mode)
+                and old.st_uid == meta.st_uid
+                and old.st_nlink == 1
+                and old.st_size <= 4096
+                and stat.S_IMODE(old.st_mode) == 0o600,
+                "invalid prior report file",
+            )
+            previous = json.loads(path.read_bytes())
+            if row == previous:
+                return
+            require(stamp > previous["sample_ns"], "out-of-order report")
+        with tempfile.NamedTemporaryFile(dir=root, delete=False) as out:
+            tmp = Path(out.name)
+            try:
+                out.write(json.dumps(row).encode())
+                out.flush()
+                os.fsync(out.fileno())
+                os.replace(tmp, path)
+                os.fsync(fd)
+            finally:
+                tmp.unlink(missing_ok=True)
+    finally:
+        os.close(fd)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, TypeError, ValueError, OSError, RecursionError):
+        sys.exit(
+            "Guard report rejected. Check sender, format, freshness and destination."
+        )

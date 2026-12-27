@@ -63,6 +63,13 @@ def private(path, text, owner="subgrid"):
 def check_metrics(clock, service):
     with urlopen("http://127.0.0.1:18443/metrics", timeout=4) as r:
         body = r.read().decode().splitlines()
+    summary = api("GET", "/api/v1/security")
+    rows = {c["kind"]: c["status"] for c in summary["checks"]}
+    for kind, ok in [("clock", clock), ("service", service)]:
+        assert rows[kind] == ("verified" if ok else "unavailable"), (kind, rows)
+    if clock and service:
+        assert rows["hub_policy"] == "verified", rows
+        assert 'subgrid_security_checks{kind="hub_policy",status="verified"} 1' in body
     for name, value in [
         ("receipt_fresh", 1),
         ("clock_ok", clock),
@@ -106,11 +113,14 @@ def exercise():
         "subgrid-subnetrad",
         "subgrid-hub-policy",
         "subgrid-guard",
+        "subgrid-receive",
     ):
         install(src / name, Path("/usr/local/libexec") / name, "0755")
     for name in (
         "subnetrad.service",
         "subgrid-server.service",
+        "subgrid-hub-policy.service",
+        "subgrid-hub-policy.timer",
         "subgrid-host@.service",
         "subgrid-host@.timer",
         "subnetrad-spoke.service",
@@ -145,6 +155,7 @@ database = "/var/lib/subgrid/test.db"
 master_key_file = "/etc/subgrid/master"
 signing_key_file = "/etc/subgrid/signing"
 managed_host_checks = true
+managed_policy_checks = true
 [ipam]
 supernet = "10.70.0.0/16"
 default_hub_subnet = "10.70.0.0/24"
@@ -180,17 +191,22 @@ supervisor = "/usr/local/libexec/subgrid-subnetrad"
         check=True,
     )
     ctl("daemon-reload")
-    ctl("start", "subgrid-server")
-    for _ in range(50):
-        try:
-            api(
-                "POST",
-                "/api/v1/auth/login",
-                {"username": "admin", "password": admin_pw},
-            )
-            break
-        except ConnectionRefusedError:
-            time.sleep(0.1)
+
+    def start_controller():
+        ctl("start", "subgrid-server")
+        for _ in range(50):
+            try:
+                api(
+                    "POST",
+                    "/api/v1/auth/login",
+                    {"username": "admin", "password": admin_pw},
+                )
+                return
+            except ConnectionRefusedError:
+                time.sleep(0.1)
+        raise AssertionError("controller startup timed out")
+
+    start_controller()
     node = api(
         "POST",
         "/api/v1/nodes",
@@ -204,6 +220,7 @@ supervisor = "/usr/local/libexec/subgrid-subnetrad"
         201,
     )["node"]["id"]
     apply()
+    ctl("start", "subgrid-hub-policy")
     unit = "subgrid-host@subgrid.service"
     ctl("start", unit)
     check_metrics(1, 1)
@@ -337,6 +354,35 @@ supervisor = "/usr/local/libexec/subgrid-subnetrad"
     )
     print(
         "PASS missing policy blocks spoke, signed startup, restart and non-root live check"
+    )
+
+    reports = Path("/var/lib/subgrid/security-reports")
+    run("install", "-d", "-m0700", "-o", "subgrid", "-g", "subgrid", reports)
+    evidence = (guard / "guard.health.json").read_bytes()
+    for user in ("nobody", "subgrid"):
+        result = sp.run(
+            [
+                "runuser",
+                "-u",
+                user,
+                "--",
+                "/usr/local/libexec/subgrid-receive",
+                "--node",
+                node,
+                "--hub",
+                "hub-default",
+            ],
+            input=evidence,
+            timeout=5,
+        )
+        assert (result.returncode == 0) == (user == "subgrid")
+    receipt = reports / f"{node}.json"
+    assert receipt.owner() == "subgrid" and receipt.stat().st_mode & 0o777 == 0o600
+    start_controller()
+    checks = api("GET", "/api/v1/security")["checks"]
+    assert next(c for c in checks if c["target_id"] == node)["status"] == "verified"
+    print(
+        "PASS private guard import under service UID, unrelated UID denied and controller restart"
     )
 
 

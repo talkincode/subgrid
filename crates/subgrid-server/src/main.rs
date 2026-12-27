@@ -16,6 +16,7 @@ mod http_sublink;
 mod http_v02;
 mod http_wave4;
 mod lockfile;
+mod posture;
 mod reload;
 mod scheduler;
 mod security;

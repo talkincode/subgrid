@@ -591,6 +591,9 @@ fn render_prometheus(state: &AppState) -> Result<String, String> {
             "subgrid_background_runs_total{{job=\"{job}\",result=\"{result}\"}} {v}"
         );
     }
+    if state.cfg.server.managed_policy_checks {
+        crate::posture::metrics(state, &mut out)?;
+    }
     if state.cfg.server.managed_host_checks {
         managed_host_metrics(
             &mut out,
@@ -602,13 +605,13 @@ fn render_prometheus(state: &AppState) -> Result<String, String> {
 }
 
 #[derive(Deserialize)]
-struct HostReceipt {
-    checked_at: i64,
-    service_ok: bool,
-    clock_ok: bool,
+pub(crate) struct HostReceipt {
+    pub checked_at: i64,
+    pub service_ok: bool,
+    pub clock_ok: bool,
 }
 
-fn host_receipt(path: &std::path::Path, now: i64) -> Option<HostReceipt> {
+pub(crate) fn host_receipt(path: &std::path::Path, now: i64) -> Option<HostReceipt> {
     use std::io::Read;
     let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() > 1024 {

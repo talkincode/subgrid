@@ -73,12 +73,29 @@ def main():
     root = args.socket.parent
     lock = (root / "hub-policy.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX)
+    report = {"status": "unavailable"}
+    try:
+        supervise(args, root, report)
+    finally:
+        # Keep monitoring evidence separate from the activation receipt.
+        report["checked_at"] = int(time.time())
+        path = root / "hub-policy.health.json"
+        with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as tmp:
+            json.dump(report, tmp)
+        try:
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def supervise(args, root, report):
     receipt = root / "hub-policy.receipt"
     config = args.config.read_bytes()
     ports = json.loads(config)["listen_ports"]
     if args.action == "close":
         gate(ports, True)
         receipt.unlink(missing_ok=True)
+        report["status"] = "pending"
         return
     meta = args.baseline.lstat()
     require(
@@ -134,6 +151,14 @@ def main():
             for cmd in wanted:
                 query(sock, cmd)
         actual = rules(sock)
+        report.update(
+            status="drift",
+            socket_inode=st.st_ino,
+            socket_ctime_ns=st.st_ctime_ns,
+            config_sha256=hashlib.sha256(config).hexdigest(),
+            policy_sha256=hashlib.sha256(json.dumps(actual).encode()).hexdigest(),
+            drops=len(wanted),
+        )
         require(set(wanted).issubset(actual), "required destination drop missing")
         digest = hashlib.sha256(
             config + json.dumps([st.st_ino, st.st_ctime_ns, drops, actual]).encode()
@@ -155,6 +180,7 @@ def main():
             require(rules(sock) == actual, "policy changed during save")
             receipt.write_text(digest)
             gate(ports, False)
+        report["status"] = "verified"
         print("verified Hub policy", len(wanted), "destination drops")
 
 
