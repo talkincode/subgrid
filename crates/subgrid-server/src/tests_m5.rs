@@ -1,8 +1,8 @@
 //! End-to-end tests for Subgrid M5 covering all 5 mandatory acceptance dimensions:
 //! 1. Real TLS 1.3 mTLS handshake E2E (`rcgen` CA + server cert + pinned/unpinned/untrusted client certs)
-//!    with `subgrid-hub-agent` syncing, verifying Ed25519 signature, advancing HA epoch, and atomic UDS reload
+//!    with `subgrid-hub-agent` syncing, verifying Ed25519 signature, advancing HA epoch, and supervised restart
 //! 2. Failure paths: unpinned cert rejected (403), untrusted CA rejected at TLS handshake, stale epoch
-//!    rejected by `EpochGuard`, UDS reload failure triggers automatic rollback to `.prev`
+//!    rejected by `EpochGuard`, supervised restart failure triggers automatic rollback to `.prev`
 //! 3. Control-plane outage survival: unreachable control plane leaves live `config.json` completely untouched
 //! 4. Verified SQLite online backup & restore: valid backup + signed manifest -> restore succeeds;
 //!    tampered DB fails SHA-256; mismatched schema refused; stale backup refused unless `allow_stale`
@@ -22,16 +22,13 @@ use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use subgrid_core::crypto::MasterKey;
 use subgrid_core::signing::HubSigningKey;
 use subgrid_hub_agent::{AgentConfig, AgentEpochState, SyncOutcome, save_epoch_state, sync_once};
 use subgrid_store::auth::NewOperator;
 use subgrid_store::backup::{restore_verified_backup, verify_backup_files};
 use subgrid_store::{ALL_CAPABILITIES, LATEST_SCHEMA_VERSION, OperatorLevel, Store, now_unix};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 fn make_temp_dir(label: &str) -> PathBuf {
@@ -143,49 +140,6 @@ if [ "$1" = "--check" ] && [ "$2" = "--config" ] && [ -s "$3" ]; then exit 0; el
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     script
-}
-
-fn spawn_mock_uds(uds_path: &Path, fail_reload: Arc<AtomicBool>) {
-    let listener = UnixListener::bind(uds_path).unwrap();
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let fail = fail_reload.clone();
-            tokio::spawn(async move {
-                let (reader, mut writer) = stream.into_split();
-                let mut line = String::new();
-                let mut br = BufReader::new(reader);
-                let _ = br.read_line(&mut line).await;
-                let cmd = line.trim();
-                let reply = if cmd == "reload" {
-                    if fail.load(Ordering::SeqCst) {
-                        r#"{"ok":false,"error":"simulated reload failure"}"#.to_owned()
-                    } else {
-                        r#"{"ok":true}"#.to_owned()
-                    }
-                } else {
-                    json!({
-                        "schema_version": 1,
-                        "version": "0.9.0-test",
-                        "mode": "hub",
-                        "local_id": 1,
-                        "listen_port": 18020,
-                        "tun": "tun0",
-                        "peers": [],
-                        "counters": {}
-                    })
-                    .to_string()
-                };
-                let _ = writer.write_all(reply.as_bytes()).await;
-                let _ = writer
-                    .write_all(
-                        b"
-",
-                    )
-                    .await;
-                let _ = writer.shutdown().await;
-            });
-        }
-    });
 }
 
 async fn send_req(
@@ -380,16 +334,19 @@ async fn m5_mtls_agent_sync_epoch_guard_rollback_and_outage_survival() {
         .await;
     });
 
-    // Mock local subnetrad validator & UDS socket
+    crate::support::seed_peer(
+        &mut state.store.lock().unwrap(),
+        &state.master_key,
+        &state.cfg.default_hub.id,
+    );
     let check_bin = create_check_script(&dir);
     let uds_path = dir.join("s.sock");
-    let fail_reload = Arc::new(AtomicBool::new(false));
-    spawn_mock_uds(&uds_path, fail_reload.clone());
 
     let live_cfg_path = dir.join("hub-live-config.json");
     let state_path = dir.join("hub-agent-state.json");
     let pubkey_hex = state.signing_key.public_key_hex();
 
+    let (check_bin, supervisor) = crate::support::backend(&uds_path, &live_cfg_path, check_bin);
     let agent_cfg = AgentConfig {
         server_url: format!("https://127.0.0.1:{}", mtls_addr.port()),
         ca_cert_path: pki.ca_pem_path.clone(),
@@ -400,6 +357,7 @@ async fn m5_mtls_agent_sync_epoch_guard_rollback_and_outage_survival() {
         state_path: state_path.clone(),
         uds_socket: uds_path.clone(),
         subnetrad_bin: check_bin.clone(),
+        supervisor,
         interval_secs: 15,
         timeout_secs: 5,
     };
@@ -426,6 +384,18 @@ async fn m5_mtls_agent_sync_epoch_guard_rollback_and_outage_survival() {
             revision: 1
         }
     );
+
+    // An unchanged epoch cannot attest to a missing daemon.
+    let mut offline = agent_cfg.clone();
+    offline.uds_socket = dir.join("absent.sock");
+    assert!(matches!(
+        sync_once(&offline).await,
+        SyncOutcome::Rejected { .. }
+    ));
+    assert!(matches!(
+        sync_once(&agent_cfg).await,
+        SyncOutcome::NoOp { .. }
+    ));
 
     // 3. Unpinned CA-signed client cert is rejected with 403
     let mut unpinned_cfg = agent_cfg.clone();
@@ -507,18 +477,18 @@ async fn m5_mtls_agent_sync_epoch_guard_rollback_and_outage_survival() {
         2
     );
 
-    // 6. Simulate UDS reload failure -> automatic rollback preserves live config!
-    fail_reload.store(true, Ordering::SeqCst);
+    // 6. Simulate supervised restart failure -> automatic rollback preserves live config!
+    fs::write(uds_path.with_extension("fail"), "").unwrap();
     match sync_once(&agent_cfg).await {
         SyncOutcome::Rejected { reason } => {
             assert!(reason.contains("rolled back"), "got: {reason}");
         }
         other => panic!("expected rollback rejection, got {other:?}"),
     }
-    assert_eq!(fs::read(&live_cfg_path).unwrap(), live_bytes_e1);
+    assert!(fs::read(&live_cfg_path).unwrap() == live_bytes_e1);
 
-    // 7. Re-enable UDS reload -> agent advances cleanly to epoch 2
-    fail_reload.store(false, Ordering::SeqCst);
+    // 7. Re-enable supervised restart -> agent advances cleanly to epoch 2
+
     match sync_once(&agent_cfg).await {
         SyncOutcome::Applied { epoch, .. } => assert_eq!(epoch, 2),
         other => panic!("expected Applied epoch 2, got {other:?}"),
@@ -535,7 +505,8 @@ async fn m5_mtls_agent_sync_epoch_guard_rollback_and_outage_survival() {
         SyncOutcome::OutageKeptLive { .. } => {}
         other => panic!("expected OutageKeptLive during outage, got {other:?}"),
     }
-    assert_eq!(fs::read(&live_cfg_path).unwrap(), live_bytes_e2);
+    assert!(fs::read(&live_cfg_path).unwrap() == live_bytes_e2);
+    crate::support::check_and_stop(&dir, "hub-live-config.json", "s.sock").await;
 
     let _ = fs::remove_dir_all(&dir);
 }

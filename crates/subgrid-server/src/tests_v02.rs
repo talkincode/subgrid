@@ -521,9 +521,8 @@ fn repo_root() -> std::path::PathBuf {
 }
 
 #[test]
-fn sim_subnetrad_check_and_uds_reload_status_smoke() {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
+fn sim_subnetrad_check_and_datagram_status_smoke() {
+    use std::os::unix::net::UnixDatagram;
     use std::process::{Command, Stdio};
 
     let sim = repo_root().join("scripts/sim-subnetrad.py");
@@ -586,24 +585,19 @@ fn sim_subnetrad_check_and_uds_reload_status_smoke() {
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    let call = |cmd: &str| -> String {
-        let mut s = UnixStream::connect(&sock).unwrap();
-        s.write_all(format!("{cmd}\n").as_bytes()).unwrap();
-        s.shutdown(std::net::Shutdown::Write).unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
-        out
-    };
-    let reload: Value = serde_json::from_str(&call("reload")).unwrap();
-    assert_eq!(reload["ok"], true);
-    let status: Value = serde_json::from_str(&call("status --json")).unwrap();
+    let client = UnixDatagram::bind(dir.join("client")).unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    client.send_to(b"status --json\n", &sock).unwrap();
+    let mut buf = [0; 4096];
+    let n = client.recv(&mut buf).unwrap();
+    let status: Value = serde_json::from_slice(&buf[..n]).unwrap();
     assert_eq!(status["schema_version"], 1);
     assert_eq!(status["local_id"], 1);
     assert_eq!(status["listen_port"], 18020);
     assert_eq!(status["peers"][0]["id"], 3);
     assert!(status["peers"][0]["tx_packets"].as_u64().unwrap() > 0);
-    let unknown: Value = serde_json::from_str(&call("bogus")).unwrap();
-    assert_eq!(unknown["ok"], false);
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);

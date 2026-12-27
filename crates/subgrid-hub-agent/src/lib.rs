@@ -3,7 +3,7 @@
 //! Connects to `subgrid-server` over strict TLS 1.3 mTLS, verifies Ed25519
 //! signed `HubClusterSyncEnvelope` payloads, enforces monotonic HA fencing via
 //! `EpochGuard` persisted across restarts, applies updates atomically with
-//! `--check` + UDS `reload` + `status --json` rollback, and keeps the data plane
+//! `--check` + supervised restart + `status --json` rollback, and keeps the data plane
 //! completely untouched during control-plane outages.
 
 #![forbid(unsafe_code)]
@@ -21,11 +21,10 @@ use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use subgrid_control::Supervisor;
 use subgrid_core::cluster::{EpochDecision, EpochGuard, HubClusterSyncEnvelope};
 use subgrid_core::signing::HubVerifyingKey;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UnixStream};
-use tokio::process::Command;
+use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 #[derive(Clone, Debug)]
@@ -39,6 +38,7 @@ pub struct AgentConfig {
     pub state_path: PathBuf,
     pub uds_socket: PathBuf,
     pub subnetrad_bin: PathBuf,
+    pub supervisor: PathBuf,
     pub interval_secs: u64,
     pub timeout_secs: u64,
 }
@@ -281,133 +281,6 @@ pub fn save_epoch_state(path: &Path, state: &AgentEpochState) -> Result<(), Stri
     Ok(())
 }
 
-async fn send_uds_command(
-    socket_path: &Path,
-    command: &str,
-    timeout: Duration,
-) -> Result<String, String> {
-    let fut = async {
-        let mut stream = UnixStream::connect(socket_path)
-            .await
-            .map_err(|e| format!("UDS connect {} failed: {e}", socket_path.display()))?;
-        stream
-            .write_all(format!("{command}\n").as_bytes())
-            .await
-            .map_err(|e| format!("UDS write failed: {e}"))?;
-        stream
-            .shutdown()
-            .await
-            .map_err(|e| format!("UDS shutdown failed: {e}"))?;
-        let mut buf = Vec::new();
-        stream
-            .take(1024 * 1024)
-            .read_to_end(&mut buf)
-            .await
-            .map_err(|e| format!("UDS read failed: {e}"))?;
-        String::from_utf8(buf)
-            .map(|s| s.trim().to_owned())
-            .map_err(|e| format!("UDS UTF-8 error: {e}"))
-    };
-    tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| format!("UDS command '{command}' timed out"))?
-}
-
-async fn run_check_validator(
-    bin: &Path,
-    candidate: &Path,
-    timeout: Duration,
-) -> Result<(), String> {
-    let fut = async {
-        let output = Command::new(bin)
-            .arg("--check")
-            .arg("--config")
-            .arg(candidate)
-            .output()
-            .await
-            .map_err(|e| format!("failed to spawn {}: {e}", bin.display()))?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(format!(
-                "validator --check exited with {}: {}",
-                output.status,
-                stderr.trim()
-            ));
-        }
-        Ok(())
-    };
-    tokio::time::timeout(timeout, fut)
-        .await
-        .map_err(|_| "validator --check timed out".to_owned())?
-}
-
-async fn apply_config_atomic_with_rollback(
-    cfg: &AgentConfig,
-    candidate_json: &[u8],
-) -> Result<(), String> {
-    let timeout = Duration::from_secs(cfg.timeout_secs.max(2));
-    let prev_path = sibling_path(&cfg.config_path, ".prev");
-    let tmp_path = sibling_path(&cfg.config_path, ".tmp");
-
-    let had_prev = if cfg.config_path.exists() {
-        let existing =
-            fs::read(&cfg.config_path).map_err(|e| format!("failed to read live config: {e}"))?;
-        write_file_0600_fsync(&prev_path, &existing)?;
-        true
-    } else {
-        false
-    };
-
-    write_file_0600_fsync(&tmp_path, candidate_json)?;
-    if let Err(err) = run_check_validator(&cfg.subnetrad_bin, &tmp_path, timeout).await {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    fs::rename(&tmp_path, &cfg.config_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("atomic swap of {} failed: {e}", cfg.config_path.display())
-    })?;
-    fsync_parent_dir(&cfg.config_path);
-
-    // Reload and verify status --json over UDS; roll back on any error.
-    let reload_ok = async {
-        let resp = send_uds_command(&cfg.uds_socket, "reload", timeout).await?;
-        let lower = resp.to_ascii_lowercase();
-        if resp.is_empty() || lower.starts_with("err") || lower.starts_with("fail") {
-            return Err(format!("UDS reload rejected: {resp}"));
-        }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&resp)
-            && val.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
-        {
-            return Err(format!("UDS reload error: {resp}"));
-        }
-        let status_raw = send_uds_command(&cfg.uds_socket, "status --json", timeout).await?;
-        let status_val: serde_json::Value = serde_json::from_str(&status_raw)
-            .map_err(|e| format!("invalid status --json response: {e}"))?;
-        if status_val
-            .get("schema_version")
-            .and_then(serde_json::Value::as_u64)
-            != Some(1)
-        {
-            return Err("unexpected status --json schema_version".to_owned());
-        }
-        Ok(())
-    }
-    .await;
-
-    if let Err(err) = reload_ok {
-        if had_prev && prev_path.exists() {
-            let _ = fs::copy(&prev_path, &cfg.config_path);
-            fsync_parent_dir(&cfg.config_path);
-            let _ = send_uds_command(&cfg.uds_socket, "reload", timeout).await;
-        }
-        return Err(format!("live reload failed and rolled back: {err}"));
-    }
-
-    Ok(())
-}
-
 async fn send_heartbeat_best_effort(
     tls_cfg: Arc<ClientConfig>,
     cfg: &AgentConfig,
@@ -435,7 +308,7 @@ async fn send_heartbeat_best_effort(
 }
 
 /// Perform one full mTLS sync cycle with Ed25519 verification, `EpochGuard`
-/// fencing, atomic UDS reload, rollback on error, and outage survival.
+/// fencing, supervised restart, rollback on error, and outage survival.
 pub async fn sync_once(cfg: &AgentConfig) -> SyncOutcome {
     let tls_cfg = match build_mtls_client_config(
         &cfg.ca_cert_path,
@@ -454,7 +327,6 @@ pub async fn sync_once(cfg: &AgentConfig) -> SyncOutcome {
         }
     };
 
-    let mut state = load_epoch_state(&cfg.state_path);
     let timeout = Duration::from_secs(cfg.timeout_secs.max(2));
 
     let (status, body) = match mtls_request(
@@ -500,6 +372,7 @@ pub async fn sync_once(cfg: &AgentConfig) -> SyncOutcome {
     };
 
     if let Err(e) = envelope.verify(&verifying_key, Some(now_unix())) {
+        let state = load_epoch_state(&cfg.state_path);
         let reason = format!("Ed25519 cluster envelope verification failed: {e}");
         send_heartbeat_best_effort(
             tls_cfg,
@@ -513,6 +386,18 @@ pub async fn sync_once(cfg: &AgentConfig) -> SyncOutcome {
         return SyncOutcome::Rejected { reason };
     }
 
+    let supervisor = Supervisor {
+        config: &cfg.config_path,
+        socket: &cfg.uds_socket,
+        validator: &cfg.subnetrad_bin,
+        helper: &cfg.supervisor,
+        timeout,
+    };
+    let _lock = match supervisor.lock() {
+        Ok(lock) => lock,
+        Err(reason) => return SyncOutcome::Rejected { reason },
+    };
+    let mut state = load_epoch_state(&cfg.state_path);
     let decision = match EpochGuard::validate_incoming_epoch(
         state.last_epoch,
         state.last_revision,
@@ -535,7 +420,34 @@ pub async fn sync_once(cfg: &AgentConfig) -> SyncOutcome {
         }
     };
 
+    let pretty = match serde_json::to_vec_pretty(&envelope.config) {
+        Ok(v) => v,
+        Err(e) => {
+            return SyncOutcome::Rejected {
+                reason: format!("failed to render hub config.json: {e}"),
+            };
+        }
+    };
+
     if decision == EpochDecision::NoOp {
+        let verified = if envelope.config_sha256 != state.last_config_sha256 {
+            Err("signed config changed without a new revision".to_owned())
+        } else {
+            supervisor.check_running(&pretty).await
+        };
+        drop(_lock);
+        if let Err(reason) = verified {
+            send_heartbeat_best_effort(
+                tls_cfg,
+                cfg,
+                "degraded",
+                state.last_epoch,
+                state.last_revision,
+                &reason,
+            )
+            .await;
+            return SyncOutcome::Rejected { reason };
+        }
         send_heartbeat_best_effort(
             tls_cfg,
             cfg,
@@ -551,16 +463,16 @@ pub async fn sync_once(cfg: &AgentConfig) -> SyncOutcome {
         };
     }
 
-    let pretty = match serde_json::to_vec_pretty(&envelope.config) {
-        Ok(v) => v,
-        Err(e) => {
-            return SyncOutcome::Rejected {
-                reason: format!("failed to render hub config.json: {e}"),
-            };
-        }
+    let next = AgentEpochState {
+        last_epoch: envelope.epoch,
+        last_revision: envelope.config_revision,
+        last_config_sha256: envelope.config_sha256.clone(),
     };
-
-    if let Err(reason) = apply_config_atomic_with_rollback(cfg, &pretty).await {
+    if let Err(error) = supervisor
+        .apply(&pretty, || save_epoch_state(&cfg.state_path, &next))
+        .await
+    {
+        let reason = error.to_string();
         send_heartbeat_best_effort(
             tls_cfg,
             cfg,
@@ -573,13 +485,8 @@ pub async fn sync_once(cfg: &AgentConfig) -> SyncOutcome {
         return SyncOutcome::Rejected { reason };
     }
 
-    state.last_epoch = envelope.epoch;
-    state.last_revision = envelope.config_revision;
-    state.last_config_sha256 = envelope.config_sha256.clone();
-    if let Err(reason) = save_epoch_state(&cfg.state_path, &state) {
-        return SyncOutcome::Rejected { reason };
-    }
-
+    state = next;
+    drop(_lock);
     send_heartbeat_best_effort(
         tls_cfg,
         cfg,

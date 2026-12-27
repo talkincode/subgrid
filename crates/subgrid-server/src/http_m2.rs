@@ -1,7 +1,7 @@
 //! M2 HTTP/HTTPS API and SSR console handlers:
 //! - Node CRUD (preserving /32 IP & encrypted PSK on rename/retype)
 //! - LAN Groups CRUD & exported subnet validation
-//! - Atomic Hub config.json compile, --check, swap, UDS reload & rollback
+//! - Atomic Hub config.json compile, --check, swap, supervised restart & rollback
 //! - Single-use offline onboarding bundles (RouterOS .rsc + JSON)
 //! - Two-step review execution for high-risk M2 mutations
 
@@ -622,7 +622,9 @@ pub async fn api_nodes_review(
                 "hub.reload",
                 "hub",
                 hub_id.clone(),
-                format!("Compile, --check, atomic swap, and UDS reload hub {hub_id}"),
+                format!(
+                    "Compile, --check, atomic swap, and supervised restart of hub {hub_id} (brief forwarding interruption)"
+                ),
             )
         }
     };

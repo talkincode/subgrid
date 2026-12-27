@@ -1,6 +1,6 @@
 //! End-to-end tests for Subgrid M2 covering all 5 mandatory acceptance dimensions:
 //! 1. Node CRUD (rename/retype preserving /32 IP & encrypted PSK), lan_groups, RBAC, CSRF, two-step review
-//! 2. Atomic Hub config.json compile -> --check -> swap -> UDS reload -> status --json verify -> automatic rollback
+//! 2. Atomic Hub config.json compile -> --check -> swap -> supervised restart -> status --json verify -> automatic rollback
 //! 3. One-time offline onboarding bundles (RouterOS .rsc + JSON), single-use consume, replay & expiry rejection
 
 use crate::config::AppConfig;
@@ -11,14 +11,11 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use subgrid_core::crypto::{MasterKey, decrypt_psk};
 use subgrid_store::auth::NewOperator;
 use subgrid_store::{ALL_CAPABILITIES, OperatorCapability, OperatorLevel, Store};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixListener;
 use tower::ServiceExt;
 
 struct TestHarness {
@@ -469,83 +466,17 @@ async fn e2e_m2_atomic_hub_reload_check_swap_uds_and_rollback() {
     fs::write(&check_bin, script).unwrap();
     fs::set_permissions(&check_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Real Unix Domain Socket server reading live config.json on reload and answering status --json.
-    let fail_next_status = Arc::new(AtomicUsize::new(0));
-    let reload_count = Arc::new(AtomicUsize::new(0));
-    let uds_listener = UnixListener::bind(&uds_path).unwrap();
-    let uds_cfg_path: PathBuf = config_path.clone();
-    let uds_fail_flag = fail_next_status.clone();
-    let uds_reload_count = reload_count.clone();
-
-    let uds_task = tokio::spawn(async move {
-        let mut active_peers: Vec<Value> = Vec::new();
-        loop {
-            let Ok((mut stream, _)) = uds_listener.accept().await else {
-                break;
-            };
-            let mut buf = String::new();
-            let _ = stream.read_to_string(&mut buf).await;
-            let cmd = buf.trim();
-            if cmd == "reload" {
-                uds_reload_count.fetch_add(1, Ordering::SeqCst);
-                if let Ok(raw) = fs::read_to_string(&uds_cfg_path)
-                    && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
-                {
-                    active_peers = parsed["peers"]
-                        .as_array()
-                        .cloned()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|p| {
-                            json!({
-                                "id": p["id"],
-                                "name": p["name"],
-                                "endpoint": "",
-                                "endpoint_known": false,
-                                "allowed_src": p["allowed_src"],
-                                "lan_sources": p.get("lan_sources").cloned().unwrap_or(json!([])),
-                                "last_seen_wall_ns": 0,
-                                "last_seen_age_seconds": null,
-                                "online": false
-                            })
-                        })
-                        .collect();
-                }
-                let _ = stream.write_all(b"{\"ok\":true}\n").await;
-            } else if cmd == "status --json" {
-                let fail_mode = uds_fail_flag.swap(0, Ordering::SeqCst);
-                let resp = if fail_mode == 1 {
-                    json!({
-                        "schema_version": 1,
-                        "version": "0.10.0",
-                        "mode": "raw_direct",
-                        "local_id": 1,
-                        "listen_port": 18020,
-                        "tun": "snr0",
-                        "peers": [],
-                        "counters": {}
-                    })
-                } else {
-                    json!({
-                        "schema_version": 1,
-                        "version": "0.10.0",
-                        "mode": "raw_direct",
-                        "local_id": 1,
-                        "listen_port": 18020,
-                        "tun": "snr0",
-                        "peers": active_peers,
-                        "counters": { "auth_or_invalid": 0 }
-                    })
-                };
-                let _ = stream.write_all(resp.to_string().as_bytes()).await;
-            }
-            let _ = stream.shutdown().await;
-        }
-    });
-
+    let helper = crate::support::supervisor(&uds_path, &config_path);
+    let reload_count = || {
+        fs::read_to_string(uds_path.with_extension("sock.log"))
+            .unwrap()
+            .lines()
+            .count()
+    };
     let mut cfg = AppConfig::builtin_default();
     cfg.default_hub.config_path = config_path.to_string_lossy().into_owned();
     cfg.default_hub.uds_socket = uds_path.to_string_lossy().into_owned();
+    cfg.default_hub.supervisor = helper.to_string_lossy().into_owned();
     cfg.default_hub.subnetrad_bin = check_bin.to_string_lossy().into_owned();
 
     let h = setup_m2_harness(Some(cfg));
@@ -673,8 +604,8 @@ async fn e2e_m2_atomic_hub_reload_check_swap_uds_and_rollback() {
 
     // 3. Recovery / Rollback path: --check passes, swap happens, UDS status --json fails -> automatic rollback.
     fs::write(&check_mode_file, "ok").unwrap();
-    fail_next_status.store(1, Ordering::SeqCst);
-    let reloads_before = reload_count.load(Ordering::SeqCst);
+    fs::write(uds_path.with_extension("fail"), "").unwrap();
+    let reloads_before = reload_count();
 
     let (st, _, rb_body) = send(
         &h.app,
@@ -699,7 +630,7 @@ async fn e2e_m2_atomic_hub_reload_check_swap_uds_and_rollback() {
         known_good_bytes,
         "live config.json must be rolled back"
     );
-    assert_eq!(reload_count.load(Ordering::SeqCst), reloads_before + 2);
+    assert_eq!(reload_count(), reloads_before + 2);
 
     // Hub console SSR page renders snapshots cleanly in zh-CN.
     let (st, _, hub_html) = send(
@@ -713,9 +644,8 @@ async fn e2e_m2_atomic_hub_reload_check_swap_uds_and_rollback() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert!(hub_html.contains("rolled_back"));
-    assert!(hub_html.contains("Hub 原子热重载"));
+    assert!(hub_html.contains("Hub 受控重启"));
 
-    uds_task.abort();
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -844,7 +774,10 @@ async fn e2e_m2_one_time_offline_bundles_routeros_and_json() {
     assert_eq!(spoke_cfg["role"], "routed_spoke");
     assert_eq!(spoke_cfg["local_id"], 3);
     assert_eq!(spoke_cfg["peers"][0]["psk"], expected_psk);
-    assert_eq!(spoke_cfg["remote_routes"], json!(["192.168.20.0/24"]));
+    assert_eq!(
+        spoke_cfg["remote_routes"],
+        json!(["10.70.0.0/24", "192.168.20.0/24"])
+    );
 
     // 3. Expired bundle token returns 410 Gone; unknown token returns 404 Not Found.
     let (st, _, create_exp) = send(

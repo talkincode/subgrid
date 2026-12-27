@@ -20,8 +20,7 @@ use subgrid_core::crypto::MasterKey;
 use subgrid_store::auth::NewOperator;
 use subgrid_store::nodes::NewNode;
 use subgrid_store::{ALL_CAPABILITIES, OperatorCapability, OperatorLevel, Store};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::{TcpListener, UnixDatagram};
 use tower::ServiceExt;
 
 struct M4Harness {
@@ -70,20 +69,17 @@ async fn setup_m4_harness() -> M4Harness {
         .to_string(),
     ));
     let payload_for_task = uds_payload.clone();
-    let listener = UnixListener::bind(&uds_path).unwrap();
+    let listener = UnixDatagram::bind(&uds_path).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&uds_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let payload_arc = payload_for_task.clone();
-            tokio::spawn(async move {
-                let (reader, mut writer) = stream.into_split();
-                let mut line = String::new();
-                let mut br = BufReader::new(reader);
-                let _ = br.read_line(&mut line).await;
-                let body = payload_arc.lock().unwrap().clone();
-                let _ = writer.write_all(body.as_bytes()).await;
-                let _ = writer.write_all(b"\n").await;
-                let _ = writer.shutdown().await;
-            });
+        let mut buf = [0u8; 4096];
+        while let Ok((n, from)) = listener.recv_from(&mut buf).await {
+            assert_eq!(&buf[..n], b"status --json\n");
+            let body = payload_for_task.lock().unwrap().clone();
+            let _ = listener
+                .send_to(body.as_bytes(), from.as_pathname().unwrap())
+                .await;
         }
     });
 

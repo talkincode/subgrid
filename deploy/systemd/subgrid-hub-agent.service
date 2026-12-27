@@ -21,6 +21,7 @@ ExecStart=/usr/local/bin/subgrid-hub-agent daemon \
   --state-path /var/lib/subgrid/agent-epoch-state.json \
   --uds-socket /run/subnetra/subnetra.sock \
   --subnetrad-bin /usr/local/bin/subnetrad \
+  --supervisor /usr/local/libexec/subgrid-subnetrad \
   --interval 15
 Restart=always
 RestartSec=5s
@@ -44,7 +45,7 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 SystemCallArchitectures=native
 ReadOnlyPaths=/etc/subgrid
-ReadWritePaths=/var/lib/subgrid /run/subnetra /etc/subnetra
+ReadWritePaths=/var/lib/subgrid -/run/subnetra /etc/subnetra
 
 [Install]
 WantedBy=multi-user.target

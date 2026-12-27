@@ -108,6 +108,8 @@ pub struct HubConfig {
     pub config_path: String,
     #[serde(default = "default_subnetrad_bin")]
     pub subnetrad_bin: String,
+    #[serde(default)]
+    pub supervisor: String,
     #[serde(default = "default_probe_bin")]
     pub probe_bin: String,
     #[serde(default = "default_true")]
@@ -259,6 +261,7 @@ impl AppConfig {
                 uds_socket: "/run/subnetra/subnetra.sock".to_owned(),
                 config_path: "/etc/subnetra/config.json".to_owned(),
                 subnetrad_bin: "subnetrad".to_owned(),
+                supervisor: String::new(),
                 probe_bin: "subgrid-probe".to_owned(),
                 obfuscate: true,
             },
@@ -367,6 +370,11 @@ impl AppConfig {
         }
         if self.default_hub.subnetrad_bin.trim().is_empty() {
             return Err("default_hub.subnetrad_bin must not be empty".to_owned());
+        }
+        if !self.default_hub.supervisor.is_empty()
+            && !Path::new(&self.default_hub.supervisor).is_absolute()
+        {
+            return Err("default_hub.supervisor must be an absolute executable path".to_owned());
         }
         if self.default_hub.probe_bin.trim().is_empty() {
             return Err("default_hub.probe_bin must not be empty".to_owned());

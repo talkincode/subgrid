@@ -409,6 +409,8 @@ pub struct SubnetraNodeConfig {
     pub local_tun_ip: Option<String>,
     pub local_tun_mtu: u16,
     pub listen_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub listen_ports: Option<Vec<u16>>,
     pub obfuscate: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_routes: Option<Vec<String>>,
@@ -447,6 +449,21 @@ pub fn validate_lan_groups(
     Ok(())
 }
 
+/// Returns Subnetra's 3 non-adjacent listen ports anchored at `primary`
+/// (matching `DEFAULT_LISTEN_PORTS` offsets `+0, +3, +6`).
+pub fn default_hub_listen_ports(primary: u16) -> Vec<u16> {
+    if primary == 0 {
+        return vec![0];
+    }
+    let mut ports = vec![primary];
+    for offset in [3u16, 6u16] {
+        if let Some(p) = primary.checked_add(offset) {
+            ports.push(p);
+        }
+    }
+    ports
+}
+
 /// Builds a hub configuration (switches automatically to `routed_hub` when exports or groups exist).
 pub fn build_hub_config(
     virtual_subnet: Ipv4Cidr,
@@ -474,10 +491,11 @@ pub fn build_hub_config(
         local_tun_ip: None,
         local_tun_mtu,
         listen_port,
+        listen_ports: Some(default_hub_listen_ports(listen_port)),
         obfuscate,
         local_routes: None,
         remote_routes: None,
-        lan_groups: if has_routing { lan_groups } else { None },
+        lan_groups: has_routing.then(|| lan_groups.unwrap_or_default()),
         peers,
     };
     verify_unique_psks(&cfg)?;
@@ -548,13 +566,14 @@ pub fn build_spoke_config(input: &SpokeBundleInput) -> Result<SubnetraNodeConfig
         remote_routes.push(cidr.to_string());
     }
 
-    let hub_ip = Ipv4Addr::from(input.virtual_subnet.network() | u32::from(input.hub_local_id));
-    let is_routed = !local_routes.is_empty() || input.node_type == NodeType::NetworkDevice;
+    let is_routed = !local_routes.is_empty()
+        || !remote_routes.is_empty()
+        || input.node_type == NodeType::NetworkDevice;
     let hub_peer = SubnetraPeerConfig {
         id: input.hub_local_id,
         name: "hub".to_owned(),
         endpoint: Some(input.hub_endpoint.trim().to_owned()),
-        allowed_src: Ipv4Cidr::host(hub_ip).to_string(),
+        allowed_src: input.virtual_subnet.to_string(),
         lan_sources: if remote_routes.is_empty() {
             None
         } else {
@@ -563,6 +582,12 @@ pub fn build_spoke_config(input: &SpokeBundleInput) -> Result<SubnetraNodeConfig
         psk: input.psk.to_ascii_lowercase(),
     };
 
+    if is_routed {
+        // Wire v1 requires the management routes first. Only imports belong
+        // in the uplink peer's lan_sources, never the management subnet.
+        local_routes.insert(0, input.overlay_ip.to_string());
+        remote_routes.insert(0, input.virtual_subnet.to_string());
+    }
     let cfg = SubnetraNodeConfig {
         role: if is_routed {
             "routed_spoke".to_owned()
@@ -573,7 +598,8 @@ pub fn build_spoke_config(input: &SpokeBundleInput) -> Result<SubnetraNodeConfig
         virtual_subnet: input.virtual_subnet.to_string(),
         local_tun_ip: Some(input.overlay_ip.to_string()),
         local_tun_mtu: input.mtu,
-        listen_port: 0,
+        listen_port: 18020,
+        listen_ports: None,
         obfuscate: input.obfuscate,
         local_routes: if local_routes.is_empty() {
             None
@@ -687,14 +713,14 @@ pub fn render_routeros_rsc(input: &SpokeBundleInput) -> Result<String, CoreError
         input.virtual_subnet
     ));
     if let Some(exports) = &cfg.local_routes {
-        for cidr in exports {
+        for cidr in exports.iter().skip(1) {
             out.push_str(&format!(
                 ":do {{ add list=\"subgrid-lan-exports\" address=\"{cidr}\" comment=\"subgrid:{safe_name}:export\" }} on-error={{}}\n"
             ));
         }
     }
     if let Some(remotes) = &cfg.remote_routes {
-        for cidr in remotes {
+        for cidr in remotes.iter().skip(1) {
             out.push_str(&format!(
                 ":do {{ add list=\"subgrid-lan-remotes\" address=\"{cidr}\" comment=\"subgrid:{safe_name}:remote\" }} on-error={{}}\n"
             ));
@@ -704,7 +730,7 @@ pub fn render_routeros_rsc(input: &SpokeBundleInput) -> Result<String, CoreError
     if let Some(remotes) = &cfg.remote_routes {
         out.push_str("\n# 3. Static routes toward peer LANs via Subnetra hub gateway\n");
         out.push_str("/ip/route\n");
-        for cidr in remotes {
+        for cidr in remotes.iter().skip(1) {
             out.push_str(&format!(
                 ":do {{ add dst-address=\"{cidr}\" gateway=\"{hub_ip}\" comment=\"subgrid:{safe_name}:remote\" }} on-error={{}}\n"
             ));
@@ -816,6 +842,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hub.role, "routed_hub");
+        assert_eq!(hub.listen_ports, Some(vec![18020, 18023, 18026]));
         assert_eq!(hub.lan_groups, Some(vec![vec![3]]));
 
         let input = SpokeBundleInput {
@@ -896,8 +923,8 @@ pub fn render_spoke_provision_script(
         ));
     }
     let name = &input.node_name;
-    let remotes: Vec<String> = cfg.remote_routes.clone().unwrap_or_default();
-    let exports: Vec<String> = cfg.local_routes.clone().unwrap_or_default();
+    let remotes = &input.remote_routes;
+    let exports = &input.local_routes;
 
     let mut out = String::new();
     out.push_str("#!/bin/sh\n");
@@ -963,7 +990,7 @@ pub fn render_spoke_provision_script(
     out.push_str("echo \"wrote $SG_CONF (0600)\"\n\n");
 
     let route_lines = |out: &mut String| {
-        for cidr in &remotes {
+        for cidr in remotes {
             out.push_str(&format!(
                 "ip route replace {cidr} via {hub_ip} dev \"$TUN_DEV\" 2>/dev/null || echo \"note: add route {cidr} via {hub_ip} after $TUN_DEV is up\" >&2\n"
             ));

@@ -68,5 +68,8 @@ listen_port = 18020
 uds_socket = "/run/subnetra/subnetra.sock"
 config_path = "/etc/subnetra/config.json"
 subnetrad_bin = "subnetrad"
+# Absolute path to an administrator-installed executable. Omit for monitoring only.
+# It receives one argument (restart or stop). See docs/operations.md.
+supervisor = "/usr/local/libexec/subgrid-subnetrad"
 probe_bin = "subgrid-probe"
 obfuscate = true

@@ -278,6 +278,17 @@ impl Store {
         .ok_or(StoreError::NotFound)
     }
 
+    /// Commit revision, node versions, snapshot and audit together after live verification.
+    pub fn record_verified_activation<T>(
+        &self,
+        record: impl FnOnce(&Self) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let receipt = record(self)?;
+        tx.commit()?;
+        Ok(receipt)
+    }
+
     pub fn set_hub_config_revision(&self, hub_id: &str, revision: i64) -> Result<(), StoreError> {
         let changed = self.conn.execute(
             "UPDATE hubs SET config_revision = ?1 WHERE id = ?2",

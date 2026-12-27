@@ -33,7 +33,7 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 SystemCallArchitectures=native
 ReadOnlyPaths=/etc/subgrid
-ReadWritePaths=/var/lib/subgrid /run/subnetra /etc/subnetra
+ReadWritePaths=/var/lib/subgrid -/run/subnetra /etc/subnetra
 
 [Install]
 WantedBy=multi-user.target

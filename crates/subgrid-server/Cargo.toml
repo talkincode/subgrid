@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+subgrid-control = { path = "../subgrid-control" }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "form", "query", "tokio"] }
 base64 = "0.22"
 ciborium = "0.2"

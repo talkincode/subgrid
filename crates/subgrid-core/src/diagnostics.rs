@@ -182,6 +182,13 @@ impl DropCounters {
         let mut out = Self::default();
         for (k, &v) in raw {
             let lower = k.to_ascii_lowercase();
+            // Subnetra v1 reports these successful events alongside drops.
+            if matches!(
+                lower.as_str(),
+                "keepalive_rx" | "keepalive_tx" | "udp_endpoint_learned"
+            ) {
+                continue;
+            }
             if lower.contains("replay") {
                 out.replay_drops = out.replay_drops.saturating_add(v);
             } else if lower.contains("auth")
@@ -195,7 +202,8 @@ impl DropCounters {
             } else if lower.contains("mtu") || lower.contains("oversize") || lower.contains("frag")
             {
                 out.mtu_drops = out.mtu_drops.saturating_add(v);
-            } else if lower.contains("route")
+            } else if lower.contains("drop_rule")
+                || lower.contains("route")
                 || lower.contains("policy")
                 || lower.contains("acl")
                 || lower.contains("allowed_src")
@@ -677,6 +685,19 @@ mod tests {
         let unreach_assessment =
             evaluate_peer_diagnostics(&nat_sample, Some(&mem), Some(&failed_probe), &t);
         assert_eq!(unreach_assessment.root_cause, RootCause::Unreachable);
+    }
+
+    #[test]
+    fn v1_liveness_events_are_not_drops() {
+        let raw = BTreeMap::from([
+            ("keepalive_rx".to_string(), 10),
+            ("keepalive_tx".to_string(), 5),
+            ("udp_endpoint_learned".to_string(), 3),
+            ("drop_udp_drop_rule".to_string(), 2),
+        ]);
+        let drops = DropCounters::from_raw_map(&raw);
+        assert_eq!(drops.total(), 2);
+        assert_eq!(drops.route_drops, 2);
     }
 
     #[test]

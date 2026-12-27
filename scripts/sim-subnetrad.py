@@ -9,15 +9,8 @@ Two modes, mirroring the real subnetrad control surface used by subgrid-server:
       Exit 0 when valid, 1 otherwise (errors on stderr).
 
   sim-subnetrad.py --uds <socket> --config <config.json>
-      Serve the local 0600 Unix Domain Socket control protocol. Each connection
-      carries one newline-terminated command:
-        reload         re-read the live config.json and answer {"ok":true}
-        status --json  emit a schema_version=1 status document with realistic,
-                       evolving per-peer telemetry (healthy / degraded /
-                       one-way NAT patterns) so passive diagnostics look alive
-        save           answer {"ok":true}
-        policy ...     answer {"ok":true}
-
+      Serve v1 status datagrams on an owner-only socket. SIGHUP simulates
+      the supervisor restart by re-reading the config and rebinding the socket.
 Only the Python 3 standard library is used (works on macOS and Linux).
 No secrets are ever printed.
 """
@@ -220,84 +213,50 @@ class Simulator:
                 },
             }
 
-    def handle(self, command):
-        cmd = command.strip()
-        if cmd == "reload":
-            try:
-                cfg = self.load()
-            except ValueError as exc:
-                return json.dumps({"ok": False, "error": str(exc)})
-            with self.lock:
-                self.live = cfg
-                self.reload_count += 1
-            return json.dumps({"ok": True})
-        if cmd == "status --json":
-            return json.dumps(self.status())
-        if cmd == "save" or cmd.startswith("policy"):
-            return json.dumps({"ok": True})
-        return json.dumps({"ok": False, "error": "unknown command"})
-
     def serve(self):
-        self.live = self.load()
-        if os.path.exists(self.uds_path):
-            os.unlink(self.uds_path)
-        parent = os.path.dirname(self.uds_path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        old_umask = os.umask(0o077)
-        try:
-            srv.bind(self.uds_path)
-        finally:
-            os.umask(old_umask)
-        os.chmod(self.uds_path, 0o600)
-        srv.listen(16)
-        srv.settimeout(0.5)
-        stop = {"flag": False}
+        os.makedirs(os.path.dirname(self.uds_path) or ".", exist_ok=True)
+        os.umask(0o177)
+        stopping = False
+        restarting = False
 
-        def _stop(_sig, _frm):
-            stop["flag"] = True
+        def control(sig, _frame):
+            nonlocal stopping, restarting
+            if sig == signal.SIGHUP:
+                restarting = True
+            else:
+                stopping = True
 
-        signal.signal(signal.SIGTERM, _stop)
-        signal.signal(signal.SIGINT, _stop)
-        sys.stderr.write("sim-subnetrad listening on %s (config %s)\n" % (self.uds_path, self.config_path))
-        sys.stderr.flush()
-        try:
-            while not stop["flag"]:
-                try:
-                    conn, _ = srv.accept()
-                except socket.timeout:
-                    continue
-                with conn:
-                    conn.settimeout(3)
-                    data = b""
-                    try:
-                        while not data.endswith(b"\n") and len(data) < 65536:
-                            chunk = conn.recv(4096)
-                            if not chunk:
-                                break
-                            data += chunk
-                        resp = self.handle(data.decode("utf-8", "replace"))
-                        conn.sendall(resp.encode("utf-8"))
-                        conn.shutdown(socket.SHUT_WR)
-                    except OSError:
-                        pass
-        finally:
-            srv.close()
-            try:
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, control)
+        while not stopping:
+            restarting = False
+            self.live = self.load()
+            self.peer_state.clear()
+            if os.path.exists(self.uds_path):
                 os.unlink(self.uds_path)
-            except OSError:
-                pass
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as srv:
+                srv.bind(self.uds_path)
+                os.chmod(self.uds_path, 0o600)
+                srv.settimeout(0.1)
+                while not stopping and not restarting:
+                    try:
+                        command, sender = srv.recvfrom(4097)
+                        if sender and command.strip() == b"status --json":
+                            srv.sendto(json.dumps(self.status()).encode(), sender)
+                    except (socket.timeout, FileNotFoundError, ConnectionRefusedError):
+                        continue
+            os.unlink(self.uds_path)
+            self.reload_count += 1
 
 
 def main(argv):
     parser = argparse.ArgumentParser(description="Subnetra data-plane simulator for Subgrid development")
-    parser.add_argument("--check", metavar="CONFIG", help="validate a candidate config.json and exit")
+    parser.add_argument("--check", nargs="?", const=True, metavar="CONFIG", help="validate a candidate config.json and exit")
     parser.add_argument("--uds", metavar="PATH", help="serve the control UDS at PATH")
     parser.add_argument("--config", metavar="PATH", help="live config.json used by the UDS server")
     args = parser.parse_args(argv)
     if args.check:
-        errors = validate_config(args.check)
+        errors = validate_config(args.config if args.check is True else args.check)
         if errors:
             for err in errors:
                 sys.stderr.write("sim-subnetrad --check: %s\n" % err)

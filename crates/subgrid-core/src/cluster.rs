@@ -457,6 +457,7 @@ mod tests {
             local_tun_ip: Some("10.70.0.1/24".to_owned()),
             local_tun_mtu: 1400,
             listen_port: 18020,
+            listen_ports: None,
             obfuscate: true,
             local_routes: None,
             remote_routes: None,

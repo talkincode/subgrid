@@ -1,7 +1,7 @@
 //! Real compiled-binary E2E tests for:
 //! 1. `subgrid-ctl backup-verify` and `subgrid-ctl restore` (valid, tampered, stale vs `--allow-stale`)
 //! 2. `subgrid-hub-agent sync-once` over real TLS 1.3 mTLS against a live `subgrid-server` process,
-//!    including `0600` config write, `--check` + UDS reload, epoch persistence, and control-plane outage survival.
+//!    including `0600` config write, `--check` + supervised restart, epoch persistence, and control-plane outage survival.
 
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, ExtendedKeyUsagePurpose, IsCa, KeyPair,
@@ -13,16 +13,14 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+mod support;
 use std::time::Duration;
 use subgrid_core::cluster::{ClusterRole, HaPattern};
 use subgrid_core::crypto::encode_hex;
 use subgrid_core::signing::HubSigningKey;
 use subgrid_store::cluster::NewRemoteHub;
 use subgrid_store::{Store, now_unix};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
 
 fn server_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_subgrid-server"))
@@ -313,7 +311,7 @@ async fn subgrid_hub_agent_binary_mtls_sync_once_and_outage_survival_e2e() {
     let db_path = tmp.join("subgrid.db");
     let now = now_unix();
     {
-        let store = Store::open(&db_path).unwrap();
+        let mut store = Store::open(&db_path).unwrap();
         store
             .ensure_default_hub(
                 "hub-default",
@@ -327,6 +325,11 @@ async fn subgrid_hub_agent_binary_mtls_sync_once_and_outage_survival_e2e() {
                 now,
             )
             .unwrap();
+        support::seed_peer(
+            &mut store,
+            &subgrid_core::crypto::MasterKey::load_file(&master_key_path, true).unwrap(),
+            "hub-default",
+        );
         store
             .register_remote_hub(
                 NewRemoteHub {
@@ -406,35 +409,6 @@ config_path = "{hcfg}"
 
     // 4. Start mock UDS listener and executable mock subnetrad script (--check exits 0).
     let uds_path = tmp.join("r.sock");
-    let uds_listener = UnixListener::bind(&uds_path).unwrap();
-    let reload_seen = Arc::new(AtomicBool::new(false));
-    let reload_seen_bg = reload_seen.clone();
-    let uds_task = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = uds_listener.accept().await else {
-                break;
-            };
-            let flag = reload_seen_bg.clone();
-            tokio::spawn(async move {
-                let (r, mut w) = stream.into_split();
-                let mut reader = BufReader::new(r);
-                let mut line = String::new();
-                if reader.read_line(&mut line).await.is_ok() {
-                    let cmd = line.trim();
-                    if cmd.starts_with("reload") {
-                        flag.store(true, Ordering::SeqCst);
-                        let _ = w.write_all(b"ok\n").await;
-                    } else if cmd.starts_with("status") {
-                        let _ = w
-                            .write_all(b"{\"schema_version\":1,\"local_id\":1,\"peers\":[]}\n")
-                            .await;
-                    } else {
-                        let _ = w.write_all(b"ok\n").await;
-                    }
-                }
-            });
-        }
-    });
 
     let mock_subnetrad = tmp.join("mock-subnetrad.sh");
     fs::write(&mock_subnetrad, "#!/bin/sh\nexit 0\n").unwrap();
@@ -442,6 +416,7 @@ config_path = "{hcfg}"
 
     let agent_cfg_path = tmp.join("remote-config.json");
     let agent_state_path = tmp.join("remote-state.json");
+    let (validator, supervisor) = support::backend(&uds_path, &agent_cfg_path, mock_subnetrad);
     let mtls_url = format!("https://127.0.0.1:{mtls_port}");
 
     // 5. Run real compiled subgrid-hub-agent sync-once over TLS 1.3 mTLS!
@@ -455,7 +430,8 @@ config_path = "{hcfg}"
         let agent_cfg_path = agent_cfg_path.clone();
         let agent_state_path = agent_state_path.clone();
         let uds_path = uds_path.clone();
-        let mock_subnetrad = mock_subnetrad.clone();
+        let validator = validator.clone();
+        let supervisor = supervisor.clone();
         move || {
             Command::new(&agent_bin)
                 .args([
@@ -474,10 +450,12 @@ config_path = "{hcfg}"
                     agent_cfg_path.to_str().unwrap(),
                     "--state-path",
                     agent_state_path.to_str().unwrap(),
+                    "--supervisor",
+                    supervisor.to_str().unwrap(),
                     "--uds-socket",
                     uds_path.to_str().unwrap(),
                     "--subnetrad-bin",
-                    mock_subnetrad.to_str().unwrap(),
+                    validator.to_str().unwrap(),
                 ])
                 .output()
                 .unwrap()
@@ -495,8 +473,6 @@ config_path = "{hcfg}"
     assert!(agent_cfg_path.exists(), "config.json should be written");
     let cfg_mode = fs::metadata(&agent_cfg_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(cfg_mode, 0o600, "config.json must have 0600 permissions");
-    assert!(reload_seen.load(Ordering::SeqCst), "UDS reload must run");
-
     let state_json = fs::read_to_string(&agent_state_path).unwrap();
     assert!(state_json.contains("\"last_epoch\": 1") || state_json.contains("\"last_epoch\":1"));
     let live_cfg_before_outage = fs::read(&agent_cfg_path).unwrap();
@@ -525,10 +501,12 @@ config_path = "{hcfg}"
                 agent_cfg_path.to_str().unwrap(),
                 "--state-path",
                 agent_state_path.to_str().unwrap(),
+                "--supervisor",
+                supervisor.to_str().unwrap(),
                 "--uds-socket",
                 uds_path.to_str().unwrap(),
                 "--subnetrad-bin",
-                mock_subnetrad.to_str().unwrap(),
+                validator.to_str().unwrap(),
             ])
             .output()
             .unwrap()
@@ -548,12 +526,12 @@ config_path = "{hcfg}"
         "expected outage_kept_live outcome JSON"
     );
     let live_cfg_after_outage = fs::read(tmp.join("remote-config.json")).unwrap();
-    assert_eq!(
-        live_cfg_before_outage, live_cfg_after_outage,
+    support::check_and_stop(&tmp, "remote-config.json", "r.sock").await;
+    assert!(
+        live_cfg_before_outage == live_cfg_after_outage,
         "live config.json must remain untouched during control-plane outage"
     );
 
-    uds_task.abort();
     let _ = fs::remove_dir_all(&tmp);
 }
 

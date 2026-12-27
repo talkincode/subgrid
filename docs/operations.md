@@ -19,6 +19,31 @@ Install the four release binaries from `target/release/` to `/usr/local/bin/`:
 - `subgrid-probe` — Isolated read-only active TCP/ICMP/PMTU probe binary
 - `subgrid-hub-agent` — Remote Hub TLS 1.3 mTLS sync daemon
 
+## Subnetra v1 activation
+
+Subnetra v0.11.3 uses an owner-only `AF_UNIX/SOCK_DGRAM` control socket. The server and agent query `status --json`. Neither sends a `reload` command. Run one writer per Hub. Allow a maintenance window for the restart and the time needed to relearn spoke endpoints. The file replacement is atomic but forwarding pauses.
+
+1. Install a matching `subnetrad` binary on the Hub. Use the 128-peer build for more than 32 peers. Use the same binary, config path and socket in the service and in Subgrid. The service must load the candidate from the configured path on startup. Keep the config, its `.prev` file and the socket at mode 0600. Protect the config and runtime directories with mode 0700. The controller must own the socket or run as its owner and be able to create a private reply directory beside it.
+2. With the example systemd units, use the dedicated service identity for both the local supervisor client and the daemon. For a systemd-managed daemon set `User=subgrid`, `Group=subgrid`, `RuntimeDirectory=subnetra`, `RuntimeDirectoryMode=0700` and `RuntimeDirectoryPreserve=yes` in its service override. Retain the daemon's TUN access and startup network capability. Create both directories before bootstrapping and arrange for the runtime directory to exist on boot. Keep the socket path visible in both mount namespaces. Never grant network administration capabilities to the control plane.
+3. Install [the example helper](../deploy/systemd/subgrid-subnetrad) root-owned, mode 0755, at `/usr/local/libexec/subgrid-subnetrad`. The service account needs noninteractive service-manager authorization limited to restart and stop of `subnetrad.service`. The helper accepts one argument, `restart` or `stop`, and receives `SUBNETRA_CONFIG` and `SUBNETRA_SOCK`. Its exit status must reflect completion. A different service manager can supply its own fixed executable. Never use the acceptance helper in production.
+4. Set `[default_hub].supervisor` in the server TOML and `--supervisor` on the agent to the helper's absolute path. An omitted server setting leaves monitoring available and blocks activation before replacement. A new socket must appear after restart. The primary port, Hub ID, exact peer IDs, names, source prefixes and LAN exports must match before success. Status does not expose keys or LAN groups. Verify actual traffic across an allowed and a denied route as part of deployment.
+5. Keep durable isolation in the managed configuration or host firewall. Subnetra does not restore ad hoc `policy add` rules from `save` on startup. Subgrid does not replay manual overrides. A zero-peer configuration is rejected by the daemon. If retiring the last peer, explicitly stop the Hub service and verify forwarding has ceased. A failed preflight leaves the existing daemon and config active.
+6. On failure after publication, check the reported `rollback_ok`, the live config and the traffic paths. An unverified recovery requires operator attention. A failed first activation removes the candidate and requests a stop. The controller does not advance the revision or epoch on failure.
+
+### Real-daemon acceptance
+
+See the [v0.11.3 acceptance record](subnetra-v1-acceptance.md). Run in a disposable Linux container with only loopback networking, TUN, iproute2, ping, Python 3.9 or later with pidfd support, Rust and local dependencies. The network-namespace test requires permission to create and enter two network namespaces and configure their interfaces. Keep production configs and devices out of this environment. Set `SUBGRID_REAL_SUBNETRAD` to the absolute path of the stock v0.11.3 binary.
+
+```sh
+cargo build --workspace --locked
+export SUBGRID_SERVER="$PWD/target/debug/subgrid-server"
+python3 scripts/acceptance/subnetra.py
+cargo test -p subgrid-server --bin subgrid-server m5_mtls_agent -- --nocapture
+cargo test -p subgrid-server --test binaries_e2e subgrid_hub_agent_binary -- --nocapture
+```
+
+The HTTP test uses synthetic nodes, admin and viewer accounts, review confirmation, two downloaded spoke bundles, real TUN traffic, diagnostics, group withdrawal with unchanged spoke routes, peer suspension and recovery. It tests rejection before swap and failure after startup, including the initial activation. Both mTLS tests require the environment variable to select real-daemon mode. Without it, ordinary unprivileged Cargo tests use a datagram fixture. The mTLS suite covers pinned identity, fencing, rollback, retry and status readback during a control-plane outage.
+
 ## 2. Key Generation (`master.key` & `signing.key`)
 
 Subgrid enforces `0400` or `0600` permissions on both key files at startup and refuses world- or group-readable keys.
@@ -118,7 +143,7 @@ SUBGRID_CLUSTER_SERVER=https://subgrid-cp.internal:9443
 SUBGRID_SIGNING_PUBKEY=<64-hex Ed25519 public key from /console/cluster>
 ```
 
-4. Run a manual one-shot sync first to verify TLS 1.3 mTLS, Ed25519 signature verification, `--check`, and UDS reload:
+4. Run a manual one-shot sync first to verify TLS 1.3 mTLS, Ed25519 signature verification, `--check`, and supervised restart.
 
 ```sh
 sudo -u subgrid /usr/local/bin/subgrid-hub-agent sync-once \
@@ -129,6 +154,7 @@ sudo -u subgrid /usr/local/bin/subgrid-hub-agent sync-once \
   --public-key <64-hex-pubkey> \
   --config-path /etc/subnetra/config.json \
   --state-path /var/lib/subgrid/agent-epoch-state.json \
+  --supervisor /usr/local/libexec/subgrid-subnetrad \
   --uds-socket /run/subnetra/subnetra.sock
 ```
 

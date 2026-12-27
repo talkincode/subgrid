@@ -15,9 +15,9 @@ Usage:
   subgrid-hub-agent --self-check
   subgrid-hub-agent --version | --help
   subgrid-hub-agent sync-once --server URL --ca-cert PATH --client-cert PATH --client-key PATH \
-      --public-key HEX --config-path PATH --state-path PATH --uds-socket PATH [--subnetrad-bin PATH]
+      --public-key HEX --config-path PATH --state-path PATH --uds-socket PATH --supervisor PATH [--subnetrad-bin PATH]
   subgrid-hub-agent daemon --server URL --ca-cert PATH --client-cert PATH --client-key PATH \
-      --public-key HEX --config-path PATH --state-path PATH --uds-socket PATH [--subnetrad-bin PATH] [--interval SECS]
+      --public-key HEX --config-path PATH --state-path PATH --uds-socket PATH --supervisor PATH [--subnetrad-bin PATH] [--interval SECS]
 ";
 
 fn parse_agent_config(args: &[String]) -> Result<AgentConfig, String> {
@@ -29,6 +29,7 @@ fn parse_agent_config(args: &[String]) -> Result<AgentConfig, String> {
     let mut config_path = None;
     let mut state_path = None;
     let mut uds_socket = None;
+    let mut supervisor = None;
     let mut subnetrad_bin = PathBuf::from("subnetrad");
     let mut interval_secs: u64 = 15;
     let mut timeout_secs: u64 = 10;
@@ -53,6 +54,7 @@ fn parse_agent_config(args: &[String]) -> Result<AgentConfig, String> {
             "--config-path" => config_path = Some(PathBuf::from(next(&mut i, "--config-path")?)),
             "--state-path" => state_path = Some(PathBuf::from(next(&mut i, "--state-path")?)),
             "--uds-socket" => uds_socket = Some(PathBuf::from(next(&mut i, "--uds-socket")?)),
+            "--supervisor" => supervisor = Some(PathBuf::from(next(&mut i, "--supervisor")?)),
             "--subnetrad-bin" => subnetrad_bin = PathBuf::from(next(&mut i, "--subnetrad-bin")?),
             "--interval" => {
                 interval_secs = next(&mut i, "--interval")?
@@ -79,6 +81,7 @@ fn parse_agent_config(args: &[String]) -> Result<AgentConfig, String> {
         state_path: state_path.ok_or("--state-path is required")?,
         uds_socket: uds_socket.ok_or("--uds-socket is required")?,
         subnetrad_bin,
+        supervisor: supervisor.ok_or("--supervisor is required")?,
         interval_secs: interval_secs.max(2),
         timeout_secs: timeout_secs.max(2),
     })

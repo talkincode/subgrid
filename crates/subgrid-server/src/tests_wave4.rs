@@ -21,7 +21,7 @@ use subgrid_store::cluster::NewRemoteHub;
 use subgrid_store::nodes::NewNode;
 use subgrid_store::{ALL_CAPABILITIES, OperatorCapability, OperatorLevel, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::{TcpListener, UnixDatagram};
 use tower::ServiceExt;
 
 #[derive(Clone, Debug)]
@@ -139,21 +139,17 @@ async fn setup(
     let uds_path = dir.join("s.sock");
     let uds_payload = Arc::new(Mutex::new(String::new()));
     let payload_for_task = uds_payload.clone();
-    let listener = UnixListener::bind(&uds_path).unwrap();
+    let listener = UnixDatagram::bind(&uds_path).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&uds_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let payload_arc = payload_for_task.clone();
-            tokio::spawn(async move {
-                use tokio::io::AsyncBufReadExt;
-                let (reader, mut writer) = stream.into_split();
-                let mut line = String::new();
-                let mut br = tokio::io::BufReader::new(reader);
-                let _ = br.read_line(&mut line).await;
-                let body = payload_arc.lock().unwrap().clone();
-                let _ = writer.write_all(body.as_bytes()).await;
-                let _ = writer.write_all(b"\n").await;
-                let _ = writer.shutdown().await;
-            });
+        let mut buf = [0u8; 4096];
+        while let Ok((n, from)) = listener.recv_from(&mut buf).await {
+            assert_eq!(&buf[..n], b"status --json\n");
+            let body = payload_for_task.lock().unwrap().clone();
+            let _ = listener
+                .send_to(body.as_bytes(), from.as_pathname().unwrap())
+                .await;
         }
     });
 
@@ -883,53 +879,12 @@ async fn hub_reload_rollback_triggers_webhook_alert() {
     .unwrap();
     std::fs::set_permissions(&check_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let fail_next_status = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let listener = UnixListener::bind(&uds_path).unwrap();
-    let cfg_for_uds = config_path.clone();
-    let fail_flag = fail_next_status.clone();
-    tokio::spawn(async move {
-        let mut active_peers: Vec<Value> = Vec::new();
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let mut buf = String::new();
-            let _ = stream.read_to_string(&mut buf).await;
-            match buf.trim() {
-                "reload" => {
-                    if let Ok(raw) = std::fs::read_to_string(&cfg_for_uds)
-                        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
-                    {
-                        active_peers = parsed["peers"]
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|p| {
-                                json!({"id": p["id"], "name": p["name"], "endpoint": "",
-                                       "endpoint_known": false, "allowed_src": p["allowed_src"],
-                                       "lan_sources": [], "last_seen_wall_ns": 0,
-                                       "last_seen_age_seconds": null, "online": false})
-                            })
-                            .collect();
-                    }
-                    let _ = stream.write_all(b"{\"ok\":true}\n").await;
-                }
-                _ => {
-                    let peers = if fail_flag.swap(0, Ordering::SeqCst) == 1 {
-                        Vec::new()
-                    } else {
-                        active_peers.clone()
-                    };
-                    let resp = json!({"schema_version": 1, "version": "0.10.0", "mode": "raw_direct",
-                        "local_id": 1, "listen_port": 18020, "tun": "snr0", "peers": peers, "counters": {}});
-                    let _ = stream.write_all(resp.to_string().as_bytes()).await;
-                }
-            }
-            let _ = stream.shutdown().await;
-        }
-    });
+    let helper = crate::support::supervisor(&uds_path, &config_path);
 
     let mut h = setup(Some(&rx.url), None, 300, &["site-a"], false).await;
     h.state.cfg.default_hub.config_path = config_path.to_string_lossy().into_owned();
     h.state.cfg.default_hub.uds_socket = uds_path.to_string_lossy().into_owned();
+    h.state.cfg.default_hub.supervisor = helper.to_string_lossy().into_owned();
     h.state.cfg.default_hub.subnetrad_bin = check_bin.to_string_lossy().into_owned();
     let app = build_router(h.state.clone());
     let (admin, csrf) = login(&app, "w4admin").await;
@@ -947,7 +902,7 @@ async fn hub_reload_rollback_triggers_webhook_alert() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(rx.all().is_empty(), "successful reload must not alert");
 
-    fail_next_status.store(1, Ordering::SeqCst);
+    std::fs::write(uds_path.with_extension("fail"), "").unwrap();
     let (st, _, body) = send(
         &app,
         Method::POST,

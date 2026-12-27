@@ -22,6 +22,9 @@ mod security;
 mod tests_hardening;
 
 #[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
+#[cfg(test)]
 mod tests_m1;
 #[cfg(test)]
 mod tests_m2;

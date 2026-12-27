@@ -6,7 +6,7 @@
 
 Subgrid 采用 **Rust + 零框架服务端渲染（SSR）控制台**（无 React/Vue、无 npm 构建链），沿用 [Radix](https://github.com/talkincode/radix) 的布局骨架、双主题、双语与 Passkey 安全范式。它统一纳管本机默认 Hub、远程 Hub 集群与三类 Spoke 节点（通用主机 / 网络设备 / 边缘节点），同时严守 `subnetrad` ≤512 KB 纯 Zig 数据平面红线。
 
-> **生产就绪控制平面（M0–M5 + 安全加固完成）。** 已落地：RFC 1918 权威 IPAM、Subnetra Hub/Spoke 配置编译器、MikroTik RouterOS `.rsc` 生成器、ChaCha20-Poly1305 链路 PSK 信封加密、Ed25519 同步/集群/备份签名验签、被动探活状态机与丢包增量根因分类器，以及 HA Pattern A/B `EpochGuard`（`subgrid-core`）；SQLite `STRICT` v8 表结构、分级 RBAC、Argon2id + WebAuthn ES256 Passkey、会话版本失效、两阶段审查确认、节点 CRUD（改名/改类型严格保留 IP 与加密 PSK）、`lan_groups`、重载与回滚快照、一次性离线配置包、RFC 8628 Device Flow 预留与释放、作用域 Pre-Auth Token、哈希化节点同步凭证、被动遥测快照、主动探测记录、远端 Hub 集群注册与单调 Epoch 栅栏、经校验的 SQLite 在线备份与灾备恢复，以及审计日志（`subgrid-store`）；独立隔离的只读主动 TCP/ICMP/PMTU 探针（`subgrid-probe`）；远端 Hub TLS 1.3 mTLS 同步代理（`subgrid-hub-agent`）；纯 TLS 1.3 控制台与集群 mTLS 监听、HTTP 安全响应头（CSP/HSTS/no-store）、1 MiB 请求体上限、有界未认证接口限流、备份校验路径隔离、Hub `config.json` 原子编译/`--check` 校验/替换/UDS 热重载与失败自动回滚，以及中英双语无框架 SSR 控制台（`subgrid-server`）；以及 `subgrid-ctl doctor`、`enroll`、`sync`、`backup-verify` 与 `restore`。
+> **生产就绪控制平面（M0–M5 + 安全加固完成）。** 已落地：RFC 1918 权威 IPAM、Subnetra Hub/Spoke 配置编译器、MikroTik RouterOS `.rsc` 生成器、ChaCha20-Poly1305 链路 PSK 信封加密、Ed25519 同步/集群/备份签名验签、被动探活状态机与丢包增量根因分类器，以及 HA Pattern A/B `EpochGuard`（`subgrid-core`）；SQLite `STRICT` v8 表结构、分级 RBAC、Argon2id + WebAuthn ES256 Passkey、会话版本失效、两阶段审查确认、节点 CRUD（改名/改类型严格保留 IP 与加密 PSK）、`lan_groups`、重载与回滚快照、一次性离线配置包、RFC 8628 Device Flow 预留与释放、作用域 Pre-Auth Token、哈希化节点同步凭证、被动遥测快照、主动探测记录、远端 Hub 集群注册与单调 Epoch 栅栏、经校验的 SQLite 在线备份与灾备恢复，以及审计日志（`subgrid-store`）；独立隔离的只读主动 TCP/ICMP/PMTU 探针（`subgrid-probe`）；远端 Hub TLS 1.3 mTLS 同步代理（`subgrid-hub-agent`）；纯 TLS 1.3 控制台与集群 mTLS 监听、HTTP 安全响应头（CSP/HSTS/no-store）、1 MiB 请求体上限、有界未认证接口限流、备份校验路径隔离、Hub `config.json` 原子编译/`--check` 校验/替换/受控重启与失败自动回滚，以及中英双语无框架 SSR 控制台（`subgrid-server`）；以及 `subgrid-ctl doctor`、`enroll`、`sync`、`backup-verify` 与 `restore`。
 
 ## 信息架构图
 
@@ -26,8 +26,8 @@ flowchart TB
     end
 
     subgraph local_dp ["同机本地数据平面"]
-        reloader["原子配置热重载流水线<br/>0600 临时文件 -> --check -> 原子替换 -> 失败回滚"]
-        subnetrad["subnetrad（Zig <=512 KB）<br/>0600 Unix Domain Socket<br/>status --json · reload · policy"]
+        reloader["原子配置切换流程<br/>0600 临时文件 -> --check -> 原子替换 -> 失败回滚"]
+        subnetrad["subnetrad（Zig <=512 KB）<br/>0600 Unix Domain Socket<br/>SOCK_DGRAM · status --json"]
     end
 
     subgraph diag ["隔离诊断体系"]
@@ -42,7 +42,7 @@ flowchart TB
 
     subgraph cluster ["远端 Hub 集群（HA Pattern A / B）"]
         agent["subgrid-hub-agent 同步代理<br/>TLS 1.3 mTLS · Ed25519 验签<br/>EpochGuard · 控制面失联保活"]
-        remote_hub["远端 subnetrad Hub<br/>0600 config.json + 本地 UDS 热重载"]
+        remote_hub["远端 subnetrad Hub<br/>0600 config.json + 本地 受控重启"]
     end
 
     browser -->|"HTTPS TLS 1.3"| tls
@@ -56,12 +56,14 @@ flowchart TB
     tls -->|"单次下载 · 重放 410"| bundles
     mtls <-->|"TLS 1.3 mTLS + 签名同步信封"| agent
     store <--> mtls
-    agent -->|"--check + UDS 热重载"| remote_hub
+    agent -->|"--check + 受控重启"| remote_hub
 ```
 
 ## 核心能力
 
-- **默认同机 Hub**：`subgrid-server` 通过本地 `0600` Unix Domain Socket 监管同机 `subnetrad`（`status --json`、`policy add`、`save`），配置变更经 `--check` 预检、原子替换与失败自动回滚。
+**Subnetra v0.11.3 配置生效方式**　服务端设置 `default_hub.supervisor`，远程代理指定 `--supervisor`。该程序接收 `restart` 或 `stop` 参数。切换会短暂中断转发，Subgrid 在新建的 0600 数据报套接字上核对完整节点列表后才记录成功。未配置该程序时，服务端仍可监控已有 Hub。详见[部署与验收说明](docs/operations.md#subnetra-v1-activation)。
+
+- **默认同机 Hub**：`subgrid-server` 通过本地 `0600` Unix Domain Socket 监管同机 `subnetrad`（`status --json`），配置变更经 `--check` 预检、原子替换、受控重启与失败自动回滚。
 - **远端 Hub 集群与高可用**：支持分域多 Hub（如 `hub-default`、`hub-ap-*`）以及主备高可用组（Pattern A 共享 VIP + 单调 `EpochGuard` 栅栏，Pattern B 独立双 Hub 灾备）；`subgrid-hub-agent` 通过固定指纹 TLS 1.3 mTLS 同步，控制面失联时保持数据面转发不中断。
 - **三类节点模型**：支持随时修改名称与类型（`general_host` 通用主机、`network_device` 网络设备、`edge_node` 边缘节点），不影响既有 IP 分配与链路 PSK。
 - **零粘贴客户端授权**：基于 RFC 8628 Device Flow（`subgrid-ctl enroll`）自动下发完整服务端分配配置；同时支持受限 Pre-Auth Token、RouterOS/OpenWrt 一次性离线配置包及 Ed25519 签名的 `subgrid-ctl sync` 增量同步。
@@ -105,7 +107,7 @@ scripts/dev-local.sh --reset    # 先清空 .dev-local/ 工作目录
 脚本会在已被 gitignore 忽略的 `.dev-local/` 目录里生成权限为 `0600` 的主密钥与签名密钥，
 写出本地 `dev.toml`，初始化 `admin`（默认密码 `subgrid-dev-password`，可用 `SUBGRID_DEV_PASSWORD`
 覆盖；端口可用 `SUBGRID_DEV_PORT` 覆盖），把 `scripts/sim-subnetrad.py` 当作 `subnetrad` 替身启动
-（提供 `--check` 校验，以及应答 `reload`、`status --json`、`policy`、`save` 的 `0600` UDS，
+（提供 `--check` 校验，以及应答 `status --json` 数据报的 `0600` UDS，
 并持续变化对等体遥测数据），然后在 <http://127.0.0.1:8443/console> 提供控制台。按 Ctrl-C 停止，
 模拟进程会自动清理。
 

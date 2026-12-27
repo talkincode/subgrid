@@ -8,6 +8,10 @@ Subgrid is the self-hosted control plane and NOC console for [Subnetra](https://
 - **Control plane (`subgrid-server`, Rust)**: Co-located with the default Hub (`local_id = 1`). Owns SQLite `STRICT` state, envelope-encrypted link PSKs, authoritative RFC 1918 IPAM, Device Flow / enrollment APIs, diagnostic orchestration, and the frameless SSR console.
 - **Client & remote hub agent (`subgrid-ctl`, Rust)**: Supports zero-paste RFC 8628 Device Flow (`login`), scoped pre-auth tokens (`join`), Ed25519-signed incremental config sync (`sync`), read-only host preflight (`doctor`), and remote hub mTLS management (`hub-agent`).
 
+## Subnetra v1 control boundary
+
+The server and remote agent share `subgrid-control`. A bound Unix datagram client with a private reply directory queries `status --json`. The daemon does not implement a config reload command. Static configuration changes use an administrator-provided service supervisor after `subnetrad --check --config` and an atomic file swap. The caller holds the per-config lock across validation, restart, status verification and revision or epoch persistence. A failed activation restores the old file and restarts and verifies it, or stops a failed first activation. Service restarts briefly interrupt forwarding.
+
 ## Authoritative IPAM
 
 Subnetra's `privatePrefix()` accepts only canonical RFC 1918 prefixes (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). Subgrid rejects CGNAT (`100.64.0.0/10`) and overlapping prefixes.

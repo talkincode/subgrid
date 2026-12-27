@@ -47,7 +47,7 @@ gen_key() {
 gen_key "$DEV/master.key"
 gen_key "$DEV/signing.key"
 
-# Wrapper so subgrid-server can invoke the simulator as "subnetrad --check <file>".
+# Wrapper so subgrid-server can invoke the simulator as "subnetrad --check --config <file>".
 cat > "$DEV/bin/subnetrad" <<EOF
 #!/bin/sh
 exec "$PYTHON" "$ROOT/scripts/sim-subnetrad.py" "\$@"
@@ -95,6 +95,7 @@ listen_port = 18020
 uds_socket = "$DEV/run/subnetra.sock"
 config_path = "$DEV/subnetra/config.json"
 subnetrad_bin = "$DEV/bin/subnetrad"
+supervisor = "$DEV/bin/supervise"
 probe_bin = "$BIN/subgrid-probe"
 obfuscate = true
 EOF
@@ -128,10 +129,23 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
+if [ ! -f "$DEV/subnetra/config.json" ]; then
+  printf '%s\n' '{"role":"hub","local_id":1,"virtual_subnet":"10.70.0.0/24","listen_port":18020,"peers":[]}' > "$DEV/subnetra/config.json"
+  chmod 600 "$DEV/subnetra/config.json"
+fi
 echo "==> Starting simulated subnetrad (UDS $DEV/run/subnetra.sock)"
 "$PYTHON" "$ROOT/scripts/sim-subnetrad.py" --uds "$DEV/run/subnetra.sock" \
   --config "$DEV/subnetra/config.json" &
 SIM_PID=$!
+cat > "$DEV/bin/supervise" <<EOF
+#!/bin/sh
+case "\$1" in
+  restart) kill -HUP "$SIM_PID" ;;
+  stop) kill -TERM "$SIM_PID" ;;
+  *) exit 2 ;;
+esac
+EOF
+chmod 700 "$DEV/bin/supervise"
 
 for _ in $(seq 1 50); do
   [ -S "$DEV/run/subnetra.sock" ] && break
@@ -144,7 +158,7 @@ cat <<EOF
   Username:               admin
   Password:               $PASSWORD
   Workspace:              $DEV
-  Tip: create a node on "Nodes & LANs", then "Hub & Reload" to compile and reload
+  Tip: create a node on "Nodes & LANs", then "Hub & Apply" to compile and restart
        the simulated Hub; "Diagnostics" fills in as the background poller runs.
 
 EOF

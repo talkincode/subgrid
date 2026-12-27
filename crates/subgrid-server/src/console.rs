@@ -349,7 +349,7 @@ fn sidebar_nav(locale: Locale, active: &str, op: &OperatorRecord) -> String {
         lang,
         "/console/hub",
         "hub",
-        t("Hub &amp; Reload", "Hub 与热重载"),
+        t("Hub &amp; Apply", "Hub 与配置应用"),
         active,
     ));
     network.push_str(&nav_link(
@@ -754,7 +754,7 @@ pub fn render_overview(
             &format!(
                 r#"<a class="sg-btn" href="/console/nodes?lang={lang}">{n}</a><a class="sg-btn sg-btn-primary" href="/console/hub?lang={lang}">{h}</a>"#,
                 n = tt("Manage nodes", "管理节点"),
-                h = tt("Hub &amp; reload", "Hub 与热重载"),
+                h = tt("Hub &amp; apply", "Hub 与配置应用"),
             ),
         ),
         kpi_aria = tt("Summary", "摘要"),
@@ -1269,16 +1269,16 @@ pub fn render_hub(
 ) -> String {
     let (title, hub_title, reload_btn, snap_title, bundle_title) = match locale {
         Locale::En => (
-            "Hub Reload & Offline Bundles",
-            "Default Hub Live Reload",
-            "Compile, --check & Atomic Reload",
+            "Hub Configuration & Offline Bundles",
+            "Default Hub Restart",
+            "Review and restart Hub",
             "Reload & Rollback Snapshots",
             "One-Time Offline Bundles",
         ),
         Locale::ZhCn => (
-            "Hub 热重载与离线包",
-            "默认 Hub 原子热重载",
-            "编译、--check 校验并原子重载",
+            "Hub 配置与离线包",
+            "默认 Hub 受控重启",
+            "审查配置并重启 Hub",
             "重载与回滚快照",
             "一次性离线配置包",
         ),
@@ -1402,8 +1402,8 @@ pub fn render_hub(
         pagehead = page_head(
             title,
             tt(
-                "Compile the candidate Hub config, validate it with subnetrad --check and reload atomically with rollback.",
-                "编译候选 Hub 配置，经 subnetrad --check 校验后原子热重载，失败自动回滚。"
+                "Subgrid checks the config, swaps the file and restarts the Hub. Forwarding pauses briefly. If verification fails, Subgrid attempts to restore the previous config.",
+                "校验并原子替换配置后，Subgrid 将重启 Hub，转发会短暂中断。验证失败时将尝试恢复原配置。"
             ),
             "",
         ),

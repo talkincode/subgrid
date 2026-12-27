@@ -1,0 +1,7 @@
+#!/bin/sh
+# Install root-owned and authorize only restart/stop of this fixed unit.
+set -eu
+case "${1:-}" in
+    restart|stop) exec /usr/bin/systemctl --no-ask-password "$1" subnetrad.service ;;
+    *) exit 2 ;;
+esac

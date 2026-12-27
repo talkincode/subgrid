@@ -1,6 +1,6 @@
 [package]
 name = "subgrid-hub-agent"
-description = "Remote Hub mTLS sync agent with HA Pattern A/B epoch fencing and atomic UDS reload"
+description = "Remote Hub mTLS sync agent with HA Pattern A/B epoch fencing and supervised activation"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+subgrid-control = { path = "../subgrid-control" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

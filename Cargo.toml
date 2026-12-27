@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/subgrid-control",
     "crates/subgrid-core",
     "crates/subgrid-store",
     "crates/subgrid-server",

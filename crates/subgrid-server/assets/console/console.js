@@ -410,16 +410,32 @@
   const hubReloadStatus = document.querySelector("[data-hub-reload-status]");
   if (hubReloadBtn) {
     hubReloadBtn.addEventListener("click", async () => {
-      if (hubReloadStatus) hubReloadStatus.textContent = "Compiling, running --check, and reloading…";
-      const res = await fetch("/api/v1/hub/reload", {
-        method: "POST",
-        headers: { "X-CSRF-Token": csrfToken() },
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok) {
+      const zh = root.lang.startsWith("zh");
+      const message = (en, cn) => {
+        if (hubReloadStatus) hubReloadStatus.textContent = zh ? cn : en;
+      };
+      hubReloadBtn.disabled = true;
+      try {
+        const headers = { "X-CSRF-Token": csrfToken(), "Content-Type": "application/json" };
+        const review = await fetch("/api/v1/hub/reload/review", { method: "POST", headers });
+        const staged = await review.json();
+        if (!review.ok || !staged.review_token) throw new Error(staged.error || review.statusText);
+        if (staged.requires_passkey_step_up && !staged.step_up_active) {
+          message("Verify your passkey before restarting the Hub.", "请先完成通行密钥验证，再重启 Hub。");
+          return;
+        }
+        if (!window.confirm(zh ? "应用配置并重启 Hub？转发会短暂中断。" : staged.summary)) return;
+        message("Checking the configuration and restarting the Hub…", "正在校验配置并重启 Hub…");
+        const res = await fetch("/api/v1/reviews/confirm", {
+          method: "POST", headers, body: JSON.stringify({ review_token: staged.review_token }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || res.statusText);
         window.location.reload();
-      } else if (hubReloadStatus) {
-        hubReloadStatus.textContent = data.error || "Hub reload failed";
+      } catch (err) {
+        message("Could not verify activation. " + err.message, "未能确认配置生效。" + err.message);
+      } finally {
+        hubReloadBtn.disabled = false;
       }
     });
   }
