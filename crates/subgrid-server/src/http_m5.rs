@@ -551,6 +551,7 @@ pub async fn api_backups_create(
     let backup_dir = state.cfg.server.effective_backup_dir();
 
     let store = state.store.lock().expect("store lock");
+    require_step_up_if_enrolled(&store, &session, "backup.create", &hub_id, now)?;
     let created = store
         .create_verified_online_backup(
             &hub_id,
@@ -613,6 +614,13 @@ fn confine_to_backup_dir(backup_dir: &Path, candidate: &Path) -> Result<PathBuf,
     } else {
         canon_dir.join(candidate)
     };
+    if resolved.is_symlink() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_backup_path",
+            "backup symlinks are not allowed",
+        ));
+    }
     let canon_file = fs::canonicalize(&resolved).map_err(|_| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -641,6 +649,7 @@ pub async fn api_backups_verify(
     require_admin(&state, &session, "backup.verify")?;
 
     let backup_dir = state.cfg.server.effective_backup_dir();
+    subgrid_store::backup::validate_private_directory(&backup_dir).map_err(ApiError::from_store)?;
     let db_path = confine_to_backup_dir(&backup_dir, Path::new(&req.db_path))?;
     let manifest_raw = req
         .manifest_path

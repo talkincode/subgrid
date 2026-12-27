@@ -174,6 +174,11 @@ impl HubSigningKey {
         key_id_from_pubkey(&self.public_key_bytes())
     }
 
+    /// Domain-separated, exact UTF-8 JSON for the Linux management guard.
+    pub fn sign_management(&self, payload: &str) -> String {
+        self.sign_raw_bytes(format!("subgrid.management.v1\n{payload}").as_bytes())
+    }
+
     pub(crate) fn sign_raw_bytes(&self, payload: &[u8]) -> String {
         let sig: Signature = self.inner.sign(payload);
         encode_hex(&sig.to_bytes())

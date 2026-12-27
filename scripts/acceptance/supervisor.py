@@ -32,7 +32,15 @@ if pidfile.exists():
             os.close(fd)
     pidfile.unlink()
     sock.unlink(missing_ok=True)
+def baseline(action):
+    if os.environ.get("SUBGRID_SECURITY_DIR"):
+        subprocess.run([Path(os.environ["SUBGRID_SECURITY_DIR"])/"subgrid-hub-policy", action,
+                        "--config",config,"--socket",sock,"--baseline",config.with_suffix(".drops")],
+                       check=True,timeout=6)
+
+
 if sys.argv[1] == "restart":
+    baseline("close")
     daemon = subprocess.Popen([os.environ["SUBGRID_REAL_SUBNETRAD"], "--config", config],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, start_new_session=True)
@@ -45,6 +53,7 @@ if sys.argv[1] == "restart":
         time.sleep(0.01)
     else:
         raise SystemExit("socket not ready")
+    baseline("activate")
     fail = sock.with_suffix(".fail")
     if fail.exists():
         fail.unlink()

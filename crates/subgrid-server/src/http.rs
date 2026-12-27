@@ -286,6 +286,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/nodes",
             get(http_m2::api_nodes_list).post(http_m2::api_nodes_create),
         )
+        .route("/api/v1/nodes/{id}/management", get(crate::guard::download))
         .route("/api/v1/nodes/review", post(http_m2::api_nodes_review))
         .route(
             "/api/v1/nodes/{id}",

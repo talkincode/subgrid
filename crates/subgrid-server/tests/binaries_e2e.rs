@@ -118,7 +118,9 @@ fn subgrid_ctl_binary_backup_verify_and_restore_e2e() {
     let tmp = make_temp_dir("ctl-bkp");
     let live_db = tmp.join("live.db");
     let bkp_dir = tmp.join("backups");
-    fs::create_dir_all(&bkp_dir).unwrap();
+    std::os::unix::fs::DirBuilderExt::mode(fs::DirBuilder::new().recursive(true), 0o700)
+        .create(&bkp_dir)
+        .unwrap();
 
     let signing_key = HubSigningKey::generate();
     let pubkey_hex = signing_key.public_key_hex();
@@ -611,7 +613,9 @@ config_path = "{tmp}/unused.json"
     .unwrap();
 
     // Unrelated files in the backup dir must survive pruning.
-    fs::create_dir_all(&bkp_dir).unwrap();
+    std::os::unix::fs::DirBuilderExt::mode(fs::DirBuilder::new().recursive(true), 0o700)
+        .create(&bkp_dir)
+        .unwrap();
     let unrelated = bkp_dir.join("notes.txt");
     fs::write(&unrelated, b"keep me").unwrap();
     let live_copy = bkp_dir.join("subgrid.db");

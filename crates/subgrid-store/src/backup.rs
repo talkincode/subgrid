@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use subgrid_core::cluster::{BackupManifest, BackupManifestInput};
@@ -127,7 +128,7 @@ fn fsync_parent_dir(path: &Path) {
 
 fn write_file_0600_fsync(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -179,6 +180,26 @@ fn sidecar_path(base: &Path, suffix: &str) -> PathBuf {
     base.with_file_name(name)
 }
 
+fn reserve_private(path: &Path) -> Result<(), StoreError> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| StoreError::InvalidInput(format!("private backup file: {e}")))?;
+    Ok(())
+}
+
+pub fn validate_private_directory(dir: &Path) -> Result<(), StoreError> {
+    let m = fs::symlink_metadata(dir).map_err(|e| StoreError::InvalidInput(e.to_string()))?;
+    if !m.is_dir() || m.mode() & 0o777 != 0o700 {
+        return Err(StoreError::InvalidInput(
+            "backup directory must be a private 0700 directory".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl Store {
     /// Create a consistent SQLite online backup using `rusqlite::backup::Backup`,
     /// write a signed sibling `BackupManifest`, and record it in `backup_records`.
@@ -191,13 +212,18 @@ impl Store {
         now: i64,
     ) -> Result<BackupCreated, StoreError> {
         let dir = backup_dir.as_ref();
-        fs::create_dir_all(dir).map_err(|e| {
-            StoreError::InvalidInput(format!(
-                "failed to create backup directory {}: {e}",
-                dir.display()
-            ))
-        })?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| {
+                StoreError::InvalidInput(format!(
+                    "failed to create backup directory {}: {e}",
+                    dir.display()
+                ))
+            })?;
 
+        validate_private_directory(dir)?;
         let id = generate_backup_id();
         let schema_version = self.schema_version()?;
         let epoch_rec = self.get_cluster_epoch(hub_id)?;
@@ -208,6 +234,7 @@ impl Store {
         let manifest_path = manifest_path_for(&final_db_path);
 
         {
+            reserve_private(&tmp_db_path)?;
             let mut dst = Connection::open(&tmp_db_path)?;
             let backup = Backup::new(&self.conn, &mut dst)?;
             backup.run_to_completion(256, Duration::from_millis(5), None)?;
@@ -242,6 +269,16 @@ impl Store {
             .map_err(|e| StoreError::InvalidInput(format!("manifest serialize error: {e}")))?;
         write_file_0600_fsync(&manifest_path, &manifest_json)?;
         fsync_parent_dir(&manifest_path);
+
+        verify_backup_files(
+            &final_db_path,
+            &manifest_path,
+            &signing_key.verifying_key(),
+            schema_version,
+            Some(epoch_rec.current_epoch),
+            Some(hub.config_revision),
+            false,
+        )?;
 
         let db_path_str = final_db_path.to_string_lossy().into_owned();
         let db_size_i64 = i64::try_from(db_size_bytes).unwrap_or(i64::MAX);
@@ -326,6 +363,14 @@ pub fn verify_backup_files(
 ) -> Result<BackupVerificationReport, StoreError> {
     let db_path = db_path.as_ref();
     let manifest_path = manifest_path.as_ref();
+    for p in [db_path, manifest_path] {
+        let m = fs::symlink_metadata(p).map_err(|e| StoreError::InvalidInput(e.to_string()))?;
+        if !m.is_file() || m.nlink() != 1 || m.mode() & 0o777 != 0o600 {
+            return Err(StoreError::InvalidInput(
+                "backup and manifest must be private 0600 files".into(),
+            ));
+        }
+    }
 
     let manifest_raw = fs::read_to_string(manifest_path).map_err(|e| {
         StoreError::InvalidInput(format!(
@@ -477,11 +522,15 @@ pub fn restore_verified_backup(
     let pre_restore_path = if target_db_path.exists() {
         let snap = sidecar_path(target_db_path, ".pre-restore.bak");
         let src = Connection::open(target_db_path)?;
-        let mut dst = Connection::open(&snap)?;
+        let staging = sidecar_path(&snap, &format!(".{}", generate_backup_id()));
+        reserve_private(&staging)?;
+        let mut dst = Connection::open(&staging)?;
         {
             let bkp = Backup::new(&src, &mut dst)?;
             bkp.run_to_completion(256, Duration::from_millis(5), None)?;
         }
+        drop(dst);
+        fs::rename(&staging, &snap).map_err(|e| StoreError::InvalidInput(e.to_string()))?;
         enforce_0600(&snap)?;
         fsync_file(&snap)?;
         Some(snap)
@@ -490,7 +539,11 @@ pub fn restore_verified_backup(
     };
 
     // Stage candidate DB into sibling temp file with 0600 + fsync.
-    let tmp_path = sidecar_path(target_db_path, ".restore.tmp");
+    let tmp_path = sidecar_path(
+        target_db_path,
+        &format!(".restore.{}", generate_backup_id()),
+    );
+    reserve_private(&tmp_path)?;
     fs::copy(backup_db_path, &tmp_path).map_err(|e| {
         StoreError::InvalidInput(format!(
             "failed to stage restore candidate {}: {e}",

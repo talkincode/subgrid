@@ -1,0 +1,18 @@
+[Unit]
+Description=Verify live Subnetra policy against the supervised activation receipt
+After=subnetrad.service
+Requisite=subnetrad.service
+
+[Service]
+Type=oneshot
+User=subgrid
+Group=subgrid
+UMask=0077
+ExecStart=/usr/local/libexec/subgrid-hub-policy check
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/run/subnetra

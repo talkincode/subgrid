@@ -1,0 +1,172 @@
+#!/usr/bin/python3
+"""Reapply reviewed destination drops on every fresh Linux Hub startup."""
+import argparse
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def gate(ports, closed):
+    # Never flush other firewall tables. No UDP is admitted during activation.
+    commands = ["add table inet subgrid_gate", "delete table inet subgrid_gate"]
+    if closed:
+        require(
+            ports and all(type(p) is int and 1 <= p <= 65535 for p in ports),
+            "expected explicit listen_ports",
+        )
+        values = ", ".join(map(str, ports))
+        commands += [
+            "add table inet subgrid_gate",
+            "add chain inet subgrid_gate pending { type filter hook input priority -20; policy accept; }",
+            f"add rule inet subgrid_gate pending udp dport {{ {values} }} drop",
+        ]
+    sp.run(
+        ["nft", "-f", "-"],
+        input="\n".join(commands) + "\n",
+        text=True,
+        check=True,
+        timeout=3,
+    )
+
+
+def query(sock, cmd):
+    sock.send(cmd.encode())
+    if cmd.startswith("policy add "):
+        return None
+    data, _, flags, _ = sock.recvmsg(262144)
+    require(not flags & socket.MSG_TRUNC, "truncated control response")
+    return data.decode()
+
+
+def rules(sock):
+    return sorted(query(sock, "policy show").splitlines())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["close", "activate", "check"])
+    parser.add_argument(
+        "--config", type=Path, default=Path("/etc/subnetra/config.json")
+    )
+    parser.add_argument(
+        "--socket", type=Path, default=Path("/run/subnetra/subnetra.sock")
+    )
+    parser.add_argument(
+        "--baseline", type=Path, default=Path("/etc/subgrid/hub-drops.json")
+    )
+    args = parser.parse_args()
+    os.umask(0o077)
+    root = args.socket.parent
+    lock = (root / "hub-policy.lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    receipt = root / "hub-policy.receipt"
+    config = args.config.read_bytes()
+    ports = json.loads(config)["listen_ports"]
+    if args.action == "close":
+        gate(ports, True)
+        receipt.unlink(missing_ok=True)
+        return
+    meta = args.baseline.lstat()
+    require(
+        stat.S_ISREG(meta.st_mode)
+        and meta.st_uid in (0, os.geteuid())
+        and meta.st_mode & 0o077 == 0
+        and meta.st_size <= 65536,
+        "expected a private baseline",
+    )
+    drops = json.loads(args.baseline.read_bytes())
+    require(
+        type(drops) is list and len(drops) <= 128, "expected at most 128 drop addresses"
+    )
+    addresses = [ipaddress.IPv4Network(s) for s in drops]
+    require(
+        len(set(addresses)) == len(drops)
+        and all(
+            c.prefixlen == 32
+            and any(
+                c.subnet_of(ipaddress.IPv4Network(r))
+                for r in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+            )
+            for c in addresses
+        ),
+        "only distinct RFC 1918 /32 destinations are allowed",
+    )
+    for _ in range(100):
+        if args.socket.is_socket():
+            break
+        time.sleep(0.02)
+    st = args.socket.lstat()
+    require(
+        stat.S_ISSOCK(st.st_mode) and st.st_mode & 0o777 == 0o600,
+        "expected 0600 socket",
+    )
+    with tempfile.TemporaryDirectory(dir=root) as tmp, socket.socket(
+        socket.AF_UNIX, socket.SOCK_DGRAM
+    ) as sock:
+        sock.settimeout(2)
+        sock.bind(tmp + "/r")
+        sock.connect(str(args.socket))
+        status = json.loads(query(sock, "status --json"))
+        require(
+            status["listen_port"] == ports[0]
+            and status["local_id"] == json.loads(config)["local_id"],
+            "wrong daemon",
+        )
+        wanted = [
+            f"policy add --src 0.0.0.0/0 --dst {c} --action drop" for c in addresses
+        ]
+        if args.action == "activate":
+            require(not receipt.exists(), "a fresh supervised restart is required")
+            for cmd in wanted:
+                query(sock, cmd)
+        actual = rules(sock)
+        require(set(wanted).issubset(actual), "required destination drop missing")
+        digest = hashlib.sha256(
+            config + json.dumps([st.st_ino, st.st_ctime_ns, drops, actual]).encode()
+        ).hexdigest()
+        if args.action == "check":
+            require(receipt.read_text() == digest, "active policy drift")
+            tables = json.loads(
+                sp.check_output(["nft", "-j", "list", "tables"], timeout=3)
+            )
+            require(
+                not any(
+                    entry.get("table", {}).get("name") == "subgrid_gate"
+                    for entry in tables["nftables"]
+                ),
+                "Hub gate is closed",
+            )
+        else:
+            require(query(sock, "save").startswith("saved "), "snapshot failed")
+            require(rules(sock) == actual, "policy changed during save")
+            receipt.write_text(digest)
+            gate(ports, False)
+        print("verified Hub policy", len(wanted), "destination drops")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+        sp.SubprocessError,
+    ) as exc:
+        sys.exit(f"Hub policy failed: {exc}")

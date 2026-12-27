@@ -1,0 +1,214 @@
+#!/usr/bin/python3
+"""Root-owned, single-spoke management ACL installer for Linux nftables."""
+import argparse
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess as sp
+import sys
+import tempfile
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def private(path):
+    meta = path.lstat()
+    require(
+        stat.S_ISREG(meta.st_mode)
+        and meta.st_uid == 0
+        and meta.st_mode & 0o077 == 0
+        and meta.st_nlink == 1
+        and meta.st_size <= 65536,
+        "expected a private root-owned file",
+    )
+    return json.loads(path.read_bytes())
+
+
+def address(cidr):
+    ip = ipaddress.IPv4Interface(cidr)
+    require(ip.network.prefixlen == 32, "expected a host address")
+    return ip.ip
+
+
+def verify(envelope, pin):
+    payload = envelope["payload"]
+    sig = bytes.fromhex(envelope["signature"])
+    pub = bytes.fromhex(pin["public_key"])
+    require(len(pub) == 32 and len(sig) == 64, "invalid key or signature size")
+    with tempfile.TemporaryDirectory() as td:
+        key, msg, signature = [
+            Path(td) / name for name in ("key", "message", "signature")
+        ]
+        # RFC 8410 SubjectPublicKeyInfo prefix for an Ed25519 public key.
+        key.write_bytes(bytes.fromhex("302a300506032b6570032100") + pub)
+        msg.write_bytes(("subgrid.management.v1\n" + payload).encode())
+        signature.write_bytes(sig)
+        sp.run(
+            [
+                "openssl",
+                "pkeyutl",
+                "-verify",
+                "-rawin",
+                "-pubin",
+                "-keyform",
+                "DER",
+                "-inkey",
+                key,
+                "-in",
+                msg,
+                "-sigfile",
+                signature,
+            ],
+            check=True,
+            stdout=sp.DEVNULL,
+            stderr=sp.DEVNULL,
+            timeout=5,
+        )
+    policy = json.loads(payload)
+    require(
+        policy["kind"] == "subgrid.management.v1"
+        and all(policy[k] == pin[k] for k in ("node_id", "hub_id", "destination")),
+        "wrong node, Hub or management address",
+    )
+    require(
+        type(policy["revision"]) is int and policy["revision"] > 0, "invalid revision"
+    )
+    return policy
+
+
+def render(policy):
+    dst = address(policy["destination"])
+    require(len(policy["grants"]) <= 32, "too many grants")
+    rules = [
+        "add table inet subgrid_guard",
+        "delete table inet subgrid_guard",
+        "add table inet subgrid_guard",
+        "add chain inet subgrid_guard management { type filter hook input priority -10; policy accept; }",
+    ]
+    base = f'add rule inet subgrid_guard management iifname "snr0" ip daddr {dst} '
+    rules.append(base + "ct direction reply ct state established accept")
+    for grant in policy["grants"]:
+        src = address(grant["source"])
+        protocol, port = grant["protocol"], grant["port"]
+        if protocol == "icmp" and port is None:
+            service = "icmp type echo-request"
+        else:
+            require(
+                protocol in ("tcp", "udp") and type(port) is int and 1 <= port <= 65535,
+                "invalid service",
+            )
+            service = f"{protocol} dport {port}"
+        rules.append(base + f"ip saddr {src} {service} accept")
+    rules.append(base + "drop")
+    return ("\n".join(rules) + "\n").encode()
+
+
+def fingerprint():
+    result = sp.run(
+        ["nft", "-s", "-n", "list", "table", "inet", "subgrid_guard"],
+        capture_output=True,
+        timeout=5,
+    )
+    return hashlib.sha256(result.stdout).hexdigest() if not result.returncode else None
+
+
+def apply(policy):
+    rules = render(policy)
+    for args in (["-c"], []):
+        sp.run(["nft", *args, "-f", "-"], input=rules, check=True, timeout=5)
+    digest = fingerprint()
+    require(digest, "missing installed table")
+    return digest
+
+
+def save(directory, record):
+    fd, temp = tempfile.mkstemp(dir=directory)
+    try:
+        with os.fdopen(fd, "w") as out:
+            json.dump(record, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temp, directory / "active.json")
+        directory_fd = os.open(directory, os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["install", "restore", "check", "reconcile"])
+    parser.add_argument("--state", type=Path, default=Path("/var/lib/subgrid-guard"))
+    parser.add_argument("--config", type=Path, default=Path("/etc/subnetra/spoke.json"))
+    parser.add_argument("--policy", type=Path)
+    args = parser.parse_args()
+    os.umask(0o077)
+    root = args.state
+    meta = root.lstat()
+    require(
+        stat.S_ISDIR(meta.st_mode)
+        and meta.st_uid == os.geteuid() == 0
+        and meta.st_mode & 0o777 == 0o700,
+        "guard state must be root-owned 0700",
+    )
+    lock = (root / "lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    pin = private(root / "pin.json")
+    config = json.loads(args.config.read_bytes())
+    require(
+        config["local_tun_ip"] == pin["destination"]
+        and os.getenv("SUBNETRA_TUN", "snr0") == "snr0",
+        "spoke configuration mismatch",
+    )
+    path = root / "active.json"
+    record = private(path) if path.exists() else None
+    current = verify(record["envelope"], pin) if record else None
+    if args.action == "install":
+        require(args.policy, "provide --policy")
+        envelope = private(args.policy)
+        policy = verify(envelope, pin)
+        require(
+            current is None or policy["revision"] > current["revision"],
+            "stale revision",
+        )
+    else:
+        require(current, "install a signed policy before starting the tunnel")
+        policy, envelope = current, record["envelope"]
+        if args.action in ("check", "reconcile"):
+            if fingerprint() == record["digest"]:
+                print("verified management revision", policy["revision"])
+                return
+            print("management policy drift", file=sys.stderr)
+            require(args.action == "reconcile", "live policy differs from baseline")
+    try:
+        digest = apply(policy)
+        save(root, {"envelope": envelope, "digest": digest})
+    except Exception:
+        # A failed nft batch is atomic. Compensate a readback or persistence failure too.
+        if current:
+            apply(current)
+            save(root, record)
+        else:
+            apply({"destination": pin["destination"], "grants": []})
+            path.unlink(missing_ok=True)
+        raise
+    print("applied management revision", policy["revision"])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except sp.CalledProcessError as exc:
+        sys.exit(f"guard failed: {exc.cmd[0]} rejected the operation")
+    except (ValueError, KeyError, TypeError, OSError, sp.SubprocessError) as exc:
+        sys.exit(f"guard failed: {exc}")

@@ -14,7 +14,7 @@ use std::time::Duration;
 use subgrid_control::{ApplyError, Supervisor};
 use subgrid_core::crypto::{MasterKey, decrypt_psk, encode_hex};
 use subgrid_core::{Ipv4Cidr, SubnetraPeerConfig, build_hub_config, validate_exports};
-use subgrid_store::Store;
+use subgrid_store::{Store, StoreError, link::LinkChange};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -223,12 +223,23 @@ pub async fn execute_atomic_reload(
     actor_id: &str,
     now: i64,
 ) -> Result<ReloadOutcome, ReloadError> {
+    activate(hub_cfg, store_arc, master_key, actor_id, now, None).await
+}
+
+pub async fn activate(
+    hub_cfg: &HubConfig,
+    store_arc: &Arc<Mutex<Store>>,
+    master_key: &MasterKey,
+    actor_id: &str,
+    now: i64,
+    change: Option<(LinkChange, i64)>,
+) -> Result<ReloadOutcome, ReloadError> {
     // A disconnected HTTP client must not cancel a swap between publication and recovery.
     let hub = hub_cfg.clone();
     let store = store_arc.clone();
     let key = master_key.clone();
     let actor = actor_id.to_owned();
-    tokio::spawn(async move { apply_hub(&hub, &store, &key, &actor, now).await })
+    tokio::spawn(async move { apply_hub(&hub, &store, &key, &actor, now, change).await })
         .await
         .map_err(|e| ReloadError::IoFailed(format!("activation task: {e}")))?
 }
@@ -239,6 +250,7 @@ async fn apply_hub(
     master_key: &MasterKey,
     actor_id: &str,
     now: i64,
+    change: Option<(LinkChange, i64)>,
 ) -> Result<ReloadOutcome, ReloadError> {
     let supervisor = Supervisor {
         config: Path::new(&hub_cfg.config_path),
@@ -253,23 +265,44 @@ async fn apply_hub(
         let hub = store
             .get_hub(&hub_cfg.id)
             .map_err(|e| ReloadError::CompileFailed(e.to_string()))?;
-        let compiled = compile_hub_config(&store, master_key, &hub_cfg.id)
-            .map_err(ReloadError::CompileFailed)?;
+        let compile = || compile_hub_config(&store, master_key, &hub_cfg.id);
+        let compiled = if let Some((link, rev)) = &change {
+            if *rev != hub.config_revision {
+                return Err(ReloadError::CompileFailed("stale Hub revision".into()));
+            }
+            // Avoid coupling a key ceremony to unrelated pending changes.
+            let base = compile().map_err(ReloadError::CompileFailed)?;
+            if std::fs::read(supervisor.config).ok().as_deref() != Some(base.config_json.as_bytes())
+            {
+                return Err(ReloadError::CompileFailed(
+                    "publish outstanding Hub changes first".into(),
+                ));
+            }
+            link.preview(&store, now, compile)
+        } else {
+            compile()
+        }
+        .map_err(ReloadError::CompileFailed)?;
         (compiled, hub.config_revision)
     };
 
     let next_revision = prev_revision + 1;
     let live_verify = supervisor
-        .apply(compiled.config_json.as_bytes(), || {
+        .apply_with_history(compiled.config_json.as_bytes(), change.is_none(), || {
             let store = store_arc.lock().expect("store lock");
-            let desired = compile_hub_config(&store, master_key, &hub_cfg.id)?;
-            if desired.config_sha256 != compiled.config_sha256
-                || desired.policy_json != compiled.policy_json
-            {
-                return Err("hub changed during activation".into());
-            }
             store
                 .record_verified_activation(|store| {
+                    if let Some((link, _)) = &change {
+                        link.apply(store, actor_id, now)?;
+                    }
+                    let desired = compile_hub_config(store, master_key, &hub_cfg.id)
+                        .map_err(StoreError::InvalidInput)?;
+                    if desired.config_sha256 != compiled.config_sha256
+                        || desired.policy_json != compiled.policy_json
+                        || store.get_hub(&hub_cfg.id)?.config_revision != prev_revision
+                    {
+                        return Err(StoreError::Conflict("hub changed during activation".into()));
+                    }
                     store.set_hub_config_revision(&hub_cfg.id, next_revision)?;
                     store.mark_active_nodes_applied(&hub_cfg.id)?;
                     let snap = store.record_reload_snapshot(

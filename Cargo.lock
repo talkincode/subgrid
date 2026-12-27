@@ -1128,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "subgrid-control"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rand",
  "serde",
@@ -1138,7 +1138,7 @@ dependencies = [
 
 [[package]]
 name = "subgrid-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
@@ -1151,7 +1151,7 @@ dependencies = [
 
 [[package]]
 name = "subgrid-ctl"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -1168,7 +1168,7 @@ dependencies = [
 
 [[package]]
 name = "subgrid-hub-agent"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -1185,7 +1185,7 @@ dependencies = [
 
 [[package]]
 name = "subgrid-probe"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1195,7 +1195,7 @@ dependencies = [
 
 [[package]]
 name = "subgrid-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "base64",
@@ -1226,7 +1226,7 @@ dependencies = [
 
 [[package]]
 name = "subgrid-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "rand",

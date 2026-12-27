@@ -1,0 +1,19 @@
+# Managed security acceptance
+
+Local verification on 2026-12-27 used the Subgrid working tree based on `5d63e90`, Rust 1.91.0 and the unmodified [Subnetra v0.11.3 Linux ARM64 hub128 release](https://github.com/jamiesun/subnetra/releases/tag/v0.11.3). The archive matched the published SHA-256 checksum. All configurations, link keys, users and databases were disposable. No production hosts were involved.
+
+| Boundary | Evidence |
+| --- | --- |
+| Admin review | Viewer requests for policy publication, rotation, retirement, backup creation, listing and verification returned 403. Admin reviewed and confirmed changes. A stale key version and an earlier unconfirmed rotation ticket were refused. |
+| Linux spokes | One real Hub and two isolated TUN spokes. An empty ingress list blocked inbound management echo while preserving the reverse direction and LAN traffic. TCP 19191 and UDP 19193 passed. TCP 19192 and UDP 19191 were denied. Replacing the grants with ICMP withdrew TCP access. A wrong signature and lower revision were rejected. Deleting the dedicated table triggered drift detection and reconciliation. |
+| Hub baseline | The stock UDS accepted a managed host drop. Two restarts and an injected post-start failure with verified recovery retained the denial. Management and allowed LAN traffic were retested after withdrawal. |
+| Link lifecycle | Forced restart failures during rotation and retirement preserved the prior live configuration. Rotation invalidated an unused old download, prevented the previous spoke from communicating and recovered traffic after the replacement bundle was installed. Retirement removed the node from the live Hub and database. A stale signed backup was refused against the newer revision. Store tests also checked token revocation, preview isolation and source IP retention. |
+| Service manager | In disposable Debian 12 containers running systemd, the actual non-root Subgrid server used the fixed helper and polkit rule to start the official daemon, rotate and retire an identity. An unrelated principal and a request to restart an unrelated unit were denied. A disallowed baseline kept all three UDP ports blocked. The corrected baseline passed readback. The 0700 runtime directory and 0600 socket were checked. |
+| Spoke startup | A separate systemd instance refused startup without a signed baseline. The file downloaded by the console was installed, a restart recreated the rules and the timer repaired a deleted nftables table. |
+| Backup custody | Broad directory and manifest modes caused rejection. Restoring private modes allowed verification. Another UID could not read the files. The backup service and CLI verified and restored a 0600 database with SQLite integrity intact, one surviving node and both link audit events. |
+| Remote regression | Real-daemon M5 mTLS and standalone Hub agent tests passed, including epoch checks, recovery and control-plane outage. The new key actions target the default Hub. |
+| Console and local suite | Headless Chrome published and downloaded two revisions, English at 1260 px and Chinese at 390 px. All 108 workspace tests passed. Strict Clippy, schema v8, server and agent self-checks passed. |
+
+For reproduction see the [deployment runbook](managed-security.md), [main test driver](../scripts/acceptance/subnetra.py), [security assertions](../scripts/acceptance/security.py) and [remote daemon instructions](operations.md#real-daemon-acceptance). The network-namespace harness uses a test supervisor for deterministic failure injection. Real systemd, polkit, browser and CLI checks were separate local exercises.
+
+This covers a two-spoke Linux deployment. It does not certify alternate service layouts, hardware routers, OpenWrt, macOS packet filtering, live Passkey hardware, power loss during cutover, automatic delivery to remote spokes, or a 128-spoke load. See the runbook for the manual distribution step, address holds and maintenance downtime.

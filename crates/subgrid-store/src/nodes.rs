@@ -683,6 +683,24 @@ impl Store {
         self.get_node(node_id)
     }
 
+    /// A signed offline firewall rule can outlive its source. Do not give
+    /// that source address to an unrelated device after ordinary quarantine.
+    pub(crate) fn quarantine_until(
+        &self,
+        node_id: &str,
+        now: i64,
+        duration: i64,
+    ) -> Result<i64, StoreError> {
+        if self
+            .get_metadata(&format!("guard-source/{node_id}"))?
+            .is_some()
+        {
+            Ok(i64::MAX)
+        } else {
+            Ok(now.saturating_add(duration))
+        }
+    }
+
     pub fn delete_node(
         &mut self,
         node_id: &str,
@@ -690,12 +708,13 @@ impl Store {
         now: i64,
     ) -> Result<NodeRecord, StoreError> {
         let existing = self.get_node(node_id)?;
+        let release_after = self.quarantine_until(node_id, now, quarantine_secs)?;
         let tx = self.conn.transaction()?;
         let changed = tx.execute("DELETE FROM nodes WHERE id = ?1", params![node_id])?;
         if changed == 0 {
             return Err(StoreError::NotFound);
         }
-        if quarantine_secs > 0 {
+        if release_after > now {
             tx.execute(
                 "INSERT OR REPLACE INTO ip_quarantine (hub_id, peer_id, overlay_ip, release_after)
                  VALUES (?1, ?2, ?3, ?4)",
@@ -703,7 +722,7 @@ impl Store {
                     &existing.hub_id,
                     i64::from(existing.peer_id),
                     &existing.overlay_ip,
-                    now + quarantine_secs,
+                    release_after,
                 ],
             )?;
         }

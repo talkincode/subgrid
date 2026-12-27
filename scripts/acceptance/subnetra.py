@@ -64,6 +64,7 @@ def ping(ns, src, dst, allowed=True):
 
 
 def exercise(d):
+    (d/"hub.drops").write_text("[]")
     admin_pw = secrets.token_hex(20)
     for key in ["master", "signing"]:
         (d/key).write_text(secrets.token_hex(32))
@@ -95,7 +96,8 @@ supervisor = "{HELPER}"
     run(*cmd, "--self-check")
     sp.run([*cmd, "--bootstrap-admin", "--username", "admin", "--display-name", "Test Admin"],
            env=dict(os.environ, SUBGRID_BOOTSTRAP_PASSWORD=admin_pw), check=True)
-    children.append(sp.Popen(cmd))
+    tools = os.environ.get("SUBGRID_SECURITY_DIR") or str(Path(__file__).resolve().parents[2]/"deploy/security")
+    children.append(sp.Popen(cmd,env=dict(os.environ,SUBGRID_SECURITY_DIR=tools)))
     for _ in range(100):
         try:
             api("POST", "/api/v1/auth/login", {"username": "admin", "password": admin_pw})
@@ -113,6 +115,13 @@ supervisor = "{HELPER}"
     api("POST", "/api/v1/auth/login", {"username": "viewer", "password": viewer_pw})
     api("POST", "/api/v1/hub/reload/review", expected=403)
     api("POST", "/api/v1/hub/reload", expected=403)
+    api("POST", "/api/v1/nodes/review", {"kind":"management","node_id":"test","revision":1,"grants":[]},403)
+    for kind in ("link_rotate", "link_retire"):
+        api("POST", "/api/v1/nodes/review", {"kind":kind,"node_id":"test","revision":1,"psk_version":1},403)
+    api("GET", "/api/v1/backups",expected=403)
+    api("POST", "/api/v1/backups",expected=403)
+    api("POST", "/api/v1/backups/verify",{"db_path":"test"},403)
+    print("PASS viewer denied management, rotation, retirement and backup access")
     api("POST", "/api/v1/auth/login", {"username": "admin", "password": admin_pw})
     print("PASS viewer blocked from activation and review")
     apply(422)  # Subnetra rejects a hub without any peers.
@@ -140,6 +149,28 @@ supervisor = "{HELPER}"
     assert (d/"hub.json").stat().st_mode & 0o777 == 0o600
     print("PASS reviewed hub activation and v1 status readback")
     run("ip", "addr", "add", "192.0.2.1/32", "dev", "lo")
+    def start_spoke(i,spoke):
+        ns=f"site{i}"
+        sock=d/f"{ns}.sock"
+        sock.unlink(missing_ok=True)
+        config = d/f"{ns}.json"
+        config.write_text(json.dumps(spoke))
+        run(BIN, "--check", "--config", config)
+        children.append(sp.Popen(net(ns, BIN, "--config", config),
+                                 env=dict(os.environ, SUBNETRA_SOCK=str(d/f"{ns}.sock"))))
+        for _ in range(100):
+            if (d/f"{ns}.sock").exists():
+                break
+            time.sleep(0.02)
+        run(*net(ns, "ip", "link", "set", "snr0", "up"))
+        run(*net(ns, "ip", "addr", "add", spoke["local_tun_ip"], "dev", "snr0"))
+        run(*net(ns, "ip", "addr", "replace", f"172.16.{i}.1/32", "dev", "lo"))
+        for route in spoke["remote_routes"]:
+            run(*net(ns, "ip", "route", "add", route, "dev", "snr0"))
+
+        return children[-1]
+
+    spokes=[]
     for i, node_id in enumerate(ids, 1):
         ns = f"site{i}"
         run("ip", "netns", "add", ns)
@@ -154,20 +185,7 @@ supervisor = "{HELPER}"
         bundle = api("POST", f"/api/v1/nodes/{node_id}/bundles",
                      {"format": "json", "ttl_secs": 120}, 201)
         spoke = api("GET", bundle["download_url"])
-        config = d/f"{ns}.json"
-        config.write_text(json.dumps(spoke))
-        run(BIN, "--check", "--config", config)
-        children.append(sp.Popen(net(ns, BIN, "--config", config),
-                                 env=dict(os.environ, SUBNETRA_SOCK=str(d/f"{ns}.sock"))))
-        for _ in range(100):
-            if (d/f"{ns}.sock").exists():
-                break
-            time.sleep(0.02)
-        run(*net(ns, "ip", "link", "set", "snr0", "up"))
-        run(*net(ns, "ip", "addr", "add", spoke["local_tun_ip"], "dev", "snr0"))
-        run(*net(ns, "ip", "addr", "add", f"172.16.{i}.1/32", "dev", "lo"))
-        for route in spoke["remote_routes"]:
-            run(*net(ns, "ip", "route", "add", route, "dev", "snr0"))
+        spokes.append(start_spoke(i,spoke))
 
     def paths(allow):
         # Both spokes must announce their return paths to each new hub.
@@ -211,6 +229,8 @@ supervisor = "{HELPER}"
     apply()
     paths(True)
     print("PASS peer suspension, invalid empty replacement rejected, peers restored")
+    from security import security
+    security(d,ids,spokes,paths,start_spoke,api,ping,net,run,apply)
 
 
 if not __debug__ or [link["ifname"] for link in json.loads(sp.check_output(["ip", "-j", "link"]))] != ["lo"]:

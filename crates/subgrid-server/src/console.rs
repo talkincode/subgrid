@@ -1052,6 +1052,41 @@ pub fn render_nodes(
             .join("\n")
     };
 
+    let security_panel = if current.access_level == OperatorLevel::Admin && !nodes.is_empty() {
+        let choices = nodes.iter().map(|n| format!(
+            r#"<option value="{}" data-ip="{}" data-key-version="{}">{} · {} · PSK v{}</option>"#,
+            escape_html(&n.id), escape_html(&n.overlay_ip),n.psk_version,escape_html(&n.name),escape_html(&n.overlay_ip),n.psk_version
+        )).collect::<String>();
+        format!(
+            r#"<details class="sg-disclosure" data-link-security>
+          <summary>{heading}</summary>
+          <div class="sg-form">
+            <label>{target}<select data-link-target>{choices}</select></label>
+            <p class="sg-muted">{hint}</p>
+            <label>{grants}<textarea rows="4" data-link-grants placeholder="10.70.0.3 tcp 443"></textarea></label>
+            <div class="sg-form-actions">
+              <button class="sg-btn sg-btn-primary" type="button" data-security-action="management">{publish}</button>
+              <button class="sg-btn" type="button" data-security-action="download">{download}</button>
+              <button class="sg-btn" type="button" data-security-action="link_rotate">{rotate}</button>
+              <button class="sg-btn sg-btn-danger" type="button" data-security-action="link_retire">{retire}</button>
+            </div>
+            <p class="sg-status" data-security-status role="status"></p>
+          </div></details>"#,
+            heading = tt("Management access & link keys", "管理访问与链路密钥"),
+            target = tt("Destination spoke", "目标分支"),
+            grants = tt("Allowed sources and services", "允许的来源和服务"),
+            hint = tt(
+                "One source management IP and service per line, e.g. 10.70.0.3 tcp 443 or 10.70.0.3 icmp. Blank denies all incoming management requests. Install the signed file on the Linux spoke to activate it.",
+                "每行填写来源管理 IP 和服务，例如 10.70.0.3 tcp 443 或 10.70.0.3 icmp。留空拒绝全部管理入站请求。签发后须在 Linux 分支安装文件才会生效。"
+            ),
+            publish = tt("Review & sign", "审批并签发"),
+            download = tt("Download policy", "下载策略"),
+            rotate = tt("Rotate link key", "轮换链路密钥"),
+            retire = tt("Retire node", "退役节点")
+        )
+    } else {
+        String::new()
+    };
     let create_node_panel = if can_onboard {
         format!(
             r#"<details class="sg-disclosure" id="provision-node">
@@ -1198,6 +1233,7 @@ pub fn render_nodes(
         <article class="sg-kpi"><div class="sg-kpi-label">{k_exports}</div><div class="sg-kpi-value">{exported}</div><div class="sg-kpi-meta">{subnet}</div></article>
       </section>
       {create_node_panel}
+      {security_panel}
       <section class="sg-panel">
           <div class="sg-panel-head">
             <h2>{nodes_title}</h2>

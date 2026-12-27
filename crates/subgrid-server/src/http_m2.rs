@@ -556,6 +556,17 @@ pub async fn api_hub_reload(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum M2ReviewMutation {
+    Management(crate::guard::Policy),
+    LinkRotate {
+        node_id: String,
+        psk_version: u32,
+        revision: i64,
+    },
+    LinkRetire {
+        node_id: String,
+        psk_version: u32,
+        revision: i64,
+    },
     NodeRetype {
         node_id: String,
         node_type: NodeType,
@@ -578,6 +589,77 @@ pub async fn api_nodes_review(
     verify_csrf(&state, &session, &headers)?;
 
     let (action, target_type, target_id, summary) = match &mutation {
+        M2ReviewMutation::Management(policy) => {
+            crate::guard::authorize(&state, &session, "management.review")?;
+            let store = state.store.lock().expect("store lock");
+            let doc = policy
+                .validate_next(&store, &state.cfg.default_hub.id)
+                .map_err(ApiError::from_store)?;
+            (
+                "management.publish",
+                "node",
+                policy.node_id.clone(),
+                format!(
+                    "Publish signed default-deny ingress for {} at revision {}. Install on the target spoke. Allowed sources and services: {}",
+                    doc["destination"], policy.revision, doc["grants"]
+                ),
+            )
+        }
+        M2ReviewMutation::LinkRotate {
+            node_id,
+            psk_version,
+            revision,
+        }
+        | M2ReviewMutation::LinkRetire {
+            node_id,
+            psk_version,
+            revision,
+        } => {
+            crate::guard::authorize(&state, &session, "link.review")?;
+            require_capability(
+                &state,
+                &session,
+                OperatorCapability::Onboarding,
+                "link.review",
+            )?;
+            let store = state.store.lock().expect("store lock");
+            let node = store.get_node(node_id).map_err(ApiError::from_store)?;
+            let hub = store
+                .get_hub(&state.cfg.default_hub.id)
+                .map_err(ApiError::from_store)?;
+            let retire = matches!(mutation, M2ReviewMutation::LinkRetire { .. });
+            if node.hub_id != hub.id
+                || node.psk_version != *psk_version
+                || hub.config_revision != *revision
+                || (!retire && node.status == "suspended")
+            {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "stale_link",
+                    "refresh node and Hub versions",
+                ));
+            }
+            let (action, verb) = if retire {
+                (
+                    "link.retire",
+                    "Permanently delete the node and quarantine its address",
+                )
+            } else {
+                (
+                    "link.rotate",
+                    "Replace the PSK and reprovision the spoke with a new bundle",
+                )
+            };
+            (
+                action,
+                "node",
+                node_id.clone(),
+                format!(
+                    "{verb}. Node {} ({}) key v{psk_version}, Hub revision {revision}. Revoke sync and outstanding downloads. Restart Hub with a brief interruption.",
+                    node.name, node.overlay_ip
+                ),
+            )
+        }
         M2ReviewMutation::NodeRetype {
             node_id, node_type, ..
         } => {
@@ -705,7 +787,75 @@ pub async fn execute_m2_review(
         )
     })?;
 
+    let retire = matches!(mutation, M2ReviewMutation::LinkRetire { .. });
     match mutation {
+        M2ReviewMutation::Management(policy) => {
+            crate::guard::authorize(state, session, "management.publish")?;
+            let policy = policy.publish(state, &session.operator.id, now)?;
+            Ok(Json(json!({"ok":true,"action":review.action,"policy":policy})).into_response())
+        }
+        M2ReviewMutation::LinkRotate {
+            node_id,
+            psk_version,
+            revision,
+        }
+        | M2ReviewMutation::LinkRetire {
+            node_id,
+            psk_version,
+            revision,
+        } => {
+            crate::guard::authorize(state, session, &review.action)?;
+            require_capability(
+                state,
+                session,
+                OperatorCapability::Onboarding,
+                &review.action,
+            )?;
+            let change = subgrid_store::link::LinkChange::prepare(
+                &state.store.lock().expect("store lock"),
+                &state.master_key,
+                &state.cfg.default_hub.id,
+                &node_id,
+                psk_version,
+                retire,
+            )
+            .map_err(ApiError::from_store)?;
+            let outcome = reload::activate(
+                &state.cfg.default_hub,
+                &state.store,
+                &state.master_key,
+                &session.operator.id,
+                now,
+                Some((change, revision)),
+            )
+            .await
+            .inspect_err(|err| {
+                if let reload::ReloadError::ReloadRolledBack {
+                    reason,
+                    rollback_ok,
+                } = err
+                {
+                    crate::alerts::notify_reload_rolled_back(
+                        state,
+                        &state.cfg.default_hub.id,
+                        &session.operator.id,
+                        reason,
+                        *rollback_ok,
+                    );
+                }
+                let _ = state.store.lock().expect("store lock").record_audit(
+                    &session.operator.id,
+                    &review.action,
+                    "node",
+                    &node_id,
+                    "failed",
+                    "link activation failed",
+                    now,
+                );
+            })
+            .map_err(map_reload_err)?;
+            Ok(Json(json!({"ok":true,"action":review.action,"reload":outcome})).into_response())
+        }
         M2ReviewMutation::NodeRetype {
             node_id,
             node_type,

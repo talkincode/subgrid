@@ -19,11 +19,15 @@ Install the four release binaries from `target/release/` to `/usr/local/bin/`:
 - `subgrid-probe` — Isolated read-only active TCP/ICMP/PMTU probe binary
 - `subgrid-hub-agent` — Remote Hub TLS 1.3 mTLS sync daemon
 
+## Management and key custody
+
+Follow [managed security](managed-security.md) for signed management rules, service startup checks, rotation and retirement, backup permissions and the [security acceptance record](managed-security-acceptance.md). Use a dedicated 0700 backup directory and private 0600 files. Prior Hub files containing retired links are excluded from automatic history.
+
 ## Subnetra v1 activation
 
 Subnetra v0.11.3 uses an owner-only `AF_UNIX/SOCK_DGRAM` control socket. The server and agent query `status --json`. Neither sends a `reload` command. Run one writer per Hub. Allow a maintenance window for the restart and the time needed to relearn spoke endpoints. The file replacement is atomic but forwarding pauses.
 
-1. Install a matching `subnetrad` binary on the Hub. Use the 128-peer build for more than 32 peers. Use the same binary, config path and socket in the service and in Subgrid. The service must load the candidate from the configured path on startup. Keep the config, its `.prev` file and the socket at mode 0600. Protect the config and runtime directories with mode 0700. The controller must own the socket or run as its owner and be able to create a private reply directory beside it.
+1. Install a matching `subnetrad` binary on the Hub. Use the 128-peer build for more than 32 peers. Use the same binary, config path and socket in the service and in Subgrid. The service must load the candidate from the configured path on startup. Keep the config, any retained `.prev` file and the socket at mode 0600. Protect the config and runtime directories with mode 0700. The controller must own the socket or run as its owner and be able to create a private reply directory beside it.
 2. With the example systemd units, use the dedicated service identity for both the local supervisor client and the daemon. For a systemd-managed daemon set `User=subgrid`, `Group=subgrid`, `RuntimeDirectory=subnetra`, `RuntimeDirectoryMode=0700` and `RuntimeDirectoryPreserve=yes` in its service override. Retain the daemon's TUN access and startup network capability. Create both directories before bootstrapping and arrange for the runtime directory to exist on boot. Keep the socket path visible in both mount namespaces. Never grant network administration capabilities to the control plane.
 3. Install [the example helper](../deploy/systemd/subgrid-subnetrad) root-owned, mode 0755, at `/usr/local/libexec/subgrid-subnetrad`. The service account needs noninteractive service-manager authorization limited to restart and stop of `subnetrad.service`. The helper accepts one argument, `restart` or `stop`, and receives `SUBNETRA_CONFIG` and `SUBNETRA_SOCK`. Its exit status must reflect completion. A different service manager can supply its own fixed executable. Never use the acceptance helper in production.
 4. Set `[default_hub].supervisor` in the server TOML and `--supervisor` on the agent to the helper's absolute path. An omitted server setting leaves monitoring available and blocks activation before replacement. A new socket must appear after restart. The primary port, Hub ID, exact peer IDs, names, source prefixes and LAN exports must match before success. Status does not expose keys or LAN groups. Verify actual traffic across an allowed and a denied route as part of deployment.
@@ -32,7 +36,7 @@ Subnetra v0.11.3 uses an owner-only `AF_UNIX/SOCK_DGRAM` control socket. The ser
 
 ### Real-daemon acceptance
 
-See the [v0.11.3 acceptance record](subnetra-v1-acceptance.md). Run in a disposable Linux container with only loopback networking, TUN, iproute2, ping, Python 3.9 or later with pidfd support, Rust and local dependencies. The network-namespace test requires permission to create and enter two network namespaces and configure their interfaces. Keep production configs and devices out of this environment. Set `SUBGRID_REAL_SUBNETRAD` to the absolute path of the stock v0.11.3 binary.
+See the [v0.11.3 acceptance record](subnetra-v1-acceptance.md). Run in a disposable Linux container with only loopback networking, TUN, iproute2, ping, nftables, OpenSSL 3, Python 3.11 or later with pidfd support, Rust and local dependencies. The network-namespace test requires permission to create and enter two network namespaces and configure their interfaces. Keep production configs and devices out of this environment. Set `SUBGRID_REAL_SUBNETRAD` to the absolute path of the stock v0.11.3 binary.
 
 ```sh
 cargo build --workspace --locked

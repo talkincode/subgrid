@@ -12,6 +12,10 @@ Subgrid is the self-hosted control plane and NOC console for [Subnetra](https://
 
 The server and remote agent share `subgrid-control`. A bound Unix datagram client with a private reply directory queries `status --json`. The daemon does not implement a config reload command. Static configuration changes use an administrator-provided service supervisor after `subnetrad --check --config` and an atomic file swap. The caller holds the per-config lock across validation, restart, status verification and revision or epoch persistence. A failed activation restores the old file and restarts and verifies it, or stops a failed first activation. Service restarts briefly interrupt forwarding.
 
+## Managed access and lifecycle
+
+The server signs versioned per-spoke management policies using inventory identities. The receiving Linux spoke verifies the pinned key and installs a dedicated nftables input table before starting its tunnel. Hub startup gates configured UDP ports while the local helper replays approved destination drops and verifies the live UDS policy. Link changes preview an encrypted replacement or retirement in a rolled-back SQLite transaction. After validation and live activation, the controller commits the node change, revocations, revision, snapshot and audit together. See [managed security](managed-security.md) for the trust boundaries, deployment prerequisites and recovery steps.
+
 ## Authoritative IPAM
 
 Subnetra's `privatePrefix()` accepts only canonical RFC 1918 prefixes (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`). Subgrid rejects CGNAT (`100.64.0.0/10`) and overlapping prefixes.

@@ -246,6 +246,29 @@ fn sync_parent(path: &Path) -> io::Result<()> {
     .sync_all()
 }
 
+// A prior file may contain retired PSKs, including on a remote Hub.
+// Retain it only when every old identity still has the same key.
+fn preserves_links(previous: &[u8], candidate: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Link {
+        id: u32,
+        psk: String,
+    }
+    #[derive(Deserialize)]
+    struct Links {
+        peers: Vec<Link>,
+    }
+    let (Ok(old), Ok(new)) = (
+        serde_json::from_slice::<Links>(previous),
+        serde_json::from_slice::<Links>(candidate),
+    ) else {
+        return false;
+    };
+    old.peers
+        .iter()
+        .all(|p| new.peers.iter().any(|n| p.id == n.id && p.psk == n.psk))
+}
+
 impl Supervisor<'_> {
     /// Keep this lock through revision/epoch persistence. Separate writers must
     /// never interleave swaps, restarts or compensating actions.
@@ -356,6 +379,17 @@ impl Supervisor<'_> {
         bytes: &[u8],
         commit: impl FnOnce() -> Result<T, String>,
     ) -> Result<(SubnetraStatus, T), ApplyError> {
+        self.apply_with_history(bytes, true, commit).await
+    }
+
+    /// During link retirement or rotation the old configuration is available
+    /// only for in-process compensation, never as a reusable .prev file.
+    pub async fn apply_with_history<T>(
+        &self,
+        bytes: &[u8],
+        retain_previous: bool,
+        commit: impl FnOnce() -> Result<T, String>,
+    ) -> Result<(SubnetraStatus, T), ApplyError> {
         let io_error = |e: io::Error| ApplyError::Io(e.to_string());
         if let Err(e) = socket_identity(self.socket)
             && e.kind() != io::ErrorKind::NotFound
@@ -373,8 +407,18 @@ impl Supervisor<'_> {
         self.run(check, "subnetrad --check")
             .await
             .map_err(ApplyError::Check)?;
-        if let Some(old) = &previous {
-            let backup = sibling(self.config, ".prev");
+        let backup = sibling(self.config, ".prev");
+        if !retain_previous
+            || previous
+                .as_deref()
+                .is_none_or(|old| !preserves_links(old, bytes))
+        {
+            match fs::remove_file(&backup) {
+                Ok(()) => sync_parent(&backup).map_err(io_error)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(io_error(e)),
+            }
+        } else if let Some(old) = &previous {
             Temporary::stage(&backup, old)
                 .and_then(|tmp| tmp.publish(&backup))
                 .map_err(io_error)?;

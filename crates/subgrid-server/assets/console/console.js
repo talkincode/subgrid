@@ -406,6 +406,98 @@
     });
   });
 
+  const securityPanel = document.querySelector("[data-link-security]");
+  if (securityPanel) {
+    const target = securityPanel.querySelector("[data-link-target]");
+    const grants = securityPanel.querySelector("[data-link-grants]");
+    const feedback = securityPanel.querySelector("[data-security-status]");
+    const actions = securityPanel.querySelectorAll("[data-security-action]");
+    const policyUrl = () => "/api/v1/nodes/" + encodeURIComponent(target.value) + "/management";
+    let revision = null;
+    function busy(on) {
+      target.disabled = grants.disabled = on;
+      actions.forEach((btn) => { btn.disabled = on; });
+    }
+    async function request(url, data, missing = false) {
+      const options = data ? {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken() },
+        body: JSON.stringify(data),
+      } : {};
+      const res = await fetch(url, options);
+      if (missing && res.status === 404) return null;
+      const result = await res.json();
+      if (!res.ok) throw new Error(result.error || res.statusText);
+      return result;
+    }
+    async function loadPolicy() {
+      revision = null;
+      grants.value = "";
+      busy(true);
+      try {
+        const response = await request(policyUrl(), null, true);
+        const doc = response && JSON.parse(response.payload);
+        revision = doc ? doc.revision : 0;
+        if (doc) grants.value = doc.grants.map((g) =>
+          [g.source.split("/")[0], g.protocol, g.port].filter(Boolean).join(" ")
+        ).join("\n");
+        feedback.textContent = doc ? pkMsg("Published revision ", "已签发版本 ") + revision :
+          pkMsg("No policy published.", "尚未签发策略。");
+      } catch (e) { feedback.textContent = e.message; }
+      finally { busy(false); }
+    }
+    target.addEventListener("change", loadPolicy);
+    securityPanel.addEventListener("toggle", () => {
+      if (securityPanel.open && revision === null) loadPolicy();
+    });
+    function download(policy) {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(policy)], {type: "application/json"}));
+      a.download = "management-" + target.value + ".json";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    }
+    function parseGrant(line) {
+      const [ip, protocol, port, extra] = line.trim().split(/\s+/);
+      const source = Array.from(target.options).find((o) => o.dataset.ip.split("/")[0] === ip);
+      if (!source || extra || (protocol === "icmp" ? port :
+        !["tcp", "udp"].includes(protocol) || !/^\d+$/.test(port) || +port < 1 || +port > 65535)) {
+        throw new Error(pkMsg("Invalid source or service. ", "来源或服务无效。") + line);
+      }
+      return { source: source.value, protocol, port: port ? Number(port) : null };
+    }
+    actions.forEach((btn) => btn.addEventListener("click", async () => {
+      const kind = btn.dataset.securityAction;
+      busy(true);
+      try {
+        if (kind === "download") return download(await request(policyUrl()));
+        const change = { kind, node_id: target.value };
+        if (kind === "management") {
+          if (revision === null) throw new Error(pkMsg("Reload the policy first.", "请先重新加载策略。"));
+          change.revision = revision + 1;
+          change.grants = grants.value.split("\n").filter((s) => s.trim()).map(parseGrant);
+        } else {
+          change.revision = (await request("/api/v1/hub/reload/status")).hub.config_revision;
+          change.psk_version = Number(target.selectedOptions[0].dataset.keyVersion);
+        }
+        const staged = await request("/api/v1/nodes/review", change);
+        if (staged.requires_passkey_step_up && !staged.step_up_active)
+          throw new Error(pkMsg("Verify your passkey first.", "请先完成通行密钥验证。"));
+        if (!window.confirm(staged.summary)) return;
+        const result = await request("/api/v1/reviews/confirm", {review_token: staged.review_token});
+        if (result.policy) {
+          revision = change.revision;
+          download(result.policy);
+          feedback.textContent = pkMsg("Signed. Install the file on the destination spoke.", "已签发，请将文件安装到目标分支。");
+        } else {
+          if (kind === "link_rotate") window.alert(pkMsg("Download a new one-time bundle and reprovision the spoke.", "请下载新的一次性配置包并重新配置分支。"));
+          window.location.reload();
+        }
+      } catch (e) { feedback.textContent = e.message; }
+      finally { busy(false); }
+    }));
+  }
+
   const hubReloadBtn = document.querySelector("[data-hub-reload-btn]");
   const hubReloadStatus = document.querySelector("[data-hub-reload-status]");
   if (hubReloadBtn) {

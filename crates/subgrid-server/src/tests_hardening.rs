@@ -21,7 +21,9 @@ use tower::ServiceExt;
 fn setup_admin_state(tmp_dir: &std::path::Path) -> (AppState, String, String) {
     let db_path = tmp_dir.join("subgrid.db");
     let backup_dir = tmp_dir.join("backups");
-    fs::create_dir_all(&backup_dir).unwrap();
+    std::os::unix::fs::DirBuilderExt::mode(fs::DirBuilder::new().recursive(true), 0o700)
+        .create(&backup_dir)
+        .unwrap();
 
     let mut cfg = AppConfig::builtin_default();
     cfg.server.database = db_path.to_string_lossy().into_owned();

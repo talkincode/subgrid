@@ -2,6 +2,26 @@
 
 All notable changes to Subgrid are documented in this file.
 
+## [0.3.0] - 2026-12-27
+
+### Added
+
+- Admin review and signing of per-spoke management access policies in the bilingual console.
+  Linux spokes verify pinned Ed25519 signatures and restore the nftables allowlist at startup.
+- Linux Hub startup hooks that gate UDP during policy activation, verify destination drops
+  against the live Subnetra socket and detect drift. A scoped polkit rule limits service control.
+- Reviewed link key rotation and node retirement with supervised activation, credential
+  revocation, verified rollback and audit records.
+
+### Changed
+
+- Backup directories must be private (0700). Database and manifest files require mode 0600.
+  Backups are verified before registration. Old Hub configurations containing retired keys
+  are excluded from automatic history.
+- Management grant source addresses remain reserved after deletion. Reprovision a rotated
+  spoke using a fresh one-time bundle. See [deployment and recovery](docs/managed-security.md).
+- Updated English and Chinese documentation and architecture illustration.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

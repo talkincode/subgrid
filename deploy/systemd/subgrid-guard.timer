@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Subgrid spoke management policy
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

@@ -1260,6 +1260,41 @@ mod tests {
             .authenticate_node_sync_token(&delivered.sync_token, now + 110)
             .unwrap();
         assert_eq!(authed.node.id, node.id);
+        let rotate =
+            crate::link::LinkChange::prepare(&store, &mk, "hub-default", &node.id, 1, false)
+                .unwrap();
+        rotate.preview(&store, now + 111, || Ok(())).unwrap();
+        store
+            .authenticate_node_sync_token(&delivered.sync_token, now + 112)
+            .unwrap();
+        store
+            .record_verified_activation(|s| rotate.apply(s, "op-admin", now + 113))
+            .unwrap();
+        assert!(matches!(
+            store.authenticate_node_sync_token(&delivered.sync_token, now + 114),
+            Err(StoreError::TokenRevoked)
+        ));
+        let current = store.get_node_with_secret(&node.id).unwrap();
+        assert_eq!(current.node.psk_version, 2);
+        assert_ne!(current.psk_ciphertext, authed.psk_ciphertext);
+        assert!(
+            store
+                .record_verified_activation(|s| rotate.apply(s, "op-admin", now + 115))
+                .is_err()
+        );
+        store
+            .set_metadata(&format!("guard-source/{}", node.id), "reserved", now + 116)
+            .unwrap();
+        store.delete_node(&node.id, 300, now + 117).unwrap();
+        let deadline: i64 = store
+            .conn
+            .query_row(
+                "SELECT release_after FROM ip_quarantine WHERE peer_id=3",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(deadline, i64::MAX);
     }
 
     #[test]

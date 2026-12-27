@@ -1,0 +1,15 @@
+[Unit]
+Description=Reconcile the signed Subgrid management policy
+After=nftables.service
+ConditionPathExists=/var/lib/subgrid-guard/active.json
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/local/libexec/subgrid-guard reconcile --config /etc/subnetra/spoke.json
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/subgrid-guard

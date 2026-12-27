@@ -47,6 +47,10 @@ Subgrid assigns each Spoke a private RFC 1918 `/32` address and a unique link ke
 
 The [example configuration](subgrid.example.toml) polls the Hub every 30 seconds, clears expired records every 5 minutes and retains 30 days of diagnostics. The latest sample for each peer is kept even when older history expires.
 
+## Management access and key retirement
+
+Admins can publish signed management allowlists, rotate a link key or retire a node in **Nodes & LANs**. Install the signed policy on each Linux spoke and configure the Hub startup hooks before relying on enforcement. Spokes need a fresh one-time bundle after rotation. Keep backup directories at 0700 and backup files at 0600. See [managed security](docs/managed-security.md) and [local acceptance](docs/managed-security-acceptance.md).
+
 ## Deployment
 
 Build the four binaries in `target/release/` and check them locally. The server embeds the English and Simplified Chinese console, including its HTML, CSS and JavaScript. No Node.js toolchain is required.
