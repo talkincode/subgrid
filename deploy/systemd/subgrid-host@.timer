@@ -1,0 +1,10 @@
+[Unit]
+Description=Monitor Subgrid managed host as %i
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

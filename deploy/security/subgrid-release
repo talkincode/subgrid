@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Sign or verify one versioned release archive against an independent Ed25519 key."""
+import argparse
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+SOURCES = {
+    "subgrid": "https://github.com/talkincode/subgrid",
+    "subnetra": "https://github.com/jamiesun/subnetra",
+}
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def openssl(*args):
+    return subprocess.check_output(
+        ["openssl", *args],
+        stdin=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+    )
+
+
+def check_source(source, repository, version, commit):
+    # Use the independently trusted local release checkout, never a URL from the archive.
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "--no-replace-objects", "-C", source, *args],
+            text=True,
+            timeout=10,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+
+    origin = git("config", "--get", "remote.origin.url").removesuffix(".git")
+    require(
+        origin
+        in (repository, repository.replace("https://github.com/", "git@github.com:")),
+        "unexpected repository",
+    )
+    require(
+        git("rev-parse", "--verify", "refs/tags/" + version + "^{commit}") == commit,
+        "source tag does not resolve to the approved commit",
+    )
+
+
+def canonical(data):
+    return json.dumps(data, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def publish(dest, data):
+    # No replacement or partially verified file at the destination.
+    with tempfile.NamedTemporaryFile(dir=dest.parent) as tmp:
+        tmp.write(data)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        os.link(tmp.name, dest)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    for action in ("sign", "verify"):
+        p = actions.add_parser(action)
+        p.add_argument("--project", choices=SOURCES, required=True)
+        p.add_argument("--version", required=True)
+        p.add_argument("--target", required=True)
+        p.add_argument("--commit", required=True)
+        p.add_argument("--key", type=Path, required=True)
+        if action == "sign":
+            p.add_argument("--approved-sha256", required=True)
+            p.add_argument("--source", type=Path, required=True)
+        else:
+            p.add_argument(
+                "--stage", type=Path, help="Existing private destination directory"
+            )
+        p.add_argument("archive", type=Path)
+    a = parser.parse_args()
+    signing = a.action == "sign"
+    require(
+        re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", a.version)
+        and re.fullmatch(r"[0-9a-f]{40}", a.commit)
+        and re.fullmatch(r"[a-z0-9][a-z0-9_-]{1,79}", a.target),
+        "invalid release coordinates",
+    )
+    filename = f"{a.project}-{a.version}-{a.target}.tar.gz"
+    require(a.archive.name == filename, "unexpected archive name")
+    key = a.key.lstat()
+    require(stat.S_ISREG(key.st_mode) and not key.st_mode & 0o022, "unsafe key file")
+    if signing:
+        require(
+            key.st_uid == os.geteuid()
+            and stat.S_IMODE(key.st_mode) in (0o400, 0o600)
+            and key.st_nlink == 1,
+            "expected a private release key",
+        )
+    else:
+        require(key.st_uid in (0, os.geteuid()), "unexpected key owner")
+    meta = a.archive.lstat()
+    require(
+        stat.S_ISREG(meta.st_mode) and 0 < meta.st_size <= 128 * 1024 * 1024,
+        "invalid archive",
+    )
+    data = a.archive.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    record = dict(
+        schema="subgrid.release.v1",
+        repository=SOURCES[a.project],
+        authority="publisher" if a.project == "subgrid" else "site-approval",
+        version=a.version,
+        commit=a.commit,
+        target=a.target,
+        filename=filename,
+        sha256=digest,
+        size=len(data),
+    )
+    envelope = a.archive.with_name(filename + ".signed.json")
+    public = openssl(
+        "pkey",
+        *([] if signing else ["-pubin"]),
+        "-in",
+        a.key,
+        "-pubout",
+        "-outform",
+        "DER",
+    )
+    require(
+        len(public) == 44 and public[:12] == bytes.fromhex("302a300506032b6570032100"),
+        "expected Ed25519",
+    )
+    with tempfile.TemporaryDirectory() as td:
+        message, signature, pin = [Path(td) / n for n in ("message", "sig", "pin")]
+        pin.write_bytes(public)
+        message.write_bytes(b"subgrid.release.v1\n" + canonical(record))
+        if signing:
+            require(a.approved_sha256 == digest, "archive differs from approved digest")
+            check_source(a.source, SOURCES[a.project], a.version, a.commit)
+            sig = openssl("pkeyutl", "-sign", "-rawin", "-inkey", a.key, "-in", message)
+        else:
+            meta = envelope.lstat()
+            require(
+                stat.S_ISREG(meta.st_mode) and meta.st_size <= 4096,
+                "bad signature file",
+            )
+            raw = envelope.read_bytes()
+            signed = json.loads(raw)
+            require(
+                raw == canonical(signed) + b"\n"
+                and set(signed) == {"record", "signature"}
+                and canonical(signed["record"]) == canonical(record),
+                "release metadata or content mismatch",
+            )
+            sig = base64.b64decode(signed["signature"], validate=True)
+        require(len(sig) == 64, "bad signature size")
+        signature.write_bytes(sig)
+        openssl(
+            "pkeyutl",
+            "-verify",
+            "-rawin",
+            "-pubin",
+            "-keyform",
+            "DER",
+            "-inkey",
+            pin,
+            "-in",
+            message,
+            "-sigfile",
+            signature,
+        )
+        if signing:
+            publish(
+                envelope,
+                canonical(
+                    dict(record=record, signature=base64.b64encode(sig).decode("ascii"))
+                )
+                + b"\n",
+            )
+        elif a.stage:
+            directory = a.stage.lstat()
+            require(
+                stat.S_ISDIR(directory.st_mode)
+                and directory.st_uid == os.geteuid()
+                and stat.S_IMODE(directory.st_mode) == 0o700,
+                "expected private staging directory",
+            )
+            publish(a.stage / filename, data)
+    print("verified", record["authority"], filename, digest)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        subprocess.SubprocessError,
+    ) as exc:
+        sys.exit(f"Release check failed: {exc}")

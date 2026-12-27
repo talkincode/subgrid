@@ -591,7 +591,53 @@ fn render_prometheus(state: &AppState) -> Result<String, String> {
             "subgrid_background_runs_total{{job=\"{job}\",result=\"{result}\"}} {v}"
         );
     }
+    if state.cfg.server.managed_host_checks {
+        managed_host_metrics(
+            &mut out,
+            std::path::Path::new("/var/lib/subgrid-host-subgrid/health.json"),
+            now,
+        );
+    }
     Ok(out)
+}
+
+#[derive(Deserialize)]
+struct HostReceipt {
+    checked_at: i64,
+    service_ok: bool,
+    clock_ok: bool,
+}
+
+fn host_receipt(path: &std::path::Path, now: i64) -> Option<HostReceipt> {
+    use std::io::Read;
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 1024 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o7777 != 0o600 || meta.nlink() != 1 {
+            return None;
+        }
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let receipt: HostReceipt = serde_json::from_reader(file.take(1025)).ok()?;
+    (0..=90)
+        .contains(&now.checked_sub(receipt.checked_at)?)
+        .then_some(receipt)
+}
+
+pub(crate) fn managed_host_metrics(out: &mut String, path: &std::path::Path, now: i64) {
+    let receipt = host_receipt(path, now);
+    for (name, ok) in [
+        ("receipt_fresh", receipt.is_some()),
+        ("clock_ok", receipt.as_ref().is_some_and(|r| r.clock_ok)),
+        ("service_ok", receipt.as_ref().is_some_and(|r| r.service_ok)),
+    ] {
+        let _ = writeln!(out, "# TYPE subgrid_host_{name} gauge");
+        let _ = writeln!(out, "subgrid_host_{name} {}", u8::from(ok));
+    }
 }
 
 /// GET /metrics

@@ -1,0 +1,22 @@
+groups:
+  - name: subgrid-host
+    rules:
+      - alert: SubgridHostCheckStale
+        expr: subgrid_host_receipt_fresh == 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "No current host check on {{ $labels.instance }}"
+      - alert: SubgridClockUnconfirmed
+        expr: (subgrid_host_clock_ok == 0) and (subgrid_host_receipt_fresh == 1)
+        labels:
+          severity: critical
+        annotations:
+          summary: "Check time synchronization and persisted time floor on {{ $labels.instance }}"
+      - alert: SubgridDaemonCheckFailed
+        expr: (subgrid_host_service_ok == 0) and (subgrid_host_receipt_fresh == 1)
+        for: 45s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Verify daemon identity, permissions, TUN and socket on {{ $labels.instance }}"

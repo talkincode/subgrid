@@ -53,6 +53,9 @@ pub struct ServerConfig {
     pub cluster_tls_key_file: Option<String>,
     #[serde(default)]
     pub backup_dir: Option<String>,
+    /// Export the local managed Hub systemd health receipt on /metrics.
+    #[serde(default)]
+    pub managed_host_checks: bool,
     /// Background passive UDS diagnostics poll interval in seconds (0 disables).
     #[serde(default = "default_diagnostics_poll_interval")]
     pub diagnostics_poll_interval_secs: u64,
@@ -238,6 +241,7 @@ impl AppConfig {
                 cluster_tls_cert_file: None,
                 cluster_tls_key_file: None,
                 backup_dir: None,
+                managed_host_checks: false,
                 diagnostics_poll_interval_secs: default_diagnostics_poll_interval(),
                 hygiene_sweep_interval_secs: default_hygiene_sweep_interval(),
                 diagnostics_retention_days: default_diagnostics_retention_days(),

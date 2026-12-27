@@ -51,6 +51,8 @@ Subgrid 为每个 Spoke 分配一个 RFC 1918 私网 `/32` 地址和独立的链
 
 管理员可在「节点与局域网组」中签发管理访问白名单、轮换单条链路密钥或退役节点。签发后须在每个受保护的 Linux 分支安装签名策略，并为 Hub 配置启动钩子。换钥后需要用新的一次性配置包重新配置分支。备份目录使用 0700 权限，备份文件使用 0600 权限。详见[部署与恢复手册](docs/managed-security.md)和[本地验收记录](docs/managed-security-acceptance.md)。
 
+可选的 [Linux 主机部署方案](docs/host-assurance.md) 让守护进程使用专用非 root 账号，核对时钟同步与权限，并通过 Prometheus 提供 Hub 健康指标。部署前请验证签名归档。实测数据和适用范围见 [128 节点主备恢复验收](docs/host-assurance-acceptance.md)。
+
 ## 部署
 
 在本机构建并检查 `target/release/` 下的四个程序。服务端已内嵌中英文控制台的 HTML、CSS 和 JavaScript，无需安装 Node.js。

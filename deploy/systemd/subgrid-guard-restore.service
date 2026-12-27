@@ -1,0 +1,16 @@
+[Unit]
+Description=Restore the signed management policy before starting a managed spoke
+After=nftables.service
+Before=subnetrad-spoke.service
+
+[Service]
+Type=oneshot
+LoadCredential=spoke.json:/etc/subnetra/spoke.json
+ExecStart=/usr/local/libexec/subgrid-guard restore --config %d/spoke.json
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/subgrid-guard

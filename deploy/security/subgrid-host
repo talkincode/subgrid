@@ -1,0 +1,220 @@
+#!/usr/bin/python3 -I
+"""Check the managed Linux service identity, startup clock and live daemon."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import pwd
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+RUNTIME = Path("/run/subnetra")
+DAEMON = Path("/usr/local/bin/subnetrad")
+TUN = Path("/dev/net/tun")
+EPOCH_MIN_NS = 1_704_067_200_000_000_000
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def private(path, kind, mode):
+    info = path.lstat()
+    require(
+        kind(info.st_mode)
+        and info.st_uid == os.geteuid()
+        and stat.S_IMODE(info.st_mode) == mode
+        and (kind is stat.S_ISDIR or info.st_nlink == 1),
+        f"unexpected owner, type or permissions for {path}",
+    )
+
+
+def output(*cmd):
+    return subprocess.check_output(cmd, timeout=4, text=True).strip()
+
+
+def clock(floor):
+    require(
+        output("/usr/bin/timedatectl", "show", "--property=NTPSynchronized", "--value")
+        == "yes",
+        "system time synchronization unconfirmed",
+    )
+    now = time.time_ns()
+    require(now >= EPOCH_MIN_NS and now > floor, "clock below startup floor")
+    return now
+
+
+def unit_properties(unit):
+    names = "MainPID,User,Group,NoNewPrivileges,ProtectSystem,ProtectHome,CapabilityBoundingSet,DevicePolicy,DeviceAllow"
+    raw = output("/usr/bin/systemctl", "show", unit, "--property=" + names)
+    props = dict(line.split("=", 1) for line in raw.splitlines())
+    devices = [
+        line.split("=", 1)[1]
+        for line in raw.splitlines()
+        if line.startswith("DeviceAllow=")
+    ]
+    require(
+        "/dev/net/tun rw" in devices
+        and set(devices) <= {"/dev/net/tun rw", "char-rtc r"},
+        "unexpected device access",
+    )
+    return props
+
+
+def host(account, unit, config, live):
+    require(
+        pwd.getpwnam(account).pw_uid == os.geteuid() != 0, "unexpected service identity"
+    )
+    private(config.parent, stat.S_ISDIR, 0o700)
+    private(config, stat.S_ISREG, 0o600)
+    private(RUNTIME, stat.S_ISDIR, 0o700)
+    info = DAEMON.lstat()
+    require(
+        stat.S_ISREG(info.st_mode)
+        and info.st_uid == 0
+        and not info.st_mode & 0o6022
+        and os.access(DAEMON, os.X_OK),
+        "unsafe daemon executable",
+    )
+    require(
+        TUN.is_char_device() and os.access(TUN, os.R_OK | os.W_OK),
+        "TUN access unavailable",
+    )
+    props = unit_properties(unit)
+    require(
+        props["User"] == props["Group"] == account
+        and props["NoNewPrivileges"] == "yes"
+        and props["ProtectSystem"] == "strict"
+        and props["ProtectHome"] == "yes"
+        and props["CapabilityBoundingSet"] == "cap_net_admin"
+        and props["DevicePolicy"] == "closed",
+        "unexpected systemd service restrictions",
+    )
+    if not live:
+        return
+    pid = int(props["MainPID"])
+    require(pid > 1, "daemon is not running")
+    process = Path("/proc") / str(pid)
+    require((process / "exe").samefile(DAEMON), "unexpected running executable")
+    status = dict(
+        line.split(":", 1) for line in (process / "status").read_text().splitlines()
+    )
+    require(
+        set(status["Uid"].split()) == {str(os.geteuid())}
+        and set(status["Gid"].split()) == {str(os.getegid())}
+        and status["NoNewPrivs"].strip() == "1"
+        and int(status["CapBnd"], 16) == 1 << 12
+        and all(
+            int(status[k], 16) == 0 for k in ("CapEff", "CapPrm", "CapAmb", "CapInh")
+        ),
+        "incorrect live identity or retained capabilities",
+    )
+    sock = RUNTIME / "subnetra.sock"
+    # Type=simple starts the post hook before the socket is necessarily bound.
+    for _ in range(100):
+        if sock.is_socket():
+            break
+        time.sleep(0.02)
+    private(sock, stat.S_ISSOCK, 0o600)
+    sockets = {
+        row[6]
+        for row in map(str.split, (process / "net/unix").read_text().splitlines())
+        if len(row) == 8 and row[4] == "0002" and row[7] == str(sock)
+    }
+    require(
+        len(sockets) == 1
+        and any(
+            os.readlink(fd) == f"socket:[{next(iter(sockets))}]"
+            for fd in (process / "fd").iterdir()
+        ),
+        "control socket does not belong to daemon",
+    )
+
+
+def atomic(path, data):
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as out:
+            json.dump(data, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(name, path)
+        directory = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def check(phase):
+    account = pwd.getpwuid(os.geteuid()).pw_name
+    unit, config = {
+        "subgrid": ("subnetrad.service", "config.json"),
+        "subnetra-spoke": ("subnetrad-spoke.service", "spoke.json"),
+    }[account]
+    root = Path("/var/lib") / ("subgrid-host-" + account)
+    private(root, stat.S_ISDIR, 0o700)
+    with (root / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = root / "health.json"
+        previous = {}
+        if state.exists():
+            private(state, stat.S_ISREG, 0o600)
+            previous = json.loads(state.read_text())
+            require(
+                type(previous["floor_ns"]) is int and previous["floor_ns"] >= 0,
+                "invalid clock state",
+            )
+        floor = previous.get("floor_ns", 0)
+        errors = []
+        try:
+            floor = clock(floor)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            errors.append(f"clock: {exc}")
+        synced = not errors
+        try:
+            host(account, unit, Path("/etc/subnetra") / config, phase != "pre")
+            safe = True
+        except (KeyError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            errors.append(f"host: {exc}")
+            safe = False
+        pending = phase == "pre"
+        failed = bool(errors) or (pending and previous.get("failed", False))
+        atomic(
+            state,
+            dict(
+                floor_ns=floor,
+                checked_at=int(time.time()),
+                clock_ok=synced,
+                service_ok=safe and not pending,
+                failed=failed,
+            ),
+        )
+        if errors:
+            raise ValueError(", ".join(errors))
+        if not pending and previous.get("failed"):
+            print("RECOVERED managed host clock and service checks")
+        print(f"OK {unit} {phase} clock synchronized")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("phase", choices=["pre", "live"])
+    os.umask(0o077)
+    try:
+        check(parser.parse_args().phase)
+    except (
+        KeyError,
+        TypeError,
+        ValueError,
+        OSError,
+        subprocess.SubprocessError,
+    ) as exc:
+        sys.exit(f"ALERT managed host check failed: {exc}")

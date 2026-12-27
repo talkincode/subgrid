@@ -1,0 +1,52 @@
+[Unit]
+Description=Subgrid managed non-root Subnetra spoke
+After=network-online.target
+Wants=network-online.target
+Requires=subgrid-guard-restore.service
+After=subgrid-guard-restore.service
+Wants=time-sync.target
+After=time-sync.target
+
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=5s
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+User=subnetra-spoke
+Group=subnetra-spoke
+UMask=0077
+RuntimeDirectory=subnetra
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+StateDirectory=subgrid-host-subnetra-spoke
+StateDirectoryMode=0700
+DevicePolicy=closed
+DeviceAllow=
+DeviceAllow=/dev/net/tun rw
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectClock=yes
+CapabilityBoundingSet=
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=
+AmbientCapabilities=CAP_NET_ADMIN
+ExecStartPre=/usr/local/libexec/subgrid-host pre
+ExecStartPost=/usr/local/libexec/subgrid-host live
+ExecStartPre=/usr/local/bin/subnetrad --check --config /etc/subnetra/spoke.json
+ExecStart=/usr/local/bin/subnetrad --config /etc/subnetra/spoke.json
+ReadOnlyPaths=/etc/subnetra
+Environment=SUBNETRA_TUN=snr0 SUBNETRA_SOCK=/run/subnetra/subnetra.sock
+ExecStopPost=-/usr/bin/unlink /run/subnetra/subnetra.sock
+
+[Install]
+WantedBy=multi-user.target

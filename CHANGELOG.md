@@ -2,6 +2,23 @@
 
 All notable changes to Subgrid are documented in this file.
 
+## [0.4.0] - 2026-12-27
+
+### Added
+
+- Optional non-root Linux Hub and spoke profiles with systemd startup checks, a persistent
+  clock floor, service identity checks, recovery events and three Prometheus alert rules.
+- Signed release sidecars for all three Subgrid targets and a separate offline approval
+  workflow for Subnetra archives. See [verification and deployment](docs/host-assurance.md).
+- Real-daemon acceptance for managed hosts and controlled failover with 128 active spokes.
+
+### Upgrade
+
+- Install the host profile explicitly before enabling `server.managed_host_checks`.
+  Existing configurations retain their defaults. The database schema remains at v8.
+- Archive prior service overrides and follow the managed spoke migration steps before
+  enabling the non-root unit. Preserve the pin, policy state and time floor across updates.
+
 ## [0.3.0] - 2026-12-27
 
 ### Added

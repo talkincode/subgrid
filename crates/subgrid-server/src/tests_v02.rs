@@ -602,3 +602,41 @@ fn sim_subnetrad_check_and_datagram_status_smoke() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn managed_host_receipts_fail_closed_and_recover() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("subgrid-host-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("health.json");
+    let render = |now| {
+        let mut out = String::new();
+        crate::http_v02::managed_host_metrics(&mut out, &path, now);
+        out
+    };
+    assert!(render(100).contains("subgrid_host_receipt_fresh 0"));
+    std::fs::write(&path, "incomplete").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(render(100).contains("subgrid_host_service_ok 0"));
+    std::fs::write(
+        &path,
+        r#"{"checked_at":100,"service_ok":true,"clock_ok":false}"#,
+    )
+    .unwrap();
+    assert!(render(110).contains("subgrid_host_clock_ok 0"));
+    assert!(render(110).contains("subgrid_host_service_ok 1"));
+    for now in [99, 191, i64::MIN] {
+        assert!(render(now).contains("subgrid_host_receipt_fresh 0"));
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(render(110).contains("subgrid_host_service_ok 0"));
+    std::fs::write(
+        &path,
+        r#"{"checked_at":111,"service_ok":true,"clock_ok":true}"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(render(111).contains("subgrid_host_clock_ok 1"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

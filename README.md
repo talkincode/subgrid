@@ -51,6 +51,8 @@ The [example configuration](subgrid.example.toml) polls the Hub every 30 seconds
 
 Admins can publish signed management allowlists, rotate a link key or retire a node in **Nodes & LANs**. Install the signed policy on each Linux spoke and configure the Hub startup hooks before relying on enforcement. Spokes need a fresh one-time bundle after rotation. Keep backup directories at 0700 and backup files at 0600. See [managed security](docs/managed-security.md) and [local acceptance](docs/managed-security-acceptance.md).
 
+The optional [Linux host profile](docs/host-assurance.md) runs the daemon under a dedicated account, checks synchronization and permissions, and exports Hub health to Prometheus. Verify signed archives before deployment. See the [128-spoke recovery exercise](docs/host-assurance-acceptance.md) for measurements and limits.
+
 ## Deployment
 
 Build the four binaries in `target/release/` and check them locally. The server embeds the English and Simplified Chinese console, including its HTML, CSS and JavaScript. No Node.js toolchain is required.

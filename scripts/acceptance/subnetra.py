@@ -63,7 +63,7 @@ def ping(ns, src, dst, allowed=True):
     assert result.returncode == (0 if allowed else 1), (ns, src, dst, allowed)
 
 
-def exercise(d):
+def bootstrap(d, reserve=True, helper=HELPER):
     (d/"hub.drops").write_text("[]")
     admin_pw = secrets.token_hex(20)
     for key in ["master", "signing"]:
@@ -81,7 +81,7 @@ hygiene_sweep_interval_secs = 0
 [ipam]
 supernet = "10.70.0.0/16"
 default_hub_subnet = "10.70.0.0/24"
-reserve_probe_slot = true
+reserve_probe_slot = {str(reserve).lower()}
 [default_hub]
 id = "hub-default"
 display_name = "Acceptance"
@@ -90,7 +90,7 @@ listen_port = 18020
 uds_socket = "{d}/hub.sock"
 config_path = "{d}/hub.json"
 subnetrad_bin = "{BIN}"
-supervisor = "{HELPER}"
+supervisor = "{helper}"
 """)
     cmd = [SERVER, "--config", cfg]
     run(*cmd, "--self-check")
@@ -106,6 +106,11 @@ supervisor = "{HELPER}"
             time.sleep(0.05)
     else:
         raise RuntimeError("server unavailable")
+    return admin_pw
+
+
+def exercise(d):
+    admin_pw = bootstrap(d)
     viewer_pw = secrets.token_hex(20)
     review = api("POST", "/api/v1/operators/review", {
         "kind": "create", "username": "viewer", "display_name": "Viewer",
@@ -233,18 +238,23 @@ supervisor = "{HELPER}"
     security(d,ids,spokes,paths,start_spoke,api,ping,net,run,apply)
 
 
-if not __debug__ or [link["ifname"] for link in json.loads(sp.check_output(["ip", "-j", "link"]))] != ["lo"]:
-    raise SystemExit("Run with assertions enabled in an isolated loopback-only container")
-with tempfile.TemporaryDirectory(prefix="sg-real-") as root:
-    d = Path(root)
-    try:
-        exercise(d)
-    finally:
-        for p in reversed(children):
-            p.terminate()
-            p.wait(timeout=5)
-        if (d/"hub.pid").exists():
-            sp.run([HELPER, "stop"], env=dict(os.environ, SUBNETRA_CONFIG=str(d/"hub.json"),
-                                              SUBNETRA_SOCK=str(d/"hub.sock")), check=True)
-        for ns in spaces:
-            run("ip", "netns", "del", ns)
+def isolated(test):
+    if not __debug__ or [link["ifname"] for link in json.loads(sp.check_output(["ip", "-j", "link"]))] != ["lo"]:
+        raise SystemExit("Run with assertions enabled in an isolated loopback-only container")
+    with tempfile.TemporaryDirectory(prefix="sg-real-") as root:
+        d = Path(root)
+        try:
+            test(d)
+        finally:
+            for p in reversed(children):
+                p.terminate()
+                p.wait(timeout=5)
+            if (d/"hub.pid").exists():
+                sp.run([HELPER, "stop"], env=dict(os.environ, SUBNETRA_CONFIG=str(d/"hub.json"),
+                                                  SUBNETRA_SOCK=str(d/"hub.sock")), check=True)
+            for ns in spaces:
+                run("ip", "netns", "del", ns)
+
+
+if __name__ == "__main__":
+    isolated(exercise)
