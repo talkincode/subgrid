@@ -5,6 +5,7 @@ use crate::config::AppConfig;
 use crate::diagnostics::DiagnosticsCounts;
 use crate::http_m4::NodeDiagnosticSummary;
 use crate::reload::CompiledHubConfig;
+use subgrid_core::NodeType;
 use subgrid_store::auth::{AuditEvent, OperatorRecord, PasskeyRecord};
 use subgrid_store::diagnostics::ProbeRunRecord;
 use subgrid_store::nodes::{
@@ -12,6 +13,15 @@ use subgrid_store::nodes::{
 };
 use subgrid_store::onboarding::{DeviceFlowRequestRecord, EnrollmentTokenRecord};
 use subgrid_store::{DashboardSummary, OperatorCapability, OperatorLevel};
+
+fn node_type_options() -> String {
+    NodeType::ALL
+        .map(|kind| {
+            let value = kind.as_str();
+            format!(r#"<option value="{value}">{value}</option>"#)
+        })
+        .join("")
+}
 
 pub const CSS: &str = include_str!("../assets/console/console.css");
 pub const JS: &str = include_str!("../assets/console/console.js");
@@ -1109,9 +1119,7 @@ pub fn render_nodes(
               <label>{l_name}<input name="name" placeholder="node-name (e.g. bj-office-gw)" required></label>
               <label>{l_display}<input name="display_name" placeholder="Display Name" required></label>
               <label>{l_type}<select name="node_type">
-                <option value="general_host">general_host</option>
-                <option value="network_device">network_device</option>
-                <option value="edge_node">edge_node</option>
+                {type_options}
               </select></label>
               <label>{l_exports}<input name="exports" placeholder="192.168.10.0/24, 192.168.11.0/24"></label>
             </div>
@@ -1123,6 +1131,7 @@ pub fn render_nodes(
             subnet = escape_html(&cfg.ipam.default_hub_subnet),
             l_name = tt("Node name", "节点名称"),
             l_display = tt("Display name", "显示名"),
+            type_options = node_type_options(),
             l_type = tt("Node type", "节点类型"),
             l_exports = tt(
                 "Exported RFC 1918 CIDRs (comma-separated, optional)",
@@ -1598,9 +1607,7 @@ pub fn render_onboarding(
               <form class="sg-form" data-create-enrtok-form>
                 <div class="sg-form-grid sg-form-grid-5">
                 <label>{l_type}<select name="node_type" class="sg-input">
-                    <option value="general_host">general_host</option>
-                    <option value="network_device">network_device</option>
-                    <option value="edge_node">edge_node</option>
+                    {type_options}
                 </select></label>
                 <label>{l_uses}<input name="max_uses" type="number" min="1" max="10000" value="1" class="sg-input" placeholder="max_uses" required></label>
                 <label>{l_ttl}<input name="ttl_secs" type="number" min="60" max="2592000" value="86400" class="sg-input" placeholder="TTL (s)" required></label>
@@ -1615,6 +1622,7 @@ pub fn render_onboarding(
               <p class="sg-status" data-enrtok-status aria-live="polite"></p>
               </div>
             </details>"#,
+            type_options = node_type_options(),
             l_type = tt("Node type", "节点类型"),
             l_uses = tt("Max uses", "最大使用次数"),
             l_ttl = tt("TTL (seconds)", "有效期（秒）"),

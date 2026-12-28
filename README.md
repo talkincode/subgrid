@@ -28,6 +28,7 @@ Press **Ctrl+C** to stop. The script keeps its database, keys and configuration 
 | Device or workflow | How to connect |
 | --- | --- |
 | Interactive host | Run `subgrid-ctl enroll --server URL --name NAME` on the host. Approve its short code in **Onboarding** to deliver the signed configuration. |
+| Application | Select `application` in **Provision Node** for offline setup, or run `subgrid-ctl enroll --server URL --name NAME --node-type application`. For unattended enrollment, scope the token to `application`. The default MTU is 1436. Applications cannot export LAN subnets. |
 | Unattended deployment | Issue a pre-authorization token with a node type, expiry and use limit. Pass it to `subgrid-ctl enroll` with `--token`. |
 | Router or offline installation | Download a single-use Subnetra JSON file, RouterOS `.rsc`, OpenWrt script or Linux systemd script. |
 | Android phone | Use [SubLink](SubLink/README.md) to import an encrypted QR code or file and optionally enable mobile diagnostics. |

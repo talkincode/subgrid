@@ -28,6 +28,7 @@ Subgrid 的 Rust 服务端管理配置、采集状态，Subnetra 的 Zig 守护�
 | 使用场景 | 接入方式 |
 | --- | --- |
 | 可交互的主机 | 在主机上运行 `subgrid-ctl enroll --server URL --name NAME`，在控制台的**接入管理**中批准短码，客户端即可收到签名配置。 |
+| 应用程序 | 离线安装时在**新增节点**中选择 `application`，也可以通过命令行接入，运行 `subgrid-ctl enroll --server URL --name NAME --node-type application`。无人值守接入时，令牌的节点类型也要选择 `application`。默认 MTU 为 1436，应用节点不能导出局域网网段。 |
 | 无人值守部署 | 签发预授权令牌，限定节点类型、有效期和使用次数。运行 `subgrid-ctl enroll` 时通过 `--token` 传入。 |
 | 路由器或离线安装 | 通过一次性下载链接获取 Subnetra JSON 配置、RouterOS `.rsc`、OpenWrt 脚本或 Linux systemd 脚本。 |
 | Android 手机 | 使用 [SubLink](SubLink/README.md) 导入加密二维码或文件，还可按需开启移动端诊断。 |

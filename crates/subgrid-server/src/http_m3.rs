@@ -24,6 +24,17 @@ use subgrid_store::{OperatorCapability, Store, StoreError};
 
 const SYNC_ENVELOPE_TTL_SECS: i64 = 3600;
 
+fn parse_node_type(raw: &str) -> Result<NodeType, ApiError> {
+    NodeType::parse(raw).ok_or_else(|| {
+        let choices = NodeType::ALL.map(NodeType::as_str).join(", ");
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_node_type",
+            format!("node_type must be one of: {choices}"),
+        )
+    })
+}
+
 fn no_store_json(status: StatusCode, body: serde_json::Value) -> Response {
     let mut resp = (status, Json(body)).into_response();
     resp.headers_mut().insert(
@@ -173,16 +184,12 @@ pub(crate) async fn api_device_flow_start(
     headers: HeaderMap,
     Json(req): Json<DeviceFlowStartReq>,
 ) -> Result<Response, ApiError> {
-    let node_type = match req.node_type.as_deref() {
-        Some(raw) => NodeType::parse(raw).ok_or_else(|| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_node_type",
-                "node_type must be general_host, network_device, or edge_node",
-            )
-        })?,
-        None => NodeType::GeneralHost,
-    };
+    let node_type = req
+        .node_type
+        .as_deref()
+        .map(parse_node_type)
+        .transpose()?
+        .unwrap_or(NodeType::GeneralHost);
     let hub_id = req
         .hub_id
         .unwrap_or_else(|| state.cfg.default_hub.id.clone());
@@ -480,13 +487,7 @@ pub(crate) async fn api_enrollment_tokens_create(
         "enrollment_token.create",
     )?;
 
-    let node_type = NodeType::parse(&req.node_type).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_node_type",
-            "node_type must be general_host, network_device, or edge_node",
-        )
-    })?;
+    let node_type = parse_node_type(&req.node_type)?;
     let hub_id = req
         .hub_id
         .unwrap_or_else(|| state.cfg.default_hub.id.clone());
@@ -596,16 +597,7 @@ pub(crate) async fn api_preauth_enroll(
             "Authorization: Bearer <token> is required",
         ));
     };
-    let node_type = match req.node_type.as_deref() {
-        Some(raw) => Some(NodeType::parse(raw).ok_or_else(|| {
-            ApiError::new(
-                StatusCode::BAD_REQUEST,
-                "invalid_node_type",
-                "node_type must be general_host, network_device, or edge_node",
-            )
-        })?),
-        None => None,
-    };
+    let node_type = req.node_type.as_deref().map(parse_node_type).transpose()?;
 
     let now = state.now();
     let mut store = state.store.lock().expect("store lock");

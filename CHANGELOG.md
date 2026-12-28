@@ -2,6 +2,13 @@
 
 All notable changes to Subgrid are documented in this file.
 
+## Unreleased
+
+- Add `application` nodes to provisioning, Device Flow and scoped enrollment.
+  They default to MTU 1436 and cannot export LAN subnets.
+- [SQLite schema v9](docs/operations.md#7-upgrade--rollback-checklist) migrates
+  nodes and enrollment tokens together. No Subnetra upgrade is required.
+
 ## [0.5.0] - 2026-12-27
 
 ### Added

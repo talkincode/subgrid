@@ -37,7 +37,7 @@ Usage:
         --server URL           Control-plane base URL (http:// or https://)
         --name NAME            Requested node name (lowercase [a-z][a-z0-9_-]*)
         --display-name NAME    Optional display name
-        --node-type TYPE       general_host | network_device | edge_node (default: general_host)
+        --node-type TYPE       general_host | network_device | edge_node | application (default: general_host)
         --lan-group ID         Optional LAN group ID
         --export CIDR          Exported RFC 1918 LAN subnet (repeatable)
         --underlay CIDR        Local host underlay subnet for conflict check (repeatable)
@@ -888,12 +888,9 @@ fn run_doctor(args: &[String]) -> i32 {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     println!("  platform     : {os}/{arch}");
-    println!(
-        "  default mtu  : general_host={} network_device={} edge_node={}",
-        subgrid_core::NodeType::GeneralHost.default_mtu(),
-        subgrid_core::NodeType::NetworkDevice.default_mtu(),
-        subgrid_core::NodeType::EdgeNode.default_mtu(),
-    );
+    let mtus =
+        subgrid_core::NodeType::ALL.map(|kind| format!("{}={}", kind.as_str(), kind.default_mtu()));
+    println!("  default mtu  : {}", mtus.join(" "));
     0
 }
 

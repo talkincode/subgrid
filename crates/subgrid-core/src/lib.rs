@@ -182,38 +182,41 @@ pub fn validate_psk(psk: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Three-tier spoke taxonomy managed by Subgrid.
+/// Spoke taxonomy managed by Subgrid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NodeType {
     GeneralHost,
     NetworkDevice,
     EdgeNode,
+    Application,
 }
 
 impl NodeType {
+    pub const ALL: [Self; 4] = [
+        Self::GeneralHost,
+        Self::NetworkDevice,
+        Self::EdgeNode,
+        Self::Application,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::GeneralHost => "general_host",
             Self::NetworkDevice => "network_device",
             Self::EdgeNode => "edge_node",
+            Self::Application => "application",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "general_host" => Some(Self::GeneralHost),
-            "network_device" => Some(Self::NetworkDevice),
-            "edge_node" => Some(Self::EdgeNode),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|kind| kind.as_str() == value)
     }
 
     /// Recommended default TUN MTU per device class.
     pub const fn default_mtu(self) -> u16 {
         match self {
-            Self::GeneralHost => 1436,
-            Self::NetworkDevice => 1436,
+            Self::GeneralHost | Self::NetworkDevice | Self::Application => 1436,
             Self::EdgeNode => 1380,
         }
     }
@@ -779,6 +782,12 @@ mod tests {
         assert_eq!(NodeType::EdgeNode.default_mtu(), 1380);
         assert!(NodeType::NetworkDevice.critical_on_offline());
         assert!(!NodeType::GeneralHost.allows_exports());
+        assert!(!NodeType::Application.allows_exports());
+        assert!(!NodeType::Application.critical_on_offline());
+        for kind in NodeType::ALL {
+            assert_eq!(NodeType::parse(kind.as_str()), Some(kind));
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+        }
     }
 
     #[test]

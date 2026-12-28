@@ -223,6 +223,8 @@ sudo systemctl start subgrid-server.service
 
 ## 7. Upgrade & Rollback Checklist
 
+Schema v9 adds `application` to the allowed node and enrollment token types. The first open migrates both tables in a single transaction. Stop older writers before migration and keep the matching v8 tools for restoring a v8 backup. Create a fresh verified v9 backup after the upgrade.
+
 1. **Pre-upgrade backup:** Create and verify an online SQLite backup via `/console/cluster`.
 2. **Preflight new binary:** Run `new-subgrid-server --config /etc/subgrid/subgrid.toml --self-check` before swapping binaries.
 3. **Rolling swap:** Stop `subgrid-server`, atomically replace `/usr/local/bin/subgrid-*` binaries (keeping `.prev` copies), and start `subgrid-server`.

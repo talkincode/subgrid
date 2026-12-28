@@ -29,7 +29,8 @@ pub const M5_CLUSTER_BACKUP_SCHEMA: &str = include_str!("../migrations/006_m5_cl
 pub const V02_WAVE2_SCHEMA: &str =
     include_str!("../migrations/007_v02_wave2_operators_bundles.sql");
 pub const V02_WAVE3_SCHEMA: &str = include_str!("../migrations/008_v02_wave3_key_metadata.sql");
-pub const LATEST_SCHEMA_VERSION: i64 = 8;
+pub const APPLICATION_NODES_SCHEMA: &str = include_str!("../migrations/009_application_nodes.sql");
+pub const LATEST_SCHEMA_VERSION: i64 = 9;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -230,7 +231,7 @@ impl Store {
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> SqlResult<Self> {
+    fn init(mut conn: Connection) -> SqlResult<Self> {
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         let mut version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version == 0 {
@@ -263,6 +264,22 @@ impl Store {
         }
         if version == 7 {
             conn.execute_batch(V02_WAVE3_SCHEMA)?;
+            version = 8;
+        }
+        if version == 8 {
+            // Foreign-key enforcement is connection-local and cannot change inside a
+            // transaction. On error the transaction rolls back and init drops conn.
+            conn.pragma_update(None, "foreign_keys", false)?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch(APPLICATION_NODES_SCHEMA)?;
+            if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+                return Err(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+                    Some("foreign key violation during application node migration".into()),
+                ));
+            }
+            tx.commit()?;
+            conn.pragma_update(None, "foreign_keys", true)?;
         }
         Ok(Self { conn })
     }
@@ -350,6 +367,76 @@ impl Store {
 mod tests {
     use super::*;
     use crate::auth::{ChallengePurpose, NewOperator};
+
+    #[test]
+    fn application_migration_rolls_back_then_preserves_v8_data() {
+        let path = std::env::temp_dir().join(format!("subgrid-{}.db", rand::random::<u64>()));
+        let conn = Connection::open(&path).unwrap();
+        for schema in [
+            INITIAL_SCHEMA,
+            M1_AUTH_SCHEMA,
+            M2_NODES_RELOAD_BUNDLES_SCHEMA,
+            M3_ONBOARDING_SYNC_SCHEMA,
+            M4_DIAGNOSTICS_SCHEMA,
+            M5_CLUSTER_BACKUP_SCHEMA,
+            V02_WAVE2_SCHEMA,
+            V02_WAVE3_SCHEMA,
+        ] {
+            conn.execute_batch(schema).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO hubs (id, display_name, endpoint, listen_port, management_subnet, created_at)
+                 VALUES ('h', 'Hub', '127.0.0.1:18020', 18020, '10.70.0.0/24', 1);
+             INSERT INTO nodes (id, hub_id, peer_id, name, display_name, node_type, overlay_ip, psk_ciphertext, created_at)
+                 VALUES ('n', 'h', 3, 'gateway', 'Gateway', 'network_device', '10.70.0.3/32', zeroblob(48), 1);
+             INSERT INTO node_exports VALUES ('n', '192.168.1.0/24', 1);
+             INSERT INTO enrollment_tokens (id, token_hash, hub_id, node_type, max_uses, used_count,
+                                            expires_at, created_by, created_at, description)
+                 VALUES ('t', zeroblob(32), 'h', 'edge_node', 3, 1, 100, 'test', 1, 'fleet');
+             PRAGMA foreign_keys = OFF;
+             INSERT INTO node_exports VALUES ('missing', '192.168.2.0/24', 1);",
+        ).unwrap();
+        drop(conn);
+
+        // The final FK check must abort the entire rebuild, including user_version.
+        assert!(Store::open(&path).is_err());
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 8);
+        assert!(
+            conn.execute("UPDATE nodes SET node_type='application'", [])
+                .is_err()
+        );
+        conn.execute("DELETE FROM node_exports WHERE node_id='missing'", [])
+            .unwrap();
+        drop(conn);
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
+        let node = store.get_node_with_secret("n").unwrap();
+        assert_eq!(node.node.exports, ["192.168.1.0/24"]);
+        assert_eq!(node.psk_ciphertext, vec![0; 48]);
+        let conn = store.connection();
+        assert!(
+            conn.prepare(
+                "SELECT 1 FROM enrollment_tokens INDEXED BY enrollment_tokens_hub
+            WHERE id='t' AND token_hash=zeroblob(32) AND node_type='edge_node'
+            AND description='fleet' AND used_count=1 AND max_uses=3"
+            )
+            .unwrap()
+            .exists([])
+            .unwrap()
+        );
+        assert!(conn.execute("DELETE FROM hubs WHERE id='h'", []).is_err());
+        assert!(
+            conn.execute("UPDATE enrollment_tokens SET node_type='bogus'", [])
+                .is_err()
+        );
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn initializes_strict_schema_and_enforces_rbac_constraints() {

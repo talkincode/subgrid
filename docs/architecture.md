@@ -43,8 +43,11 @@ Every node has an immutable `node_uuid` and editable `name`, `display_name`, and
 | Type | Role | Default MTU | Typical onboarding | Alert profile |
 | --- | --- | --- | --- | --- |
 | `general_host` | `spoke` | `1436` | Device Flow / Pre-Auth | Tolerates frequent endpoint roaming |
+| `application` | `spoke` | `1436` | Application endpoint, Device Flow / Pre-Auth | Standard |
 | `network_device` | `routed_spoke` | `1436` (1428 PPPoE) | Offline bundle (`.rsc` / JSON) | High-priority alert on offline |
 | `edge_node` | `spoke` | `1380` | Pre-Auth token / offline | Tracks CGNAT remaps and drops |
+
+Application nodes follow the same routing and alert rules as general hosts. They can receive routes through LAN groups and cannot export subnets.
 
 Renaming a node or changing its type never alters its assigned IP or link PSK.
 

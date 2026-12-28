@@ -453,6 +453,106 @@ async fn m3_device_flow_e2e_approve_deny_expiry_replay_underlay_and_rbac() {
 }
 
 #[tokio::test]
+async fn application_node_provisioning_and_scoped_enrollment() {
+    let h = setup_m3_harness();
+    let (op, csrf) = login_as(&h.app, "onboarder", "synthetic-onboard-pass-1").await;
+    let (viewer, viewer_csrf) = login_as(&h.app, "viewer", "synthetic-viewer-pass-1").await;
+    for page in [
+        "/console/nodes?lang=zh-CN",
+        "/console/onboarding?lang=en&tab=tokens",
+    ] {
+        let (status, _, html) =
+            send_req(&h.app, Method::GET, page, Some(&op), None, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(r#"<option value="application">application</option>"#));
+    }
+
+    let node = json!({"name":"reports", "display_name":"Reports", "node_type":"application"});
+    let (status, _, _) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(&viewer),
+        Some(&viewer_csrf),
+        None,
+        Some(node.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, body) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(&op),
+        Some(&csrf),
+        None,
+        Some(node),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(created["node"]["node_type"], "application");
+    assert_eq!(created["node"]["mtu"], 1436);
+
+    let (status, _, body) = send_req(
+        &h.app,
+        Method::POST,
+        "/api/v1/enrollment-tokens",
+        Some(&op),
+        Some(&csrf),
+        None,
+        Some(json!({"node_type":"application","max_uses":1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let issued: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(issued["record"]["node_type"], "application");
+    let token = issued["token"].as_str().unwrap();
+
+    // Neither a scope mismatch nor a forbidden export consumes the single use.
+    for (request, expected) in [
+        (
+            json!({"name":"worker","node_type":"general_host"}),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            json!({"name":"worker","exported_subnets":["192.168.71.0/24"]}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"name":"worker","node_type":"application"}),
+            StatusCode::CREATED,
+        ),
+    ] {
+        let (status, _, body) = send_req(
+            &h.app,
+            Method::POST,
+            "/api/v1/enroll",
+            None,
+            None,
+            Some(token),
+            Some(request),
+        )
+        .await;
+        assert_eq!(status, expected);
+        if status == StatusCode::CREATED {
+            let enrolled: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(enrolled["node"]["node_type"], "application");
+            let env: SignedSyncEnvelope =
+                serde_json::from_value(enrolled["signed_config"].clone()).unwrap();
+            h.state
+                .signing_key
+                .verifying_key()
+                .verify_sync_envelope(&env, Some(h.clock.load(Ordering::SeqCst)))
+                .unwrap();
+            assert_eq!(env.config.role, "spoke");
+            assert_eq!(env.config.local_tun_mtu, 1436);
+            assert!(env.config.local_routes.is_none());
+        }
+    }
+}
+
+#[tokio::test]
 async fn m3_preauth_token_and_signed_sync_e2e_with_roles_and_disabled_node() {
     let h = setup_m3_harness();
     let (onb_cookie, onb_csrf) = login_as(&h.app, "onboarder", "synthetic-onboard-pass-1").await;
