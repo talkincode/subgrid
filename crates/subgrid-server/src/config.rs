@@ -21,6 +21,7 @@ pub struct AppConfig {
 pub struct ServerConfig {
     pub console_bind: SocketAddr,
     pub database: String,
+    pub enrollment_socket: Option<String>,
     #[serde(default = "default_locale")]
     pub default_locale: String,
     #[serde(default = "default_theme")]
@@ -229,6 +230,7 @@ impl AppConfig {
             server: ServerConfig {
                 console_bind: SocketAddr::from(([127, 0, 0, 1], 8443)),
                 database: "data/subgrid.db".to_owned(),
+                enrollment_socket: None,
                 default_locale: "en".to_owned(),
                 default_theme: "system".to_owned(),
                 tls_cert: None,

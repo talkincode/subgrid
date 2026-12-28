@@ -5,6 +5,7 @@ mod alerts;
 mod config;
 mod console;
 mod diagnostics;
+mod enrollment;
 mod guard;
 mod http;
 mod http_m2;

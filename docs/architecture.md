@@ -61,3 +61,7 @@ Renaming a node or changing its type never alters its assigned IP or link PSK.
 ## UI architecture
 
 The console uses zero frontend frameworks: server-rendered HTML, static CSS using native `light-dark()`, and minimal vanilla JS embedded in the binary via `include_str!` / `include_bytes!`. The layout, dual-theme system, bilingual labels (`en` / `zh-CN`), and Passkey patterns are modeled directly after [Radix](https://github.com/talkincode/radix).
+
+## Service-bound enrollment
+
+The optional [local provider interface](service-enrollment.md) separates operator review and QR presentation from device-specific enrollment and service enforcement. A device identity can retain its link while its authorized service changes. The provider must enforce one target per grant, validate the reviewed inventory revision and report applied policy independently of client activity. This integration leaves the Zig data plane unchanged.

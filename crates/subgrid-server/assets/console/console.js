@@ -928,4 +928,125 @@
       // Keep the server-rendered href.
     }
   });
+  const enrollment = document.querySelector("[data-enrollment]");
+  if (enrollment) {
+    const form = enrollment.querySelector("form");
+    const target = form.elements.target;
+    const body = enrollment.querySelector("tbody");
+    const notice = enrollment.querySelector("[role=status]");
+    const code = enrollment.querySelector("[data-code]");
+    const endpoint = "/api/v1/service-enrollment";
+    let snapshot, busy = false, loading = false, ticket, expires;
+    const labels = {
+      issued: pkMsg("Awaiting scan", "等待扫码"), locked: pkMsg("Awaiting approval", "等待批准"),
+      opening: pkMsg("Provisioning", "开通中"), waiting: pkMsg("Delivering", "下发中"),
+      switching: pkMsg("Switching", "切换中"), revoking: pkMsg("Revoking", "吊销中"),
+      active: pkMsg("Policy pending or disabled", "策略待确认或已禁用")
+    };
+
+    async function call(path, payload) {
+      const res = await fetch(path, payload ? {
+        method: "POST", headers: {"Content-Type":"application/json","X-CSRF-Token":csrfToken()},
+        body: JSON.stringify(payload), cache: "no-store"
+      } : {cache: "no-store"});
+      if (!res.ok) throw new Error(pkMsg("Request failed. Check access and refresh before retrying.", "请求未完成，请检查权限并刷新状态。"));
+      return res.json();
+    }
+    function options(select, skip) {
+      const previous = select.value;
+      select.replaceChildren(new Option(pkMsg("Select service", "选择服务节点"), ""));
+      for (const service of snapshot.services) {
+        if (service.id === skip) continue;
+        const opt = new Option(service.label + (service.ready ? "" : pkMsg(" · unavailable", " · 不可用")), service.id);
+        opt.disabled = !service.ready;
+        select.add(opt);
+        if (previous === service.id && service.ready) opt.selected = true;
+      }
+    }
+    function button(cell, title, action, danger) {
+      const b = document.createElement("button");
+      b.className = danger ? "sg-btn sg-btn-danger" : "sg-btn";
+      b.type = "button";
+      b.textContent = title;
+      b.onclick = action;
+      cell.append(b);
+    }
+    function clearCode() {
+      ticket = null;
+      code.replaceChildren();
+      form.querySelector("button").disabled = !snapshot;
+    }
+    function render(data) {
+      if (ticket && !data.devices.some(d => d.label === ticket && d.state === "issued")) clearCode();
+      if (snapshot && snapshot.revision === data.revision) return;
+      snapshot = data;
+      options(target);
+      form.querySelector("button").disabled = !!ticket;
+      body.replaceChildren();
+      for (const d of data.devices) {
+        const row = body.insertRow();
+        row.insertCell().textContent = d.label;
+        row.insertCell().textContent = data.services.find(s => s.id === d.target)?.label || "—";
+        row.insertCell().textContent = d.ready ? pkMsg("Authorized", "已授权") : labels[d.state] || d.state;
+        const cell = row.insertCell();
+        if (d.state === "active" && data.services.some(s => s.ready && s.id !== d.target)) {
+          const select = document.createElement("select");
+          select.setAttribute("aria-label", pkMsg("New service", "新服务节点"));
+          options(select, d.target);
+          cell.append(select);
+          button(cell, pkMsg("Switch", "切换"), () => {
+            if (select.value) mutate("switch", d.label, d.id, select.value);
+            else select.focus();
+          });
+        }
+        if (d.state !== "revoking") button(cell, pkMsg("Revoke", "吊销"), () => mutate("revoke", d.label, d.id, d.target), true);
+      }
+    }
+    async function refresh() {
+      if (loading || busy) return;
+      loading = true;
+      try {
+        const data = await call(endpoint);
+        if (!busy) render(data);
+      } catch (e) { notice.textContent = e.message; }
+      finally { loading = false; }
+    }
+    async function mutate(action, label, id, node) {
+      if (busy || !snapshot) return;
+      busy = true;
+      notice.textContent = "";
+      try {
+        const staged = await call(endpoint + "/review", {action, label, id, target:node, revision:snapshot.revision});
+        if (staged.requires_passkey_step_up && !staged.step_up_active)
+          throw new Error(pkMsg("Verify your passkey first.", "请先完成通行密钥验证。"));
+        if (!window.confirm(staged.summary)) return;
+        const result = await call("/api/v1/reviews/confirm", {review_token:staged.review_token});
+        if (result.svg) {
+          ticket = label;
+          expires = result.expires;
+          // The server generates this SVG locally from the opaque ticket.
+          const image = new DOMParser().parseFromString(result.svg, "image/svg+xml").documentElement;
+          code.replaceChildren(image, document.createElement("p"));
+          form.querySelector("button").disabled = true;
+          countdown();
+        } else notice.textContent = pkMsg("Request accepted. Check device status.", "请求已受理，请查看设备状态。");
+      } catch (e) { notice.textContent = e.message; }
+      finally { busy = false; refresh(); }
+    }
+    function countdown() {
+      if (!ticket) return;
+      const left = expires - Math.floor(Date.now()/1000);
+      if (left <= 0) { clearCode(); notice.textContent = pkMsg("Expired", "二维码已过期"); }
+      else code.lastChild.textContent = ticket + " · " + pkMsg("Scan within ", "扫码剩余 ") + left + " s";
+    }
+    form.addEventListener("submit", e => {
+      e.preventDefault();
+      if (!ticket) mutate("issue", form.elements.label.value, "", target.value);
+    });
+    window.addEventListener("pagehide", clearCode);
+    setInterval(countdown, 1000);
+    setInterval(refresh, 3000);
+    refresh();
+  }
+
 })();

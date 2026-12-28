@@ -1036,3 +1036,10 @@ details > summary { cursor: pointer; }
   font-weight: 560;
 }
 .sg-probe-form input[name="port"] { width: 11.5rem; }
+
+[data-enrollment] [data-code] { text-align: center; }
+[data-enrollment] [data-code] svg { max-width: 100%; height: auto; }
+[data-enrollment] td :is(button, select) { margin: 3px; }
+@media (min-width: 760px) {
+  [data-enrollment] .sg-form { grid-template-columns: 1fr 1fr auto; align-items: end; }
+}

@@ -156,7 +156,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/console/nodes", get(http_m2::console_nodes))
         .route("/console/hub", get(http_m2::console_hub))
         .route("/console/onboarding", get(http_m3::console_onboarding))
-        .route("/console/sublink", get(crate::http_sublink::console_sublink))
+        .route("/api/v1/service-enrollment", get(crate::enrollment::list))
+        .route(
+            "/api/v1/service-enrollment/review",
+            post(crate::enrollment::review),
+        )
+        .route(
+            "/console/sublink",
+            get(crate::http_sublink::console_sublink),
+        )
         .route(
             "/console/sublink/qr",
             post(crate::http_sublink::console_sublink_generate_qr),
@@ -697,7 +705,10 @@ pub(crate) fn require_step_up_if_enrolled(
     target_id: &str,
     now: i64,
 ) -> Result<(), ApiError> {
-    let needs_step_up = store.count_passkeys(&session.operator.id).unwrap_or(0) > 0
+    let needs_step_up = store
+        .count_passkeys(&session.operator.id)
+        .map_err(ApiError::from_store)?
+        > 0
         || session.operator.passkey_required;
     if needs_step_up && !session.has_fresh_step_up(now) {
         let _ = store.record_audit(
@@ -1841,6 +1852,9 @@ async fn api_reviews_confirm(
             .map_err(ApiError::from_store)?
     };
 
+    if review.target_type == "service_enrollment" {
+        return crate::enrollment::execute(&state, &session, &review, now).await;
+    }
     if review.target_type == "operator_admin" {
         return crate::http_operators::execute_operator_admin_review(
             &state, &session, &review, now,

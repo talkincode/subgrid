@@ -725,6 +725,7 @@ pub(crate) async fn console_onboarding(
         &lan_groups,
         &state.signing_key.key_id(),
         &state.signing_key.public_key_hex(),
+        state.cfg.server.enrollment_socket.is_some(),
         state.version,
         query.tab.as_deref(),
     ))

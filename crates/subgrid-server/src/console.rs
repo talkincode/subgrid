@@ -1499,6 +1499,7 @@ pub fn render_onboarding(
     lan_groups: &[LanGroupRecord],
     signing_key_id: &str,
     signing_public_key: &str,
+    enrollment: bool,
     version: &str,
     tab: Option<&str>,
 ) -> String {
@@ -1715,7 +1716,12 @@ pub fn render_onboarding(
     let l_pub = tt("Public key (Ed25519)", "公钥（Ed25519）");
     let key_id = escape_html(signing_key_id);
     let pub_key = escape_html(signing_public_key);
-    let tab = resolve_tab(tab, &["device-flow", "tokens"]);
+    let show_qr = enrollment && can_onboard;
+    let tab = if show_qr && tab == Some("qr") {
+        "qr"
+    } else {
+        resolve_tab(tab, &["device-flow", "tokens"])
+    };
     let tabs = render_tabs(
         "/console/onboarding",
         locale,
@@ -1731,10 +1737,38 @@ pub fn render_onboarding(
                 label: tt("Pre-Auth Tokens", "预授权令牌"),
                 count: Some(active_tokens),
             },
-        ],
+            TabItem {
+                key: "qr",
+                label: tt("Scan to join", "扫码接入"),
+                count: None,
+            },
+        ][..if show_qr { 3 } else { 2 }],
         tt("Onboarding sections", "接入页面分区"),
     );
-    let panel = if tab == "tokens" {
+    let panel = if tab == "qr" {
+        format!(
+            r#"<section class="sg-card" data-enrollment>
+        <h2>{}</h2><p class="sg-muted">{}</p>
+        <form class="sg-form" data-issue>
+        <label>{}<input name="label" required maxlength="32" pattern="[a-z0-9\-]{{1,32}}" placeholder="device-01"></label>
+        <label>{}<select name="target" required></select></label>
+        <button type="submit" class="sg-btn sg-btn-primary" disabled>{}</button></form>
+        <p role="status"></p><div data-code></div>
+        <div class="sg-table-wrap"><table class="sg-table"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody></tbody></table></div></section>"#,
+            tt("Service enrollment", "服务接入"),
+            tt(
+                "The first device to scan receives access. Keep this code private.",
+                "首台扫码设备将获得授权，请勿分享二维码。"
+            ),
+            tt("Device", "设备"),
+            tt("Service node", "服务节点"),
+            tt("Generate QR", "生成二维码"),
+            tt("Device", "设备"),
+            tt("Service node", "服务节点"),
+            h_state,
+            h_actions
+        )
+    } else if tab == "tokens" {
         format!(
             r#"        <section class="sg-kpi-grid sg-kpi-3">
             <article class="sg-kpi"><div class="sg-kpi-label">{k_pending}</div><div class="sg-kpi-value">{pending}</div><div class="sg-kpi-meta">{k_requests}: {req_total}</div></article>

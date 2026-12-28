@@ -970,3 +970,116 @@ async fn m3_subgrid_ctl_binary_e2e_enroll_and_signed_sync() {
     srv_handle.abort();
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn service_enrollment_review_and_handoff() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut h = setup_m3_harness();
+    let path = std::env::temp_dir().join(format!("sg-{:016x}.sock", rand::random::<u64>()));
+    let socket = tokio::net::UnixListener::bind(&path).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    h.state.cfg.server.enrollment_socket = Some(path.to_string_lossy().into_owned());
+    let app = build_router(h.state.clone());
+    let worker = tokio::spawn(async move {
+        let mut devices = vec![];
+        let mut version = 0;
+        while let Ok((conn, _)) = socket.accept().await {
+            let mut conn = BufReader::new(conn);
+            let mut line = String::new();
+            conn.read_line(&mut line).await.unwrap();
+            let r: Value = serde_json::from_str(&line).unwrap();
+            let c = &r["change"];
+            let response = match c["action"].as_str().unwrap() {
+                "list" => json!({"ok":true,"inventory":{"revision":version.to_string(),"services":[
+                    {"id":"a","label":"Alpha","ready":true},{"id":"b","label":"Beta","ready":true}
+                ],"devices":devices}}),
+                _ if c["revision"].as_str().and_then(|s| s.parse::<u32>().ok())
+                    != Some(version) =>
+                {
+                    json!({"ok":false})
+                }
+                "issue" | "switch" => {
+                    version += 1;
+                    devices = vec![
+                        json!({"id":"one","label":"demo","state":"active","target":c["target"],"ready":true}),
+                    ];
+                    json!({"ok":true,"ticket":"synthetic-ticket","expires":1760000300})
+                }
+                "revoke" => {
+                    version += 1;
+                    devices.clear();
+                    json!({"ok":true})
+                }
+                _ => unreachable!(),
+            };
+            conn.write_all(format!("{response}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let (op, csrf) = login_as(&app, "onboarder", "synthetic-onboard-pass-1").await;
+    let (viewer, _) = login_as(&app, "viewer", "synthetic-viewer-pass-1").await;
+    let api = "/api/v1/service-enrollment";
+    let get = async |user: &str, url: &str| {
+        send_req(&app, Method::GET, url, Some(user), None, None, None).await
+    };
+    assert_eq!(get(&viewer, api).await.0, StatusCode::FORBIDDEN);
+    assert!(
+        get(&op, "/console/onboarding?tab=qr&lang=zh-CN")
+            .await
+            .2
+            .contains("生成二维码")
+    );
+    let post = async |url: &str, body: Value| {
+        send_req(
+            &app,
+            Method::POST,
+            url,
+            Some(&op),
+            Some(&csrf),
+            None,
+            Some(body),
+        )
+        .await
+    };
+    let review = format!("{api}/review");
+    let confirm = "/api/v1/reviews/confirm";
+    for (version, (action, id, target)) in [
+        ("issue", "", "a"),
+        ("switch", "one", "b"),
+        ("revoke", "one", "b"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut payload =
+            json!({"action":action,"label":"demo","id":id,"target":target,"revision":"stale"});
+        assert_eq!(post(&review, payload.clone()).await.0, StatusCode::CONFLICT);
+        payload["revision"] = json!(version.to_string());
+        let (status, _, body) = post(&review, payload).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let token =
+            json!({"review_token":serde_json::from_str::<Value>(&body).unwrap()["review_token"]});
+        let (status, headers, response) = post(confirm, token.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert!(
+            headers["cache-control"]
+                .to_str()
+                .unwrap()
+                .contains("no-store")
+        );
+        assert_eq!(response.contains("<svg"), action == "issue");
+        assert!(!response.contains("synthetic-ticket"));
+        assert!(!post(confirm, token).await.0.is_success());
+        let view: Value = serde_json::from_str(&get(&op, api).await.2).unwrap();
+        if action == "revoke" {
+            assert_eq!(view["devices"], json!([]));
+        } else {
+            assert_eq!(view["devices"][0]["target"], target);
+        }
+    }
+    worker.abort();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(get(&op, api).await.0, StatusCode::SERVICE_UNAVAILABLE);
+}
