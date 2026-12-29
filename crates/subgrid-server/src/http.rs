@@ -155,6 +155,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/console/", get(console_overview))
         .route("/console/nodes", get(http_m2::console_nodes))
         .route("/console/hub", get(http_m2::console_hub))
+        .route("/console/applications", get(http_m3::console_applications))
         .route("/console/onboarding", get(http_m3::console_onboarding))
         .route("/api/v1/service-enrollment", get(crate::enrollment::list))
         .route(

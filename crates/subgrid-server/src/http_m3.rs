@@ -725,7 +725,8 @@ pub(crate) async fn console_onboarding(
         &lan_groups,
         &state.signing_key.key_id(),
         &state.signing_key.public_key_hex(),
-        state.cfg.server.enrollment_socket.is_some(),
+        state.cfg.server.enrollment_socket.is_some() || !state.cfg.server.applications.is_empty(),
+        &state.cfg.server.applications,
         state.version,
         query.tab.as_deref(),
     ))
@@ -765,4 +766,32 @@ pub(crate) fn public_key_document(state: &crate::http::AppState) -> serde_json::
         "public_key_b64": b64(active.public_key_bytes()),
         "public_keys": keys,
     })
+}
+
+pub(crate) async fn console_applications(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ConsoleLangQuery>,
+) -> Response {
+    let locale = Locale::parse(query.lang.as_deref(), &state.cfg.server.default_locale);
+    let Ok(session) = require_session(&state, &headers) else {
+        return Redirect::to(&format!("/console/login?lang={}", locale.html_lang()))
+            .into_response();
+    };
+    if let Err(error) = crate::http::require_capability(
+        &state,
+        &session,
+        OperatorCapability::Onboarding,
+        "application.list",
+    ) {
+        return error.into_response();
+    }
+    Html(console::applications(
+        locale,
+        &session.operator,
+        &session.csrf_token,
+        &state.cfg.server,
+        state.version,
+    ))
+    .into_response()
 }

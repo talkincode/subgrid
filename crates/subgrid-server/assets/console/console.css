@@ -1037,9 +1037,15 @@ details > summary { cursor: pointer; }
 }
 .sg-probe-form input[name="port"] { width: 11.5rem; }
 
+[data-enrollment] h3 { margin: 20px 0 6px; }
+[data-enrollment] .sg-form-inline { margin-block: 10px; }
+[data-enrollment] .sg-table-wrap { margin-top: 14px; }
+[data-enrollment] [role=status]:empty { display: none; }
+[data-enrollment] [role=status] { color: var(--sg-link); }
 [data-enrollment] [data-code] { text-align: center; }
 [data-enrollment] [data-code] svg { max-width: 100%; height: auto; }
 [data-enrollment] td :is(button, select) { margin: 3px; }
 @media (min-width: 760px) {
   [data-enrollment] .sg-form { grid-template-columns: 1fr 1fr auto; align-items: end; }
+  [data-enrollment] .sg-form[data-pair] { grid-template-columns: 1fr 1fr auto auto; }
 }

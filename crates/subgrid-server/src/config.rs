@@ -21,6 +21,8 @@ pub struct AppConfig {
 pub struct ServerConfig {
     pub console_bind: SocketAddr,
     pub database: String,
+    #[serde(default)]
+    pub applications: std::collections::BTreeMap<String, String>,
     pub enrollment_socket: Option<String>,
     #[serde(default = "default_locale")]
     pub default_locale: String,
@@ -230,6 +232,7 @@ impl AppConfig {
             server: ServerConfig {
                 console_bind: SocketAddr::from(([127, 0, 0, 1], 8443)),
                 database: "data/subgrid.db".to_owned(),
+                applications: Default::default(),
                 enrollment_socket: None,
                 default_locale: "en".to_owned(),
                 default_theme: "system".to_owned(),
@@ -304,6 +307,19 @@ impl AppConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        let mut paths = std::collections::HashSet::new();
+        for (id, path) in &self.server.applications {
+            if self.server.enrollment_socket.is_some()
+                || !(1..=48).contains(&id.len())
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                || !Path::new(path).is_absolute()
+                || !paths.insert(Path::new(path))
+            {
+                return Err("Use distinct absolute application sockets and valid IDs, without enrollment_socket".into());
+            }
+        }
         if let Some(url) = self.alert_webhook_url() {
             crate::alerts::validate_webhook_url(url).map_err(|e| format!("server.{e}"))?;
         }

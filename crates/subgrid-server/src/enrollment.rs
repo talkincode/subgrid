@@ -2,7 +2,7 @@
 use crate::http::{ApiError, AppState, require_capability, require_session, verify_csrf};
 use axum::{
     Json,
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
@@ -17,6 +17,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    application: String,
+    #[serde(default, skip_serializing)]
+    code: String,
     action: String,
     label: String,
     target: String,
@@ -39,6 +43,8 @@ struct Device {
 }
 #[derive(Serialize, Deserialize)]
 struct Inventory {
+    #[serde(default)]
+    default_node: Option<String>,
     revision: String,
     services: Vec<Service>,
     devices: Vec<Device>,
@@ -65,7 +71,7 @@ fn check(state: &AppState, s: &ActiveSession) -> Result<(), ApiError> {
         OperatorCapability::Onboarding,
         "service.enrollment",
     )?;
-    if state.cfg.server.enrollment_socket.is_none() {
+    if state.cfg.server.enrollment_socket.is_none() && state.cfg.server.applications.is_empty() {
         return Err(unavailable());
     }
     Ok(())
@@ -73,17 +79,25 @@ fn check(state: &AppState, s: &ActiveSession) -> Result<(), ApiError> {
 fn reply(value: Value) -> Response {
     ([("cache-control", "no-store")], Json(value)).into_response()
 }
-async fn provider(state: &AppState, s: &ActiveSession, change: Value) -> Result<Value, ApiError> {
-    let path = std::path::Path::new(
-        state
-            .cfg
-            .server
-            .enrollment_socket
-            .as_deref()
-            .ok_or_else(unavailable)?,
-    );
-    let request =
-        json!({"version":1,"hub":state.cfg.default_hub.id,"actor":s.operator.id,"change":change});
+async fn provider(
+    state: &AppState,
+    s: &ActiveSession,
+    app: &str,
+    change: Value,
+) -> Result<Value, ApiError> {
+    let config = &state.cfg.server;
+    let (path, request) = if app.is_empty() {
+        (
+            config.enrollment_socket.as_ref().ok_or_else(conflict)?,
+            json!({"version":1,"hub":state.cfg.default_hub.id,"actor":s.operator.id,"change":change}),
+        )
+    } else {
+        (
+            config.applications.get(app).ok_or_else(conflict)?,
+            json!({"version":2,"application":app,"hub":state.cfg.default_hub.id,"actor":s.operator.id,"change":change}),
+        )
+    };
+    let path = std::path::Path::new(path);
     let exchange = async {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
         let meta = std::fs::symlink_metadata(path).ok()?;
@@ -112,29 +126,51 @@ async fn provider(state: &AppState, s: &ActiveSession, change: Value) -> Result<
         .ok()
         .flatten()
         .ok_or_else(unavailable)?;
-    if value["ok"] != true {
+    if value["ok"] != true || (!app.is_empty() && value["application"] != app) {
         return Err(conflict());
     }
     Ok(value)
 }
-async fn inventory(state: &AppState, s: &ActiveSession) -> Result<Inventory, ApiError> {
-    let mut data = provider(state, s, json!({"action":"list"})).await?;
+async fn inventory(state: &AppState, s: &ActiveSession, app: &str) -> Result<Inventory, ApiError> {
+    let mut data = provider(state, s, app, json!({"action":"list"})).await?;
     serde_json::from_value(data["inventory"].take()).map_err(|_| unavailable())
 }
-pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
+#[derive(Deserialize)]
+pub struct Selection {
+    #[serde(default)]
+    application: String,
+}
+pub async fn list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<Selection>,
+) -> Result<Response, ApiError> {
     let session = require_session(&state, &headers)?;
     check(&state, &session)?;
-    Ok(reply(json!(inventory(&state, &session).await?)))
+    Ok(reply(json!(
+        inventory(&state, &session, &q.application).await?
+    )))
+}
+fn check_action(state: &AppState, s: &ActiveSession, c: &Change) -> Result<(), ApiError> {
+    if !matches!(c.action.as_str(), "issue" | "switch" | "revoke") {
+        if c.application.is_empty() {
+            return Err(conflict());
+        }
+        crate::http::require_admin(state, s, "application.manage")?;
+    }
+    Ok(())
 }
 pub async fn review(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(change): Json<Change>,
+    Json(mut change): Json<Change>,
 ) -> Result<Response, ApiError> {
     let s = require_session(&state, &headers)?;
     verify_csrf(&state, &s, &headers)?;
     check(&state, &s)?;
-    let data = inventory(&state, &s).await?;
+    let app = change.application.clone();
+    check_action(&state, &s, &change)?;
+    let data = inventory(&state, &s, &app).await?;
     if change.revision != data.revision
         || !(1..=32).contains(&change.label.len())
         || !change
@@ -150,6 +186,53 @@ pub async fn review(
         .iter()
         .find(|d| d.id == change.target && d.ready);
     let summary = match (change.action.as_str(), existing, destination) {
+        ("pair" | "reject", _, _) if change.id.is_empty() && change.target.is_empty() => {
+            if change.code.len() != 8 || !change.code.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(conflict());
+            }
+            let resolved = provider(
+                &state,
+                &s,
+                &app,
+                json!({"action":"resolve","code":change.code}),
+            )
+            .await?;
+            let field = |k: &str| {
+                resolved[k]
+                    .as_str()
+                    .filter(|v| {
+                        (16..=64).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                    .ok_or_else(unavailable)
+            };
+            change.id = field("request")?.to_owned();
+            let key = field("fingerprint")?;
+            let verb = if change.action == "pair" {
+                "Pair node / 配对节点"
+            } else {
+                "Reject node / 拒绝节点"
+            };
+            format!(
+                "{verb} · {} · Verify fingerprint / 核对指纹 {key}",
+                change.label
+            )
+        }
+        ("default" | "remove", _, _) if change.target.is_empty() => {
+            let node = data
+                .services
+                .iter()
+                .find(|t| t.id == change.id && t.label == change.label)
+                .ok_or_else(conflict)?;
+            let verb = if change.action == "default" && node.ready {
+                "Set default / 设为默认"
+            } else if change.action == "remove" && !data.devices.iter().any(|d| d.target == node.id)
+            {
+                "Remove node / 移除节点"
+            } else {
+                return Err(conflict());
+            };
+            format!("{verb} · {} [{}]", node.label, node.id)
+        }
         ("issue", None, Some(t)) if change.id.is_empty() => format!(
             "Authorize first scan / 授权首次扫码 · {} → {} [{}]",
             change.label, t.label, t.id
@@ -166,6 +249,11 @@ pub async fn review(
             format!("Revoke / 吊销 · {} [{}]", change.label, d.id)
         }
         _ => return Err(conflict()),
+    };
+    let summary = if app.is_empty() {
+        summary
+    } else {
+        format!("[{app}] {summary}")
     };
     let now = state.now();
     let store = state.store.lock().expect("store");
@@ -199,7 +287,13 @@ pub async fn execute(
 ) -> Result<Response, ApiError> {
     check(state, s)?;
     let c: Change = serde_json::from_str(&r.payload_json).map_err(|_| conflict())?;
-    let result = provider(state, s, json!(c)).await;
+    check_action(state, s, &c)?;
+    let mut payload = json!(c);
+    payload
+        .as_object_mut()
+        .ok_or_else(conflict)?
+        .remove("application");
+    let result = provider(state, s, &c.application, payload).await;
     state
         .store
         .lock()

@@ -1083,3 +1083,125 @@ async fn service_enrollment_review_and_handoff() {
     std::fs::remove_file(path).unwrap();
     assert_eq!(get(&op, api).await.0, StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[tokio::test]
+async fn application_pairing_scopes_admin_reviews_and_rejects_replay() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut h = setup_m3_harness();
+    let mut workers = Vec::new();
+    let mut paths = Vec::new();
+    for name in ["orchard", "workshop"] {
+        let path = std::env::temp_dir().join(format!("sg-{:016x}.sock", rand::random::<u64>()));
+        let socket = tokio::net::UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        h.state
+            .cfg
+            .server
+            .applications
+            .insert(name.into(), path.to_string_lossy().into_owned());
+        paths.push(path);
+        workers.push(tokio::spawn(async move {
+            let mut nodes=vec![];
+            let mut default=Value::Null;
+            let mut revision=0;
+            while let Ok((stream,_))=socket.accept().await {
+                let mut conn=BufReader::new(stream);
+                let mut line=String::new();
+                conn.read_line(&mut line).await.unwrap();
+                let request:Value=serde_json::from_str(&line).unwrap();
+                assert_eq!(request["application"],name);
+                assert_eq!(request["version"],2);
+                let c=&request["change"];
+                let mut response=match c["action"].as_str().unwrap(){
+                    "list"=>json!({"ok":true,"inventory":{"revision":revision.to_string(),"services":nodes,"devices":[],"default_node":default}}),
+                    "resolve" if name=="orchard" && c["code"]=="00001234" =>
+                        json!({"ok":true,"request":"1122334455667788","fingerprint":"abcdef0123456789"}),
+                    "resolve"=>json!({"ok":false}),
+                    _ if c["revision"].as_str().and_then(|v| v.parse::<u32>().ok()) != Some(revision)=>json!({"ok":false}),
+                    action=>{
+                        assert!(c.get("code").is_none());
+                        match action{
+                            "pair"=>{assert_eq!(c["id"],"1122334455667788"); nodes.push(json!({"id":"n","label":"pump","ready":true}));},
+                            "default"=>default=json!("n"),
+                            "remove"=>{nodes.clear();default=Value::Null;},
+                            _=>panic!(),
+                        }
+                        revision+=1;
+                        json!({"ok":true})
+                    }
+                };
+                response["application"]=json!(name);
+                conn.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+            }
+        }));
+    }
+    let app = build_router(h.state.clone());
+    let admin = login_as(&app, "admin", "synthetic-admin-pass-1").await;
+    let op = login_as(&app, "onboarder", "synthetic-onboard-pass-1").await;
+    let get =
+        async |url: &str| send_req(&app, Method::GET, url, Some(&admin.0), None, None, None).await;
+    let post = async |user: &(String, String), url: &str, body: Value| {
+        send_req(
+            &app,
+            Method::POST,
+            url,
+            Some(&user.0),
+            Some(&user.1),
+            None,
+            Some(body),
+        )
+        .await
+    };
+    let review = "/api/v1/service-enrollment/review";
+    let confirm = "/api/v1/reviews/confirm";
+    let page = get("/console/applications?lang=zh-CN").await.2;
+    assert!(page.contains("配对节点") && page.contains("workshop") && !page.contains(".sock"));
+    let mut pair = json!({"application":"orchard","action":"pair","code":"00001234","id":"","target":"","label":"pump","revision":"0"});
+    assert_eq!(
+        post(&op, review, pair.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    for invalid in ["workshop", "unknown", ""] {
+        pair["application"] = json!(invalid);
+        assert_eq!(
+            post(&admin, review, pair.clone()).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    pair["application"] = json!("orchard");
+    for (i, action) in ["pair", "default", "remove"].iter().enumerate() {
+        let change = if i == 0 {
+            pair.clone()
+        } else {
+            json!({"application":"orchard","action":action,"label":"pump","id":"n","target":"","revision":i.to_string()})
+        };
+        let (status, _, body) = post(&admin, review, change).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains("00001234"));
+        if i == 0 {
+            assert!(body.contains("abcdef0123456789"));
+        }
+        let token =
+            json!({"review_token":serde_json::from_str::<Value>(&body).unwrap()["review_token"]});
+        assert_eq!(post(&admin, confirm, token.clone()).await.0, StatusCode::OK);
+        assert!(!post(&admin, confirm, token).await.0.is_success());
+        for name in ["orchard", "workshop"] {
+            let body = get(&format!("/api/v1/service-enrollment?application={name}"))
+                .await
+                .2;
+            let view: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                view["services"].as_array().unwrap().len(),
+                usize::from(name == "orchard" && i < 2)
+            );
+            assert_eq!(view["default_node"] == "n", name == "orchard" && i == 1);
+        }
+    }
+    for task in workers {
+        task.abort();
+    }
+    for path in paths {
+        std::fs::remove_file(path).unwrap();
+    }
+}

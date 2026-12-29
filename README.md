@@ -31,7 +31,7 @@ Press **Ctrl+C** to stop. The script keeps its database, keys and configuration 
 | Application | Select `application` in **Provision Node** for offline setup, or run `subgrid-ctl enroll --server URL --name NAME --node-type application`. For unattended enrollment, scope the token to `application`. The default MTU is 1436. Applications cannot export LAN subnets. |
 | Unattended deployment | Issue a pre-authorization token with a node type, expiry and use limit. Pass it to `subgrid-ctl enroll` with `--token`. |
 | Router or offline installation | Download a single-use Subnetra JSON file, RouterOS `.rsc`, OpenWrt script or Linux systemd script. |
-| Managed service device | With a [local enrollment provider](docs/service-enrollment.md), choose **Onboarding → Scan to join**, select the service node and review the one-time QR grant. Switch or revoke access from the same tab. |
+| Application pairing | Register [local application providers](docs/service-enrollment.md). In **Application pairing**, verify a node code and fingerprint, set a default, issue a one-time device QR, switch nodes or revoke access. |
 | Android phone | Use [SubLink](SubLink/README.md) to import an encrypted QR code or file and optionally enable mobile diagnostics. |
 
 Subgrid assigns each Spoke a private RFC 1918 `/32` address and a unique link key. Renaming a node or changing its type preserves both. For enrolled clients, `subgrid-ctl sync` verifies the Ed25519 signature before replacing the local configuration.

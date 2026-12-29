@@ -1,4 +1,39 @@
-# Service enrollment v1
+# Application pairing
+
+Open **Application pairing** at `/console/applications`. The existing onboarding QR tab remains available. Register providers in the server configuration and restart the console. Use one private, absolute Unix socket per application. A server may use either this registry or the single legacy `server.enrollment_socket` setting.
+
+```toml
+[server.applications]
+orchard = "/run/example/orchard.sock"
+workshop = "/run/example/workshop.sock"
+```
+
+1. Start the node with the application's authenticated bootstrap settings. It generates its own keys and displays a short-lived eight-digit code and a fingerprint.
+2. As an administrator, select the application, enter a unique node label and the code, then compare the fingerprint on both screens before approving. Reject an unexpected request. The code only identifies the request. The provider must require proof of possession of the original key before delivering any grant.
+3. Choose a default ready node for new devices. A single ready node is preselected when no default exists. An unavailable default requires explicit selection. No existing grant changes when the default changes.
+4. Operators with Onboarding access can issue a one-time QR, switch an existing device or revoke it. Confirm the selected node in the review. Reassign or revoke all dependent grants before removing a node.
+
+## Local provider v2
+
+Use the framing, socket permissions, review checks, and device actions below. Add a top-level `application` field and set `version` to 2. The provider checks both application and Hub before looking up any object and echoes the application in each successful response. An example exchange follows.
+
+```json
+{"version":2,"application":"orchard","hub":"hub-default","actor":"operator-demo","change":{"action":"resolve","code":"01234567"}}
+{"ok":true,"application":"orchard","request":"0123456789abcdef0123456789abcdef","fingerprint":"aa11223344556677"}
+```
+
+The provider limits attempts, expires requests, binds each request to one node key and rejects repeated redemption. Use an opaque random request ID and a key fingerprint of 16–64 hexadecimal characters each. Keep codes out of persistent review records and logs. Expiry must be checked again at confirmation. Reject invalid or stale revisions without side effects. The following changes require administrator approval, CSRF protection and the normal session-bound review flow.
+
+```json
+{"action":"pair","id":"0123456789abcdef0123456789abcdef","target":"","label":"sensor-1","revision":"r1"}
+{"action":"reject","id":"1123456789abcdef0123456789abcdef","target":"","label":"sensor-2","revision":"r2"}
+{"action":"default","id":"a","target":"","label":"sensor-1","revision":"r3"}
+{"action":"remove","id":"a","target":"","label":"sensor-1","revision":"r4"}
+```
+
+Return `default_node` in the inventory as a service ID or null. Include changes to the default in the revision. A successful response means the provider accepted the operation. Refresh to see actual readiness. For HTTP integrations use `GET /api/v1/service-enrollment?application=orchard` and add `application` to the JSON submitted to the review endpoint. For pair and reject reviews send the code with empty ID and target. The console resolves the reference internally.
+
+## Legacy service enrollment v1
 
 Use **Onboarding → Scan to join** to authorize one device for one service on the default Hub. The operator selects the target before generating the QR. The first eligible device that claims the short-lived ticket receives the grant. Display it privately. A copied QR can be claimed before the intended device. Cancel an unused ticket through Revoke. Switching an active grant retains the device identity. Authorization status describes provider enforcement, not live application connectivity.
 

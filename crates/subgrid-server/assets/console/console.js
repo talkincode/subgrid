@@ -930,9 +930,13 @@
   });
   const enrollment = document.querySelector("[data-enrollment]");
   if (enrollment) {
-    const form = enrollment.querySelector("form");
+    const form = enrollment.querySelector("[data-issue]");
     const target = form.elements.target;
-    const body = enrollment.querySelector("tbody");
+    const body = enrollment.querySelector("tbody:not([data-nodes])");
+    const nodes = enrollment.querySelector("[data-nodes]");
+    const pair = enrollment.querySelector("[data-pair]");
+    const apps = enrollment.querySelector("[data-application]");
+    const app = () => apps?.value || "";
     const notice = enrollment.querySelector("[role=status]");
     const code = enrollment.querySelector("[data-code]");
     const endpoint = "/api/v1/service-enrollment";
@@ -949,11 +953,13 @@
         method: "POST", headers: {"Content-Type":"application/json","X-CSRF-Token":csrfToken()},
         body: JSON.stringify(payload), cache: "no-store"
       } : {cache: "no-store"});
+      if (res.status === 409) throw new Error(pkMsg("Check the pairing code, name and current selection. Refresh before retrying.", "请核对配对码、名称和当前选择，刷新后重试。"));
       if (!res.ok) throw new Error(pkMsg("Request failed. Check access and refresh before retrying.", "请求未完成，请检查权限并刷新状态。"));
       return res.json();
     }
     function options(select, skip) {
-      const previous = select.value;
+      const ready = snapshot.services.filter(s => s.ready && s.id !== skip);
+      const previous = select.value || (!skip && (snapshot.default_node || (ready.length === 1 && ready[0].id)));
       select.replaceChildren(new Option(pkMsg("Select service", "选择服务节点"), ""));
       for (const service of snapshot.services) {
         if (service.id === skip) continue;
@@ -976,18 +982,49 @@
       code.replaceChildren();
       form.querySelector("button").disabled = !snapshot;
     }
+    function statusCell(row, text, ready) {
+      const badge = document.createElement("span");
+      badge.textContent = text;
+      badge.className = "sg-badge " + (ready ? "sg-good" : "sg-warn");
+      row.insertCell().append(badge);
+    }
+    function emptyRow(table, text) {
+      const cell = table.insertRow().insertCell();
+      cell.colSpan = 4;
+      cell.className = "sg-muted";
+      cell.textContent = text;
+    }
     function render(data) {
       if (ticket && !data.devices.some(d => d.label === ticket && d.state === "issued")) clearCode();
       if (snapshot && snapshot.revision === data.revision) return;
       snapshot = data;
       options(target);
-      form.querySelector("button").disabled = !!ticket;
+      form.querySelector("button").disabled = !!ticket || !data.services.some(s => s.ready);
       body.replaceChildren();
+      if (nodes) {
+        nodes.replaceChildren();
+        if (!data.services.length) emptyRow(nodes, pkMsg("No paired nodes yet.", "尚未配对服务节点。"));
+        for (const service of data.services) {
+          const row = nodes.insertRow();
+          const current = service.id === data.default_node;
+          const count = data.devices.filter(d => d.target === service.id).length;
+          row.insertCell().textContent = service.label + (current ? pkMsg(" · Default"," · 默认") : "");
+          statusCell(row, service.ready ? pkMsg("Ready","可用") : pkMsg("Unavailable","不可用"), service.ready);
+          row.insertCell().textContent = count;
+          const actions = row.insertCell();
+          if (!pair) continue;
+          if (service.ready && !current) button(actions, pkMsg("Set default","设为默认"),
+            () => mutate("default", service.label, service.id, ""));
+          if (service.ready && !count) button(actions, pkMsg("Remove","移除"),
+            () => mutate("remove", service.label, service.id, ""), true);
+        }
+      }
+      if (!data.devices.length) emptyRow(body, pkMsg("No devices yet.", "尚未添加设备。"));
       for (const d of data.devices) {
         const row = body.insertRow();
         row.insertCell().textContent = d.label;
         row.insertCell().textContent = data.services.find(s => s.id === d.target)?.label || "—";
-        row.insertCell().textContent = d.ready ? pkMsg("Authorized", "已授权") : labels[d.state] || d.state;
+        statusCell(row, d.ready ? pkMsg("Authorized", "已授权") : labels[d.state] || d.state, d.ready);
         const cell = row.insertCell();
         if (d.state === "active" && data.services.some(s => s.ready && s.id !== d.target)) {
           const select = document.createElement("select");
@@ -1006,21 +1043,25 @@
       if (loading || busy) return;
       loading = true;
       try {
-        const data = await call(endpoint);
-        if (!busy) render(data);
+        const scope = app();
+        const data = await call(endpoint + (scope ? "?application=" + encodeURIComponent(scope) : ""));
+        if (!busy && scope === app()) render(data);
       } catch (e) { notice.textContent = e.message; }
       finally { loading = false; }
     }
-    async function mutate(action, label, id, node) {
+    async function mutate(action, label, id, node, pin) {
       if (busy || !snapshot) return;
       busy = true;
+      if (apps) apps.disabled = true;
       notice.textContent = "";
       try {
-        const staged = await call(endpoint + "/review", {action, label, id, target:node, revision:snapshot.revision});
+        const staged = await call(endpoint + "/review", {application:app(), action, label, id, target:node, revision:snapshot.revision, code:pin});
         if (staged.requires_passkey_step_up && !staged.step_up_active)
           throw new Error(pkMsg("Verify your passkey first.", "请先完成通行密钥验证。"));
         if (!window.confirm(staged.summary)) return;
         const result = await call("/api/v1/reviews/confirm", {review_token:staged.review_token});
+        if (pair && pin) pair.reset();
+        if (action === "default") target.value = "";
         if (result.svg) {
           ticket = label;
           expires = result.expires;
@@ -1031,7 +1072,7 @@
           countdown();
         } else notice.textContent = pkMsg("Request accepted. Check device status.", "请求已受理，请查看设备状态。");
       } catch (e) { notice.textContent = e.message; }
-      finally { busy = false; refresh(); }
+      finally { busy = false; if (apps) apps.disabled = false; refresh(); }
     }
     function countdown() {
       if (!ticket) return;
@@ -1042,6 +1083,22 @@
     form.addEventListener("submit", e => {
       e.preventDefault();
       if (!ticket) mutate("issue", form.elements.label.value, "", target.value);
+    });
+    pair?.addEventListener("submit", e => {
+      e.preventDefault();
+      mutate(e.submitter?.value || "pair", pair.elements.label.value, "", "",
+        pair.elements.paircode.value.replace("-", ""));
+    });
+    apps?.addEventListener("change", () => {
+      snapshot = null;
+      clearCode();
+      target.replaceChildren();
+      body.replaceChildren();
+      nodes.replaceChildren();
+      form.reset();
+      pair?.reset();
+      notice.textContent = "";
+      refresh();
     });
     window.addEventListener("pagehide", clearCode);
     setInterval(countdown, 1000);

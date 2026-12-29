@@ -65,3 +65,7 @@ The console uses zero frontend frameworks: server-rendered HTML, static CSS usin
 ## Service-bound enrollment
 
 The optional [local provider interface](service-enrollment.md) separates operator review and QR presentation from device-specific enrollment and service enforcement. A device identity can retain its link while its authorized service changes. The provider must enforce one target per grant, validate the reviewed inventory revision and report applied policy independently of client activity. This integration leaves the Zig data plane unchanged.
+
+### Application pairing
+
+A static registry maps an application ID to one trusted local provider socket. The application is part of the reviewed operation and the provider request. The server checks the provider's response scope. Device IDs are local to an application. The provider validates the Hub and application, manages node identity and owns enforcement. The browser cannot select a filesystem path. The console exchanges a short code for a bounded request reference and fingerprint before review. Only that reference can be confirmed. The local [protocol](service-enrollment.md) supports legacy single-provider deployments.

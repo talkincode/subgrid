@@ -235,7 +235,7 @@ fn nav_icon(key: &str) -> &'static str {
             r#"<rect x="3.5" y="4" width="17" height="6" rx="1.5"/><rect x="3.5" y="14" width="17" height="6" rx="1.5"/><path d="M7.5 7h.01M7.5 17h.01M12 10v4"/>"#,
             "</svg>"
         ),
-        "onboarding" => concat!(
+        "onboarding" | "applications" => concat!(
             r#"<svg class="sg-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">"#,
             r#"<circle cx="8.5" cy="15.5" r="4.5"/><path d="M12 12l8-8m-3 3l2.5 2.5M15.5 8.5L18 11"/>"#,
             "</svg>"
@@ -281,7 +281,7 @@ fn section_label(locale: Locale, active: &str) -> &'static str {
                 "Overview"
             }
         }
-        "nodes" | "hub" | "onboarding" | "sublink" => {
+        "nodes" | "hub" | "onboarding" | "applications" | "sublink" => {
             if zh {
                 "网络"
             } else {
@@ -372,6 +372,15 @@ fn sidebar_nav(locale: Locale, active: &str, op: &OperatorRecord) -> String {
         t("Onboarding", "接入管理"),
         active,
     ));
+    if op.access().allows(OperatorCapability::Onboarding) {
+        network.push_str(&nav_link(
+            lang,
+            "/console/applications",
+            "applications",
+            t("Application pairing", "应用配对"),
+            active,
+        ));
+    }
     network.push_str(&nav_link(
         lang,
         "/console/sublink",
@@ -1500,6 +1509,7 @@ pub fn render_onboarding(
     signing_key_id: &str,
     signing_public_key: &str,
     enrollment: bool,
+    applications: &std::collections::BTreeMap<String, String>,
     version: &str,
     tab: Option<&str>,
 ) -> String {
@@ -1739,35 +1749,18 @@ pub fn render_onboarding(
             },
             TabItem {
                 key: "qr",
-                label: tt("Scan to join", "扫码接入"),
+                label: if applications.is_empty() {
+                    tt("Scan to join", "扫码接入")
+                } else {
+                    tt("Application pairing", "应用配对")
+                },
                 count: None,
             },
         ][..if show_qr { 3 } else { 2 }],
         tt("Onboarding sections", "接入页面分区"),
     );
     let panel = if tab == "qr" {
-        format!(
-            r#"<section class="sg-card" data-enrollment>
-        <h2>{}</h2><p class="sg-muted">{}</p>
-        <form class="sg-form" data-issue>
-        <label>{}<input name="label" required maxlength="32" pattern="[a-z0-9\-]{{1,32}}" placeholder="device-01"></label>
-        <label>{}<select name="target" required></select></label>
-        <button type="submit" class="sg-btn sg-btn-primary" disabled>{}</button></form>
-        <p role="status"></p><div data-code></div>
-        <div class="sg-table-wrap"><table class="sg-table"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody></tbody></table></div></section>"#,
-            tt("Service enrollment", "服务接入"),
-            tt(
-                "The first device to scan receives access. Keep this code private.",
-                "首台扫码设备将获得授权，请勿分享二维码。"
-            ),
-            tt("Device", "设备"),
-            tt("Service node", "服务节点"),
-            tt("Generate QR", "生成二维码"),
-            tt("Device", "设备"),
-            tt("Service node", "服务节点"),
-            h_state,
-            h_actions
-        )
+        pairing_panel(locale, operator, applications)
     } else if tab == "tokens" {
         format!(
             r#"        <section class="sg-kpi-grid sg-kpi-3">
@@ -3030,6 +3023,113 @@ pub fn render_topology_page(
         "topology",
         Some(operator),
         Some(csrf_token),
+        &body,
+    )
+}
+
+fn pairing_panel(
+    locale: Locale,
+    operator: &OperatorRecord,
+    applications: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let tt = |en: &'static str, cn: &'static str| if locale == Locale::ZhCn { cn } else { en };
+    let h_state = tt("State", "状态");
+    let h_actions = tt("Actions", "操作");
+    let mut registry = String::new();
+    if !applications.is_empty() {
+        let options = applications
+            .keys()
+            .map(|id| format!("<option>{id}</option>"))
+            .collect::<String>();
+        let pairing = if operator.access_level == OperatorLevel::Admin {
+            format!(
+                r#"<p class="sg-muted">{}</p><form class="sg-form" data-pair autocomplete="off">
+                <label>{}<input name="label" required maxlength="32" pattern="[a-z0-9\-]{{1,32}}" placeholder="node-01"></label>
+                <label>{}<input name="paircode" inputmode="numeric" autocomplete="off" required pattern="[0-9]{{4}}-?[0-9]{{4}}" maxlength="9" placeholder="0000-0000"></label>
+                <button class="sg-btn sg-btn-primary" type="submit" value="pair">{}</button>
+                <button class="sg-btn sg-btn-danger" type="submit" value="reject">{}</button></form>"#,
+                tt(
+                    "Enter the code shown on the node. Compare fingerprints before approving.",
+                    "输入节点显示的配对码，批准前请核对两端指纹。"
+                ),
+                tt("Node name", "节点名称"),
+                tt("Pairing code", "配对码"),
+                tt("Pair node", "配对节点"),
+                tt("Reject", "拒绝")
+            )
+        } else {
+            String::new()
+        };
+        registry = format!(
+            r#"<label class="sg-form-inline">{} <select data-application>{options}</select></label>
+            <h3>{}</h3>{pairing}<div class="sg-table-wrap"><table class="sg-table"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody data-nodes></tbody></table></div><h3>{}</h3>"#,
+            tt("Application", "应用"),
+            tt("Service nodes", "服务节点"),
+            tt("Node", "节点"),
+            h_state,
+            tt("Devices", "设备"),
+            h_actions,
+            tt("Device pairing", "设备配对")
+        );
+    }
+    format!(
+        r#"<section class="sg-card" data-enrollment>
+        <h2>{}</h2>{registry}<p class="sg-muted">{}</p>
+        <form class="sg-form" data-issue>
+        <label>{}<input name="label" required maxlength="32" pattern="[a-z0-9\-]{{1,32}}" placeholder="device-01"></label>
+        <label>{}<select name="target" required></select></label>
+        <button type="submit" class="sg-btn sg-btn-primary" disabled>{}</button></form>
+        <p role="status"></p><div data-code></div>
+        <div class="sg-table-wrap"><table class="sg-table"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody></tbody></table></div></section>"#,
+        if applications.is_empty() {
+            tt("Service enrollment", "服务接入")
+        } else {
+            tt("Application pairing", "应用配对")
+        },
+        tt(
+            "The first device to scan receives access. Keep this code private.",
+            "首台扫码设备将获得授权，请勿分享二维码。"
+        ),
+        tt("Device", "设备"),
+        tt("Service node", "服务节点"),
+        tt("Generate QR", "生成二维码"),
+        tt("Device", "设备"),
+        tt("Service node", "服务节点"),
+        h_state,
+        h_actions
+    )
+}
+
+pub fn applications(
+    locale: Locale,
+    operator: &OperatorRecord,
+    csrf: &str,
+    config: &crate::config::ServerConfig,
+    version: &str,
+) -> String {
+    let zh = locale == Locale::ZhCn;
+    let title = if zh {
+        "应用配对"
+    } else {
+        "Application pairing"
+    };
+    let body = if config.applications.is_empty() && config.enrollment_socket.is_none() {
+        let hint = if zh {
+            "请在服务器配置的 [server.applications] 中登记应用及本地服务套接字，重启后即可配对。"
+        } else {
+            "Register an application and its local socket in [server.applications], then restart the server."
+        };
+        format!(r#"<section class="sg-card"><h2>{title}</h2><p>{hint}</p></section>"#)
+    } else {
+        pairing_panel(locale, operator, &config.applications)
+    };
+    render_shell(
+        title,
+        locale,
+        version,
+        "applications",
+        Some(operator),
+        Some(csrf),
         &body,
     )
 }

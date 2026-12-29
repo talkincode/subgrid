@@ -31,7 +31,7 @@ Subgrid 的 Rust 服务端管理配置、采集状态，Subnetra 的 Zig 守护�
 | 应用程序 | 离线安装时在**新增节点**中选择 `application`，也可以通过命令行接入，运行 `subgrid-ctl enroll --server URL --name NAME --node-type application`。无人值守接入时，令牌的节点类型也要选择 `application`。默认 MTU 为 1436，应用节点不能导出局域网网段。 |
 | 无人值守部署 | 签发预授权令牌，限定节点类型、有效期和使用次数。运行 `subgrid-ctl enroll` 时通过 `--token` 传入。 |
 | 路由器或离线安装 | 通过一次性下载链接获取 Subnetra JSON 配置、RouterOS `.rsc`、OpenWrt 脚本或 Linux systemd 脚本。 |
-| 服务接入设备 | 配置[本地接入服务](docs/service-enrollment.md)后，在**接入管理 → 扫码接入**选择服务节点，确认后生成一次性二维码。可在同一页面切换节点或吊销授权。 |
+| 应用配对 | 登记[本地应用服务](docs/service-enrollment.md)后，在**应用配对**中核对节点配对码和指纹，设置默认节点，签发一次性设备二维码，切换节点或吊销授权。 |
 | Android 手机 | 使用 [SubLink](SubLink/README.md) 导入加密二维码或文件，还可按需开启移动端诊断。 |
 
 Subgrid 为每个 Spoke 分配一个 RFC 1918 私网 `/32` 地址和独立的链路密钥。修改节点名称或类型时，两者都保留。已接入的客户端运行 `subgrid-ctl sync` 时，会先验证 Ed25519 签名，再替换本地配置。
