@@ -464,7 +464,15 @@ async fn application_node_provisioning_and_scoped_enrollment() {
         let (status, _, html) =
             send_req(&h.app, Method::GET, page, Some(&op), None, None, None).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(html.contains(r#"<option value="application">application</option>"#));
+        let caption = if page.contains("zh-CN") {
+            "应用节点"
+        } else {
+            "application"
+        };
+        assert!(html.contains(&format!(
+            r#"<option value="application">{caption}</option>"#
+        )));
+        assert!(html.contains("class=\"sg-add\""));
     }
 
     let node = json!({"name":"reports", "display_name":"Reports", "node_type":"application"});
@@ -805,6 +813,9 @@ async fn m3_preauth_token_and_signed_sync_e2e_with_roles_and_disabled_node() {
     assert_eq!(st, StatusCode::OK);
     assert!(zh_viewer_html.contains("节点接入与签名同步"));
     assert!(!zh_viewer_html.contains("data-create-enrtok-form"));
+    assert!(!zh_viewer_html.contains("class=\"sg-add\""));
+    assert!(!zh_viewer_html.contains("id=\"access\""));
+    assert!(df_html.contains("#provision-node"));
 }
 
 #[tokio::test]
@@ -1123,6 +1134,7 @@ async fn application_pairing_scopes_admin_reviews_and_rejects_replay() {
                         assert!(c.get("code").is_none());
                         match action{
                             "pair"=>{assert_eq!(c["id"],"1122334455667788"); nodes.push(json!({"id":"n","label":"pump","ready":true}));},
+                            "reject"=>assert_eq!(c["label"],"request-1122334455667788"),
                             "default"=>default=json!("n"),
                             "remove"=>{nodes.clear();default=Value::Null;},
                             _=>panic!(),
@@ -1157,6 +1169,28 @@ async fn application_pairing_scopes_admin_reviews_and_rejects_replay() {
     let confirm = "/api/v1/reviews/confirm";
     let page = get("/console/applications?lang=zh-CN").await.2;
     assert!(page.contains("配对节点") && page.contains("workshop") && !page.contains(".sock"));
+    let center = get("/console/onboarding?lang=zh-CN").await.2;
+    for fragment in [
+        "#provision-node",
+        "#pair",
+        "#issue",
+        "tab=tokens",
+        "/console/sublink",
+    ] {
+        assert!(center.contains(fragment));
+    }
+    assert!(page.contains("data-services") && page.contains("data-devices"));
+    let (_, _, limited) = send_req(
+        &app,
+        Method::GET,
+        "/console/onboarding?lang=en",
+        Some(&op.0),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert!(limited.contains("#issue") && !limited.contains("#pair"));
     let mut pair = json!({"application":"orchard","action":"pair","code":"00001234","id":"","target":"","label":"pump","revision":"0"});
     assert_eq!(
         post(&op, review, pair.clone()).await.0,
@@ -1198,6 +1232,18 @@ async fn application_pairing_scopes_admin_reviews_and_rejects_replay() {
             assert_eq!(view["default_node"] == "n", name == "orchard" && i == 1);
         }
     }
+    let reject = json!({"action":"reject","label":"","application":"orchard",
+        "code":"00001234","id":"","target":"","revision":"3"});
+    assert_eq!(
+        post(&op, review, reject.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, _, body) = post(&admin, review, reject).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("abcdef0123456789") && !body.contains("00001234"));
+    let token =
+        json!({"review_token":serde_json::from_str::<Value>(&body).unwrap()["review_token"]});
+    assert_eq!(post(&admin, confirm, token).await.0, StatusCode::OK);
     for task in workers {
         task.abort();
     }

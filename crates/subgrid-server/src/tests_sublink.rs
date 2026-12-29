@@ -115,10 +115,12 @@ async fn operator_device_flow_happy_path_and_diagnostics_access() {
     let device_code = start_json["device_code"].as_str().unwrap().to_owned();
     let user_code = start_json["user_code"].as_str().unwrap().to_owned();
     assert_eq!(user_code.len(), 9);
-    assert!(start_json["verification_uri"]
-        .as_str()
-        .unwrap()
-        .ends_with("/console/sublink"));
+    assert!(
+        start_json["verification_uri"]
+            .as_str()
+            .unwrap()
+            .ends_with("/console/sublink")
+    );
 
     // 2. Poll before approval -> authorization_pending
     let poll_pending = app
@@ -128,7 +130,9 @@ async fn operator_device_flow_happy_path_and_diagnostics_access() {
                 .method(Method::POST)
                 .uri("/api/v1/auth/device/poll")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "device_code": device_code }).to_string()))
+                .body(Body::from(
+                    json!({ "device_code": device_code }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -185,7 +189,9 @@ async fn operator_device_flow_happy_path_and_diagnostics_access() {
                 .method(Method::POST)
                 .uri("/api/v1/auth/device/poll")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "device_code": device_code }).to_string()))
+                .body(Body::from(
+                    json!({ "device_code": device_code }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -203,7 +209,9 @@ async fn operator_device_flow_happy_path_and_diagnostics_access() {
                 .method(Method::POST)
                 .uri("/api/v1/auth/device/poll")
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "device_code": device_code }).to_string()))
+                .body(Body::from(
+                    json!({ "device_code": device_code }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -269,10 +277,15 @@ async fn sublink_encrypted_qr_bundle_round_trip_and_console_page() {
             Request::builder()
                 .method(Method::POST)
                 .uri(format!("/api/v1/nodes/{node_id}/sublink-bundle"))
-                .header(header::COOKIE, format!("{SESSION_COOKIE_NAME}={viewer_tok}"))
+                .header(
+                    header::COOKIE,
+                    format!("{SESSION_COOKIE_NAME}={viewer_tok}"),
+                )
                 .header("x-csrf-token", &viewer_csrf)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "passphrase": "my-secret-pass" }).to_string()))
+                .body(Body::from(
+                    json!({ "passphrase": "my-secret-pass" }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -315,8 +328,12 @@ async fn sublink_encrypted_qr_bundle_round_trip_and_console_page() {
         .decode(uri.strip_prefix("sublink://v1/").unwrap())
         .unwrap();
     let env: Value = serde_json::from_slice(&env_bytes).unwrap();
-    let salt = URL_SAFE_NO_PAD.decode(env["salt"].as_str().unwrap()).unwrap();
-    let nonce_b = URL_SAFE_NO_PAD.decode(env["nonce"].as_str().unwrap()).unwrap();
+    let salt = URL_SAFE_NO_PAD
+        .decode(env["salt"].as_str().unwrap())
+        .unwrap();
+    let nonce_b = URL_SAFE_NO_PAD
+        .decode(env["nonce"].as_str().unwrap())
+        .unwrap();
     let mut ct = URL_SAFE_NO_PAD
         .decode(env["ciphertext"].as_str().unwrap())
         .unwrap();
@@ -358,8 +375,16 @@ async fn sublink_encrypted_qr_bundle_round_trip_and_console_page() {
         .await
         .unwrap();
     assert_eq!(page.status(), StatusCode::OK);
-    let html = String::from_utf8(page.into_body().collect().await.unwrap().to_bytes().to_vec())
-        .unwrap();
+    let html = String::from_utf8(
+        page.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
     assert!(html.contains("SubLink 移动端接入"));
+    assert!(html.contains("若要使用应用服务，请前往应用管理"));
     assert!(html.contains("<svg"));
 }

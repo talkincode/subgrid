@@ -18,29 +18,33 @@ On macOS or Linux, install Python 3 and [Rust 1.91.0](rust-toolchain.toml) with 
 
 1. Open the [local console](http://127.0.0.1:8443/console/login). Sign in as `admin` with the **demo-only** password `subgrid-dev-password`.
 2. In **Nodes & LANs → Provision Node**, enter `demo-host` as the node name and `Demo host` as the display name. Keep `general_host`, leave exports empty and select **Create Node**.
-3. In **Hub & Apply**, select **Review and restart Hub** and confirm the change.
+3. In **Hub management**, select **Review and restart Hub** and confirm the change.
 4. After the next sample (every 10 seconds in the demo), open or refresh **Diagnostics** to find `demo-host`. The simulator supplies peer status without sending tunnel traffic.
 
 Press **Ctrl+C** to stop. The script keeps its database, keys and configuration in `.dev-local/`. Set `SUBGRID_DEV_PORT` to change the port or `SUBGRID_DEV_PASSWORD` before the first run to choose a password. **`./scripts/dev-local.sh --reset` deletes all demo state** before starting again.
 
 ## Bringing devices online
 
+Select **Add** to open the access center. Choose a network node for a host or router, an app device to use a service, or SubLink to monitor the network. The available actions depend on operator permissions and registered providers. To reject a pairing request, enter its code and verify the fingerprint. A new name is only needed for approval.
+
 | Device or workflow | How to connect |
 | --- | --- |
-| Interactive host | Run `subgrid-ctl enroll --server URL --name NAME` on the host. Approve its short code in **Onboarding** to deliver the signed configuration. |
+| Interactive host | Run `subgrid-ctl enroll --server URL --name NAME` on the host. Approve its short code in **Access center** to deliver the signed configuration. |
 | Application | Select `application` in **Provision Node** for offline setup, or run `subgrid-ctl enroll --server URL --name NAME --node-type application`. For unattended enrollment, scope the token to `application`. The default MTU is 1436. Applications cannot export LAN subnets. |
 | Unattended deployment | Issue a pre-authorization token with a node type, expiry and use limit. Pass it to `subgrid-ctl enroll` with `--token`. |
 | Router or offline installation | Download a single-use Subnetra JSON file, RouterOS `.rsc`, OpenWrt script or Linux systemd script. |
-| Application pairing | Register [local application providers](docs/service-enrollment.md). In **Application pairing**, verify a node code and fingerprint, set a default, issue a one-time device QR, switch nodes or revoke access. |
+| Application pairing | Register [local application providers](docs/service-enrollment.md). In **Applications**, verify a node code and fingerprint, set a default, issue a one-time device QR, switch nodes or revoke access. |
 | Android phone | Use [SubLink](SubLink/README.md) to import an encrypted QR code or file and optionally enable mobile diagnostics. |
 
 Subgrid assigns each Spoke a private RFC 1918 `/32` address and a unique link key. Renaming a node or changing its type preserves both. For enrolled clients, `subgrid-ctl sync` verifies the Ed25519 signature before replacing the local configuration.
 
 ## Operating the network
 
+Search by node name, address or ID. Type, status and sort selections survive reloads in the URL. **Details** shows configuration and key versions, available deployment packages and the latest diagnostic sample if permitted. Selecting a platform highlights the recommended package. Creating a node does not establish connectivity. After creation, the console checks stored samples for up to one minute while the dialog remains open. On small screens use the same controls in each card. Device authorization is independent of network liveness.
+
 | Task | Console and API |
 | --- | --- |
-| Manage routing | Define exported subnets and LAN groups in **Nodes & LANs**. Review the compiled Hub configuration and inspect previous activation and rollback records in **Hub & Apply**. |
+| Manage routing | Define exported subnets and LAN groups in **Nodes & LANs**. Review the compiled Hub configuration and inspect previous activation and rollback records in **Hub management**. |
 | Investigate a link | Start in **Topology**, then check peer status and drop counters in **Diagnostics**. Run an isolated ICMP, TCP or path MTU probe with `subgrid-probe`. The graph is also available at `GET /api/v1/topology`. |
 | Monitor changes | Collect [Prometheus metrics](docs/operations.md#14-prometheus-metrics-access--optional-static-bearer-token) and configure [webhook alerts](docs/operations.md#15-live-svg-topology--webhook-alerting) for liveness changes and rollbacks. Filter the audit log or export JSON or CSV from `GET /api/v1/audit`. |
 | Control access | Combine viewer, operator and admin roles with explicit capabilities. High-risk changes require review and, when enabled, Passkey verification. Admins can revoke sessions and inspect key status. |

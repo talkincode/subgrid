@@ -14,11 +14,23 @@ use subgrid_store::nodes::{
 use subgrid_store::onboarding::{DeviceFlowRequestRecord, EnrollmentTokenRecord};
 use subgrid_store::{DashboardSummary, OperatorCapability, OperatorLevel};
 
-fn node_type_options() -> String {
+fn type_caption(kind: NodeType, locale: Locale) -> &'static str {
+    match (locale, kind.as_str()) {
+        (Locale::ZhCn, "general_host") => "普通主机",
+        (Locale::ZhCn, "network_device") => "网络设备",
+        (Locale::ZhCn, "edge_node") => "边缘节点",
+        (Locale::ZhCn, "application") => "应用节点",
+        _ => kind.as_str(),
+    }
+}
+fn node_type_options(locale: Locale) -> String {
     NodeType::ALL
         .map(|kind| {
             let value = kind.as_str();
-            format!(r#"<option value="{value}">{value}</option>"#)
+            format!(
+                r#"<option value="{value}">{}</option>"#,
+                type_caption(kind, locale)
+            )
         })
         .join("")
 }
@@ -71,6 +83,24 @@ fn state_badge(state: &str) -> String {
         r#"<span class="sg-badge {}">{}</span>"#,
         state_badge_class(state),
         escape_html(state)
+    )
+}
+
+fn enrollment_badge(state: &str, locale: Locale) -> String {
+    let caption = match (locale, state) {
+        (Locale::ZhCn, "approved") => "已批准",
+        (Locale::ZhCn, "denied") => "已拒绝",
+        (Locale::ZhCn, "pending") => "待审批",
+        (Locale::ZhCn, "expired") => "已过期",
+        (Locale::ZhCn, "consumed") => "已使用",
+        (Locale::ZhCn, "active") => "有效",
+        (Locale::ZhCn, "revoked") => "已吊销",
+        (Locale::ZhCn, "exhausted") => "次数已用完",
+        _ => return state_badge(state),
+    };
+    format!(
+        r#"<span class="sg-badge {}">{caption}</span>"#,
+        state_badge_class(state)
     )
 }
 
@@ -140,7 +170,24 @@ pub(crate) fn render_shell(
         );
     };
 
+    let add = if op.access().allows(OperatorCapability::Onboarding) {
+        let label = if locale == Locale::ZhCn {
+            "添加"
+        } else {
+            "Add"
+        };
+        format!(
+            r#"<a class="sg-add" href="/console/onboarding?lang={lang}#access">＋ <span>{label}</span></a>"#
+        )
+    } else {
+        String::new()
+    };
     let nav = sidebar_nav(locale, active_nav, op);
+    let find = if locale == Locale::ZhCn {
+        "搜索节点、地址或 ID"
+    } else {
+        "Find node, IP or ID"
+    };
     let prefs = preferences_popover(locale, false);
     let section = section_label(locale, active_nav);
     let initial = op
@@ -171,7 +218,11 @@ pub(crate) fn render_shell(
           <span class="sg-desktop-location">{section}</span><span class="sg-sep" aria-hidden="true">{chevron}</span><strong>{title_esc}</strong>
         </nav>
       </div>
-      <div class="sg-session">
+      <form class="sg-quick-find" action="/console/nodes" role="search">
+        <input type="hidden" name="lang" value="{lang}">
+        <input type="search" name="q" aria-label="{find}" placeholder="{find}" required maxlength="128">
+      </form>
+      <div class="sg-session">{add}
         <span class="sg-account-chip" title="{user}"><span class="sg-avatar" aria-hidden="true">{initial}</span><span class="sg-account-name">{user}</span><span class="sg-role">{role}</span></span>
         <span class="sg-top-divider" aria-hidden="true"></span>
         {prefs}
@@ -281,7 +332,14 @@ fn section_label(locale: Locale, active: &str) -> &'static str {
                 "Overview"
             }
         }
-        "nodes" | "hub" | "onboarding" | "applications" | "sublink" => {
+        "onboarding" | "applications" | "sublink" => {
+            if zh {
+                "接入与应用"
+            } else {
+                "Access &amp; apps"
+            }
+        }
+        "nodes" | "hub" => {
             if zh {
                 "网络"
             } else {
@@ -362,33 +420,35 @@ fn sidebar_nav(locale: Locale, active: &str, op: &OperatorRecord) -> String {
         lang,
         "/console/hub",
         "hub",
-        t("Hub &amp; Apply", "Hub 与配置应用"),
-        active,
-    ));
-    network.push_str(&nav_link(
-        lang,
-        "/console/onboarding",
-        "onboarding",
-        t("Onboarding", "接入管理"),
-        active,
-    ));
-    if op.access().allows(OperatorCapability::Onboarding) {
-        network.push_str(&nav_link(
-            lang,
-            "/console/applications",
-            "applications",
-            t("Application pairing", "应用配对"),
-            active,
-        ));
-    }
-    network.push_str(&nav_link(
-        lang,
-        "/console/sublink",
-        "sublink",
-        t("SubLink Mobile", "SubLink 移动端"),
+        t("Hub management", "Hub 管理"),
         active,
     ));
     out.push_str(&group(t("Network", "网络"), network));
+    let mut access_links = String::new();
+    access_links.push_str(&nav_link(
+        lang,
+        "/console/onboarding",
+        "onboarding",
+        t("Access center", "接入中心"),
+        active,
+    ));
+    if op.access().allows(OperatorCapability::Onboarding) {
+        access_links.push_str(&nav_link(
+            lang,
+            "/console/applications",
+            "applications",
+            t("Applications", "应用管理"),
+            active,
+        ));
+    }
+    access_links.push_str(&nav_link(
+        lang,
+        "/console/sublink",
+        "sublink",
+        t("SubLink Mobile", "移动管理端"),
+        active,
+    ));
+    out.push_str(&group(t("Access &amp; apps", "接入与应用"), access_links));
 
     let mut ops = String::new();
     if can_diag {
@@ -785,11 +845,11 @@ pub fn render_overview(
             &format!(
                 r#"<a class="sg-btn" href="/console/nodes?lang={lang}">{n}</a><a class="sg-btn sg-btn-primary" href="/console/hub?lang={lang}">{h}</a>"#,
                 n = tt("Manage nodes", "管理节点"),
-                h = tt("Hub &amp; apply", "Hub 与配置应用"),
+                h = tt("Hub &amp; apply", "Hub 管理"),
             ),
         ),
         kpi_aria = tt("Summary", "摘要"),
-        pending_lbl = tt("Pending Device Flow", "待审批 Device Flow"),
+        pending_lbl = tt("Pending Device Flow", "待审批设备"),
         role_lbl = tt("Role", "角色"),
         hub_lbl = tt("Hub", "Hub"),
         supernet_lbl = tt("Authoritative supernet", "权威超网"),
@@ -797,7 +857,7 @@ pub fn render_overview(
             "RFC 1918 only (CGNAT rejected)",
             "仅限 RFC 1918（拒绝 CGNAT）"
         ),
-        uds_lbl = tt("UDS control socket", "UDS 控制套接字"),
+        uds_lbl = tt("UDS control socket", "本地控制接口"),
         uds_note = tt("0600 local data-plane boundary", "0600 本机数据面边界"),
         latest = tt("Latest 8", "最近 8 条"),
         hubs = summary.hub_count,
@@ -1060,7 +1120,7 @@ pub fn render_nodes(
                         .join(" ")
                 };
                 format!(
-                    r#"<tr>
+                    r#"<tr data-node-id="{id}" data-kind="{kind}" data-state="{state}" data-config="{version}" data-key="{key}">
                       <td class="sg-num sg-code sg-muted">{pid}</td>
                       <td><strong>{name}</strong><small class="sg-cell-sub">{dname}</small></td>
                       <td><span class="sg-type">{ntype}</span></td>
@@ -1072,9 +1132,17 @@ pub fn render_nodes(
                     </tr>"#,
                     pid = n.peer_id,
                     name = escape_html(&n.name),
-                    status = escape_html(&n.status),
+                    id = escape_html(&n.id),
+                    kind = n.node_type.as_str(),
+                    state = escape_html(&n.status),
+                    version = n.config_version, key = n.psk_version,
+                    status = escape_html(match n.status.as_str(){
+                        "provisioned"=>tt("Provisioned","已创建"),
+                        "active"=>tt("Active","已启用"),
+                        "suspended"=>tt("Suspended","已暂停"),
+                        other=>other}),
                     dname = escape_html(&n.display_name),
-                    ntype = n.node_type.as_str(),
+                    ntype = type_caption(n.node_type,locale),
                     ip = escape_html(&n.overlay_ip),
                     mtu = n.mtu,
                 )
@@ -1125,8 +1193,8 @@ pub fn render_nodes(
           <div class="sg-disclosure-body">
           <form class="sg-form" data-create-node-form>
             <div class="sg-form-grid">
-              <label>{l_name}<input name="name" placeholder="node-name (e.g. bj-office-gw)" required></label>
-              <label>{l_display}<input name="display_name" placeholder="Display Name" required></label>
+              <label>{l_name}<input name="name" placeholder="office-gw" required></label>
+              <label>{l_display}<input name="display_name" placeholder="{l_display}" required></label>
               <label>{l_type}<select name="node_type">
                 {type_options}
               </select></label>
@@ -1140,11 +1208,11 @@ pub fn render_nodes(
             subnet = escape_html(&cfg.ipam.default_hub_subnet),
             l_name = tt("Node name", "节点名称"),
             l_display = tt("Display name", "显示名"),
-            type_options = node_type_options(),
+            type_options = node_type_options(locale),
             l_type = tt("Node type", "节点类型"),
             l_exports = tt(
                 "Exported RFC 1918 CIDRs (comma-separated, optional)",
-                "导出的 RFC 1918 网段（逗号分隔，可选）"
+                "共享的局域网网段（逗号分隔，可选）"
             ),
         )
     } else {
@@ -1187,7 +1255,7 @@ pub fn render_nodes(
     let create_group_panel = if can_route {
         format!(
             r#"<details class="sg-disclosure" id="create-group">
-          <summary>{add_group_title}<span class="sg-muted">Symmetric routed_hub ACL</span></summary>
+          <summary>{add_group_title}<span class="sg-muted">{mutual}</span></summary>
           <div class="sg-disclosure-body">
           <form class="sg-form" data-create-group-form>
             <div class="sg-form-grid">
@@ -1199,6 +1267,7 @@ pub fn render_nodes(
           <p class="sg-status" data-group-status aria-live="polite"></p>
           </div>
         </details>"#,
+            mutual = tt("Two-way access within groups", "组内双向互通"),
             l_gname = tt("Group name", "互通组名称"),
             l_members = tt(
                 "Member node IDs (comma-separated, >= 2)",
@@ -1233,14 +1302,14 @@ pub fn render_nodes(
     let panel = if tab == "lan-groups" {
         format!(
             r#"<section class="sg-kpi-grid sg-kpi-3">
-        <article class="sg-kpi"><div class="sg-kpi-label">{groups_title}</div><div class="sg-kpi-value">{group_count}</div><div class="sg-kpi-meta">Symmetric routed_hub ACL</div></article>
+        <article class="sg-kpi"><div class="sg-kpi-label">{groups_title}</div><div class="sg-kpi-value">{group_count}</div><div class="sg-kpi-meta">{mutual}</div></article>
         <article class="sg-kpi"><div class="sg-kpi-label">{k_nodes}</div><div class="sg-kpi-value">{node_count}</div><div class="sg-kpi-meta">{k_suspended}: {suspended}</div></article>
       </section>
       {create_group_panel}
       <section class="sg-panel">
           <div class="sg-panel-head">
             <h2>{groups_title}</h2>
-            <span class="sg-muted">{group_count} groups</span>
+            <span class="sg-muted">{group_count}</span>
           </div>
           <div class="sg-table-wrap"><table class="sg-table">
             <thead><tr><th>{h_group}</th><th>{h_members}</th><th class="sg-th-actions">{h_actions}</th></tr></thead>
@@ -1248,6 +1317,7 @@ pub fn render_nodes(
           </table></div>
       </section>"#,
             k_nodes = tt("Managed nodes", "受管节点"),
+            mutual = tt("Two-way access within groups", "组内双向互通"),
             k_suspended = tt("Suspended", "已暂停"),
             h_actions = tt("Actions", "操作"),
             h_group = tt("Group", "互通组"),
@@ -1259,7 +1329,7 @@ pub fn render_nodes(
         format!(
             r#"      <section class="sg-kpi-grid sg-kpi-3">
         <article class="sg-kpi"><div class="sg-kpi-label">{k_nodes}</div><div class="sg-kpi-value">{node_count}</div><div class="sg-kpi-meta">{k_suspended}: {suspended}</div></article>
-        <article class="sg-kpi"><div class="sg-kpi-label">{groups_title}</div><div class="sg-kpi-value">{group_count}</div><div class="sg-kpi-meta">Symmetric routed_hub ACL</div></article>
+        <article class="sg-kpi"><div class="sg-kpi-label">{groups_title}</div><div class="sg-kpi-value">{group_count}</div><div class="sg-kpi-meta">{mutual}</div></article>
         <article class="sg-kpi"><div class="sg-kpi-label">{k_exports}</div><div class="sg-kpi-value">{exported}</div><div class="sg-kpi-meta">{subnet}</div></article>
       </section>
       {create_node_panel}
@@ -1267,21 +1337,23 @@ pub fn render_nodes(
       <section class="sg-panel">
           <div class="sg-panel-head">
             <h2>{nodes_title}</h2>
-            <span class="sg-muted">{node_count} nodes · Rename/retype preserves IP &amp; PSK</span>
+            <span class="sg-muted" data-count>{node_count}</span>
           </div>
-          <div class="sg-table-wrap"><table class="sg-table sg-nodes-table">
+          <div class="sg-table-wrap"><table class="sg-table sg-nodes-table" data-diagnostics="{diagnostics}">
             <thead><tr><th class="sg-num">#</th><th>{h_node}</th><th>{h_type}</th><th>{h_ip}</th><th class="sg-num">MTU</th><th>{h_exports}</th><th>{h_status}</th><th class="sg-th-actions">{h_actions}</th></tr></thead>
             <tbody>{node_rows}</tbody>
           </table></div>
           <p class="sg-status" data-bundle-status aria-live="polite"></p>
       </section>"#,
             k_nodes = tt("Managed nodes", "受管节点"),
+            mutual = tt("Two-way access within groups", "组内双向互通"),
             k_suspended = tt("Suspended", "已暂停"),
+            diagnostics = current.access().allows(OperatorCapability::Diagnostics),
             k_exports = tt("Exported LAN CIDRs", "导出局域网网段"),
             subnet = escape_html(&cfg.ipam.default_hub_subnet),
             h_node = tt("Node", "节点"),
             h_type = tt("Type", "类型"),
-            h_ip = tt("Overlay IP", "Overlay IP"),
+            h_ip = tt("Overlay IP", "虚拟地址"),
             h_exports = tt("Exported LANs", "导出局域网"),
             h_status = tt("Status", "状态"),
             h_actions = tt("Actions", "操作"),
@@ -1474,7 +1546,7 @@ pub fn render_hub(
             "",
         ),
         l_cfg = tt("Config file", "配置文件"),
-        l_uds = tt("UDS control socket", "UDS 控制套接字"),
+        l_uds = tt("UDS control socket", "本地控制接口"),
         l_preview = tt("Candidate preview", "候选配置预览"),
         l_peers = tt("active peers", "个活动对等体"),
         l_nopsk = tt("zero plaintext PSK in SQLite", "SQLite 中无明文 PSK"),
@@ -1528,7 +1600,7 @@ pub fn render_onboarding(
         ro_notice,
     ) = match locale {
         Locale::En => (
-            "Onboarding & Signed Sync",
+            "Access center · Onboarding & Signed Sync",
             "Device Flow Requests (RFC 8628)",
             "No Device Flow requests yet.",
             "Scoped Pre-Auth Enrollment Tokens",
@@ -1541,10 +1613,10 @@ pub fn render_onboarding(
             "Read-only view (Onboarding capability required to approve requests or manage tokens).",
         ),
         Locale::ZhCn => (
-            "节点接入与签名同步",
-            "Device Flow 零粘贴接入请求（RFC 8628）",
-            "暂无 Device Flow 接入请求。",
-            "作用域预授权令牌（Pre-Auth Tokens）",
+            "接入中心 · 节点接入与签名同步",
+            "设备授权申请",
+            "暂无设备接入请求。",
+            "预授权令牌",
             "尚未签发预授权令牌。",
             "Hub Ed25519 配置签名公钥",
             "批准",
@@ -1582,10 +1654,10 @@ pub fn render_onboarding(
                     </tr>"#,
                     escape_html(&r.user_code),
                     escape_html(&r.requested_name),
-                    escape_html(r.node_type.as_str()),
+                    escape_html(type_caption(r.node_type, locale)),
                     escape_html(r.reserved_overlay_ip.as_deref().unwrap_or("-")),
                     escape_html(&r.underlay_subnets.join(", ")),
-                    state_badge(&r.state),
+                    enrollment_badge(&r.state, locale),
                 )
             })
             .collect::<Vec<_>>()
@@ -1633,7 +1705,7 @@ pub fn render_onboarding(
               <p class="sg-status" data-enrtok-status aria-live="polite"></p>
               </div>
             </details>"#,
-            type_options = node_type_options(),
+            type_options = node_type_options(locale),
             l_type = tt("Node type", "节点类型"),
             l_uses = tt("Max uses", "最大使用次数"),
             l_ttl = tt("TTL (seconds)", "有效期（秒）"),
@@ -1658,7 +1730,7 @@ pub fn render_onboarding(
                 } else {
                     "active"
                 };
-                let status_html = state_badge(status);
+                let status_html = enrollment_badge(status, locale);
                 let revoke_btn = if can_onboard && t.revoked_at.is_none() {
                     format!(
                         r#"<button type="button" class="sg-btn sg-btn-sm sg-btn-danger" data-revoke-enrtok="{}">{revoke_lbl}</button>"#,
@@ -1678,7 +1750,7 @@ pub fn render_onboarding(
                         <td class="sg-cell-actions">{revoke_btn}</td>
                     </tr>"#,
                     escape_html(&t.id),
-                    escape_html(t.node_type.as_str()),
+                    escape_html(type_caption(t.node_type, locale)),
                     escape_html(t.lan_group_id.as_deref().unwrap_or("-")),
                     t.used_count,
                     t.max_uses,
@@ -1699,7 +1771,7 @@ pub fn render_onboarding(
         title,
         tt(
             "Approve RFC 8628 device requests, issue scoped pre-auth tokens and pin the Hub signing key.",
-            "审批 RFC 8628 设备接入请求、签发作用域预授权令牌，并核对 Hub 签名公钥。",
+            "选择接入方式，或在下方处理设备申请、管理令牌与核对签名公钥。",
         ),
         "",
     );
@@ -1727,6 +1799,45 @@ pub fn render_onboarding(
     let key_id = escape_html(signing_key_id);
     let pub_key = escape_html(signing_public_key);
     let show_qr = enrollment && can_onboard;
+    let mut access = String::new();
+    if can_onboard && tab.unwrap_or("device-flow") == "device-flow" {
+        let lang = locale.html_lang();
+        let mut task = |url: &str, title: &str, hint: &str| {
+            access.push_str(&format!(
+                r#"<a href="/console/{url}"><strong>{title} ↗</strong><span>{hint}</span></a>"#
+            ));
+        };
+        task(
+            &format!("nodes?lang={lang}#provision-node"),
+            tt("Add network node", "添加网络节点"),
+            tt("Servers, routers and hosts", "接入服务器、电脑或路由器"),
+        );
+        if show_qr {
+            if !applications.is_empty() && operator.access_level == OperatorLevel::Admin {
+                task(
+                    &format!("applications?lang={lang}#pair"),
+                    tt("Pair service node", "配对服务节点"),
+                    tt("Use a code from the service", "输入服务端提供的配对码"),
+                );
+            }
+            task(
+                &format!("applications?lang={lang}#issue"),
+                tt("Add app device", "添加应用设备"),
+                tt("Authorize by QR code", "选择服务并生成授权二维码"),
+            );
+        }
+        task(
+            &format!("sublink?lang={lang}"),
+            tt("Connect SubLink", "接入移动管理端"),
+            tt("Manage this console on mobile", "通过手机监控与诊断网络"),
+        );
+        task(
+            &format!("onboarding?lang={lang}&amp;tab=tokens"),
+            tt("Automate enrollment", "自动化接入"),
+            tt("Issue scoped tokens", "签发批量部署令牌"),
+        );
+        access = format!(r#"<nav id="access" class="sg-tasks">{access}</nav>"#);
+    }
     let tab = if show_qr && tab == Some("qr") {
         "qr"
     } else {
@@ -1739,7 +1850,7 @@ pub fn render_onboarding(
         &[
             TabItem {
                 key: "device-flow",
-                label: tt("Device Flow", "Device Flow 接入"),
+                label: tt("Device approvals", "设备审批"),
                 count: Some(pending),
             },
             TabItem {
@@ -1752,7 +1863,7 @@ pub fn render_onboarding(
                 label: if applications.is_empty() {
                     tt("Scan to join", "扫码接入")
                 } else {
-                    tt("Application pairing", "应用配对")
+                    tt("Applications", "应用管理")
                 },
                 count: None,
             },
@@ -1826,6 +1937,7 @@ pub fn render_onboarding(
 
     let body = format!(
         r#"{pagehead}
+{access}
 {tabs}
 {panel}"#
     );
@@ -3043,11 +3155,12 @@ fn pairing_panel(
             .collect::<String>();
         let pairing = if operator.access_level == OperatorLevel::Admin {
             format!(
-                r#"<p class="sg-muted">{}</p><form class="sg-form" data-pair autocomplete="off">
+                r#"<details class="sg-disclosure" id="pair"><summary>{}</summary><div class="sg-disclosure-body"><p class="sg-muted">{}</p><form class="sg-form" data-pair autocomplete="off">
                 <label>{}<input name="label" required maxlength="32" pattern="[a-z0-9\-]{{1,32}}" placeholder="node-01"></label>
                 <label>{}<input name="paircode" inputmode="numeric" autocomplete="off" required pattern="[0-9]{{4}}-?[0-9]{{4}}" maxlength="9" placeholder="0000-0000"></label>
                 <button class="sg-btn sg-btn-primary" type="submit" value="pair">{}</button>
-                <button class="sg-btn sg-btn-danger" type="submit" value="reject">{}</button></form>"#,
+                <button class="sg-btn sg-btn-danger" type="submit" value="reject" formnovalidate>{}</button></form></div></details>"#,
+                tt("Pair service node", "配对服务节点"),
                 tt(
                     "Enter the code shown on the node. Compare fingerprints before approving.",
                     "输入节点显示的配对码，批准前请核对两端指纹。"
@@ -3062,30 +3175,30 @@ fn pairing_panel(
         };
         registry = format!(
             r#"<label class="sg-form-inline">{} <select data-application>{options}</select></label>
-            <h3>{}</h3>{pairing}<div class="sg-table-wrap"><table class="sg-table"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody data-nodes></tbody></table></div><h3>{}</h3>"#,
+            <section data-services><h3>{}</h3>{pairing}<div class="sg-table-wrap"><table class="sg-table"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody data-nodes></tbody></table></div></section>"#,
             tt("Application", "应用"),
             tt("Service nodes", "服务节点"),
             tt("Node", "节点"),
             h_state,
             tt("Devices", "设备"),
             h_actions,
-            tt("Device pairing", "设备配对")
         );
     }
     format!(
         r#"<section class="sg-card" data-enrollment>
-        <h2>{}</h2>{registry}<p class="sg-muted">{}</p>
+        <h1>{}</h1>{registry}<p role="status"></p><section data-devices><details class="sg-disclosure" id="issue"><summary>{}</summary><div class="sg-disclosure-body"><p class="sg-muted">{}</p>
         <form class="sg-form" data-issue>
         <label>{}<input name="label" required maxlength="32" pattern="[a-z0-9\-]{{1,32}}" placeholder="device-01"></label>
         <label>{}<select name="target" required></select></label>
         <button type="submit" class="sg-btn sg-btn-primary" disabled>{}</button></form>
-        <p role="status"></p><div data-code></div>
-        <div class="sg-table-wrap"><table class="sg-table"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody></tbody></table></div></section>"#,
+        </div></details><div data-code></div>
+        <div class="sg-table-wrap"><table class="sg-table"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody></tbody></table></div></section></section>"#,
         if applications.is_empty() {
             tt("Service enrollment", "服务接入")
         } else {
-            tt("Application pairing", "应用配对")
+            tt("Applications", "应用管理")
         },
+        tt("Add device", "添加设备"),
         tt(
             "The first device to scan receives access. Keep this code private.",
             "首台扫码设备将获得授权，请勿分享二维码。"
@@ -3108,11 +3221,7 @@ pub fn applications(
     version: &str,
 ) -> String {
     let zh = locale == Locale::ZhCn;
-    let title = if zh {
-        "应用配对"
-    } else {
-        "Application pairing"
-    };
+    let title = if zh { "应用管理" } else { "Applications" };
     let body = if config.applications.is_empty() && config.enrollment_socket.is_none() {
         let hint = if zh {
             "请在服务器配置的 [server.applications] 中登记应用及本地服务套接字，重启后即可配对。"

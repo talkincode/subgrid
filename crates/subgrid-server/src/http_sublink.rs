@@ -12,14 +12,14 @@ use crate::http::{
     ApiError, AppState, extract_locale, require_capability, require_session, verify_csrf,
 };
 use crate::http_m2::ConsoleLangQuery;
+use axum::Json;
 use axum::extract::{Form, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
-use axum::Json;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use qrcode::{EcLevel, QrCode};
 use qrcode::render::svg;
+use qrcode::{EcLevel, QrCode};
 use rand::RngCore;
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use ring::pbkdf2;
@@ -159,7 +159,11 @@ impl OperatorDeviceFlowStore {
         Ok(entry.clone())
     }
 
-    pub fn deny(&mut self, user_code: &str, now: i64) -> Result<OperatorDeviceFlowEntry, &'static str> {
+    pub fn deny(
+        &mut self,
+        user_code: &str,
+        now: i64,
+    ) -> Result<OperatorDeviceFlowEntry, &'static str> {
         self.prune_expired(now);
         let norm = normalize_user_code(user_code);
         let Some(dc) = self.device_code_by_user_code.get(&norm).cloned() else {
@@ -303,10 +307,12 @@ pub async fn api_auth_device_start(
 
     let now = state.now();
     let entry = {
-        let mut df = state.operator_device_flows.lock().expect("device flow lock");
-        df.start(client_name, scope, now).map_err(|msg| {
-            ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests", msg)
-        })?
+        let mut df = state
+            .operator_device_flows
+            .lock()
+            .expect("device flow lock");
+        df.start(client_name, scope, now)
+            .map_err(|msg| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_requests", msg))?
     };
 
     let base_url = detect_console_base_url(&state, &headers);
@@ -335,7 +341,10 @@ pub async fn api_auth_device_poll(
 ) -> Response {
     let now = state.now();
     let poll_state = {
-        let mut df = state.operator_device_flows.lock().expect("device flow lock");
+        let mut df = state
+            .operator_device_flows
+            .lock()
+            .expect("device flow lock");
         df.poll(body.device_code.trim(), now)
     };
     match poll_state {
@@ -396,7 +405,10 @@ pub async fn api_auth_device_list(
     )?;
     let now = state.now();
     let pending = {
-        let mut df = state.operator_device_flows.lock().expect("device flow lock");
+        let mut df = state
+            .operator_device_flows
+            .lock()
+            .expect("device flow lock");
         df.list_pending(now)
     };
     let items: Vec<serde_json::Value> = pending
@@ -470,7 +482,10 @@ fn approve_device_flow_internal(
     };
 
     let approve_res = {
-        let mut df = state.operator_device_flows.lock().expect("device flow lock");
+        let mut df = state
+            .operator_device_flows
+            .lock()
+            .expect("device flow lock");
         df.approve(
             user_code,
             issued.raw_token,
@@ -519,7 +534,10 @@ fn deny_device_flow_internal(
 ) -> Result<(), ApiError> {
     let now = state.now();
     let res = {
-        let mut df = state.operator_device_flows.lock().expect("device flow lock");
+        let mut df = state
+            .operator_device_flows
+            .lock()
+            .expect("device flow lock");
         df.deny(user_code, now)
     };
     match res {
@@ -627,7 +645,10 @@ pub fn encrypt_sublink_envelope(
         ciphertext: URL_SAFE_NO_PAD.encode(&in_out),
     };
     let env_json = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
-    let uri = format!("sublink://v1/{}", URL_SAFE_NO_PAD.encode(env_json.as_bytes()));
+    let uri = format!(
+        "sublink://v1/{}",
+        URL_SAFE_NO_PAD.encode(env_json.as_bytes())
+    );
     Ok((envelope, uri))
 }
 
@@ -786,12 +807,10 @@ fn generate_node_sublink_bundle(
         )
     })?;
     let (envelope, uri) =
-        encrypt_sublink_envelope(&payload_bytes, passphrase, SUBLINK_KDF_ITERATIONS).map_err(
-            |msg| ApiError::new(StatusCode::BAD_REQUEST, "invalid_passphrase", msg),
-        )?;
-    let qr_svg = render_qr_svg(&uri).map_err(|msg| {
-        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "qr_failed", msg)
-    })?;
+        encrypt_sublink_envelope(&payload_bytes, passphrase, SUBLINK_KDF_ITERATIONS)
+            .map_err(|msg| ApiError::new(StatusCode::BAD_REQUEST, "invalid_passphrase", msg))?;
+    let qr_svg = render_qr_svg(&uri)
+        .map_err(|msg| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "qr_failed", msg))?;
     Ok((nws.node, envelope, uri, qr_svg))
 }
 
@@ -910,7 +929,11 @@ pub async fn console_sublink_generate_qr(
             Some("CSRF verification failed; please refresh and try again."),
         );
     }
-    if !session.operator.access().allows(OperatorCapability::Onboarding) {
+    if !session
+        .operator
+        .access()
+        .allows(OperatorCapability::Onboarding)
+    {
         return render_sublink_console_response(
             &state,
             &session,
@@ -979,7 +1002,9 @@ pub async fn console_sublink_generate_qr(
             &headers,
             locale,
             None,
-            Some("Failed to generate encrypted QR bundle; verify passphrase (min 4 chars) and node state."),
+            Some(
+                "Failed to generate encrypted QR bundle; verify passphrase (min 4 chars) and node state.",
+            ),
         ),
     }
 }
@@ -1001,7 +1026,10 @@ pub async fn console_sublink_device_approve(
     };
     let lang = form.lang.as_deref().unwrap_or("zh-CN");
     if constant_time_eq_str(&form._csrf, &session.csrf_token)
-        && session.operator.access().allows(OperatorCapability::Diagnostics)
+        && session
+            .operator
+            .access()
+            .allows(OperatorCapability::Diagnostics)
     {
         let _ = approve_device_flow_internal(&state, &session, &user_code);
     }
@@ -1019,7 +1047,10 @@ pub async fn console_sublink_device_deny(
     };
     let lang = form.lang.as_deref().unwrap_or("zh-CN");
     if constant_time_eq_str(&form._csrf, &session.csrf_token)
-        && session.operator.access().allows(OperatorCapability::Diagnostics)
+        && session
+            .operator
+            .access()
+            .allows(OperatorCapability::Diagnostics)
     {
         let _ = deny_device_flow_internal(&state, &session, &user_code);
     }
@@ -1043,7 +1074,10 @@ fn render_sublink_console_response(
     let console_qr_svg = render_qr_svg(&console_qr_uri).unwrap_or_default();
 
     let pending = {
-        let mut df = state.operator_device_flows.lock().expect("device flow lock");
+        let mut df = state
+            .operator_device_flows
+            .lock()
+            .expect("device flow lock");
         df.list_pending(now)
     };
     let nodes = {
@@ -1058,8 +1092,8 @@ fn render_sublink_console_response(
         r#"<div class="sg-pagehead"><div><h1>{}</h1><p class="sg-sub">{}</p></div></div>"#,
         t("SubLink Mobile Companion", "SubLink 移动端接入"),
         t(
-            "Pair the SubLink Android app over the private Subnetra overlay, approve GitHub-style Device Flow sessions, and generate passphrase-encrypted mobile Spoke QR codes.",
-            "通过 Subnetra 内网扫码接入 SubLink Android 客户端、批准类 GitHub 的 Device Flow 设备授权，以及生成密码加密的移动 Spoke 二维码。"
+            "Approve mobile monitoring and diagnostics here. To join the network, use an encrypted node code. For access to an application, open Applications.",
+            "授权手机监控与诊断网络，或为手机生成加密的网络配置。若要使用应用服务，请前往应用管理。"
         )
     ));
 
@@ -1073,7 +1107,7 @@ fn render_sublink_console_response(
     // Section 1: Pending Device Flow Approvals
     body.push_str(&format!(
         r#"<section class="sg-card"><h2>{}</h2><p class="sg-muted">{}</p>"#,
-        t("Pending Device Authorizations (RFC 8628)", "待批准的设备授权请求（Device Flow）"),
+        t("Pending Device Authorizations (RFC 8628)", "待审批的移动管理请求"),
         t(
             "Verify the 8-character code displayed on SubLink before approving read-only monitoring & diagnostics access.",
             "请核对 SubLink 手机端显示的 8 位授权码，确认无误后点击批准（授予监控与诊断会话）。"
@@ -1084,7 +1118,7 @@ fn render_sublink_console_response(
             r#"<p class="sg-empty">{}</p>"#,
             t(
                 "No pending SubLink device authorization requests. Refresh this page after starting Device Flow on your phone.",
-                "当前没有待批准的 SubLink 设备授权请求。在手机端发起 Device Flow 认证后刷新本页即可看到授权码。"
+                "暂无待审批请求。请先在手机上申请管理授权，然后刷新本页核对授权码。"
             )
         ));
     } else {
@@ -1156,7 +1190,7 @@ fn render_sublink_console_response(
         title = t("Console Pairing QR (Private Overlay Only)", "管理控制台扫码接入（仅限内网）"),
         desc = t(
             "Open SubLink → Console → Scan Console QR to bind this private control plane and start Device Flow.",
-            "打开 SubLink → 控制台 → 扫码接入控制台，即可自动绑定本内网控制面与 TLS 证书指纹并发起 Device Flow。"
+            "打开 SubLink → 控制台 → 扫码接入控制台，即可自动绑定本内网控制面与 TLS 证书指纹并发起管理授权申请。"
         ),
         svg = console_qr_svg,
         url_label = t("Private Console URL", "内网控制台地址"),
@@ -1168,7 +1202,11 @@ fn render_sublink_console_response(
     ));
 
     // Section 3: Encrypted Mobile Spoke QR Generator
-    if session.operator.access().allows(OperatorCapability::Onboarding) {
+    if session
+        .operator
+        .access()
+        .allows(OperatorCapability::Onboarding)
+    {
         let mut options = String::new();
         for n in &nodes {
             options.push_str(&format!(
@@ -1198,13 +1236,13 @@ fn render_sublink_console_response(
                 </label>
                 <button type="submit" class="sg-btn sg-btn-primary">{btn}</button>
               </form>"#,
-            title = t("Generate Encrypted Spoke QR", "生成移动 Spoke 加密配置二维码"),
+            title = t("Generate Encrypted Spoke QR", "生成手机入网二维码"),
             desc = t(
                 "Encrypts the selected node's Subnetra configuration with PBKDF2-HMAC-SHA256 + AES-256-GCM. SubLink will prompt for this passphrase to confirm.",
-                "使用 PBKDF2-HMAC-SHA256 + AES-256-GCM 对所选节点的 Subnetra 配置进行加密，SubLink 扫码或导入时必须输入此密码确认。"
+                "用密码加密所选节点的网络配置。手机扫码或导入时需要输入同一密码，请单独传递密码。"
             ),
             csrf = escape_html(&session.csrf_token),
-            node_label = t("Select Spoke Node", "选择 Spoke 节点"),
+            node_label = t("Select Spoke Node", "选择网络节点"),
             pass_label = t("Encryption Passphrase", "配置加密密码"),
             pass_ph = t("At least 4 characters", "至少 4 位密码"),
             inc_label = t("Embed private Console URL & TLS fingerprint", "内嵌内网控制台地址与 TLS 证书指纹"),

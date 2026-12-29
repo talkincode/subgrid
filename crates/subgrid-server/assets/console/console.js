@@ -3,6 +3,7 @@
 (() => {
   const themeKey = "subgrid.console.theme";
   const root = document.documentElement;
+  const language = "?lang=" + encodeURIComponent(root.lang);
   const toggle = document.querySelector("[data-theme-toggle]");
 
   function applyTheme(value) {
@@ -102,7 +103,7 @@
     loginForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       const fd = new FormData(loginForm);
-      if (authStatus) authStatus.textContent = "Signing in…";
+      if (authStatus) authStatus.textContent = pkMsg("Signing in…","正在登录…");
       const res = await fetch("/api/v1/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -112,7 +113,7 @@
         }),
       });
       if (res.ok) {
-        window.location.href = "/console/";
+        window.location.href = "/console/" + language;
       } else {
         const data = await res.json().catch(() => ({}));
         if (authStatus) authStatus.textContent = data.error || "Authentication failed";
@@ -155,7 +156,7 @@
           }),
         });
         if (finRes.ok) {
-          window.location.href = "/console/";
+          window.location.href = "/console/" + language;
         } else {
           const err = await finRes.json().catch(() => ({}));
           if (authStatus) authStatus.textContent = err.error || "Passkey login failed";
@@ -278,91 +279,372 @@
     });
   });
 
+  // Keep user-provided names and provider messages out of HTML parsing.
+  function el(tag, text, cls) {
+    const item = document.createElement(tag);
+    if (text != null) item.textContent = text;
+    if (cls) item.className = cls;
+    return item;
+  }
+  function action(title, run, cls = "sg-btn") {
+    const item = el("button", title, cls);
+    item.type = "button";
+    item.onclick = run;
+    return item;
+  }
+  function field(tag, title) {
+    const item = el(tag);
+    item.setAttribute("aria-label", title);
+    if (tag === "input") {
+      item.type = "search";
+      item.placeholder = title;
+    } else item.add(new Option(title, ""));
+    return item;
+  }
+  function cards(table) {
+    const headers = [...table.tHead.rows[0].cells].map(th => th.textContent);
+    table.classList.add("sg-cards");
+    for (const row of table.tBodies[0].rows) {
+      for (const cell of row.cells) {
+        if (cell.colSpan === 1) cell.dataset.caption = headers[cell.cellIndex];
+      }
+    }
+  }
+
+  if (document.querySelector("#access, [data-create-enrtok-form], #create-group, [data-df-status], [data-group-status]")) {
+    for (const table of document.querySelectorAll(".sg-main table.sg-table")) {
+      if (!table.closest("[data-enrollment]") && table.tHead) cards(table);
+    }
+  }
   const createNodeForm = document.querySelector("[data-create-node-form]");
   const nodeStatus = document.querySelector("[data-node-status]");
+  const nodeTable = document.querySelector(".sg-nodes-table");
+
+  const deployFormats = [
+    ["linux-systemd","Linux · systemd"], ["openwrt","OpenWrt"],
+    ["routeros_rsc","MikroTik · RouterOS"], ["json",pkMsg("Other · JSON","其他平台 · JSON")]
+  ];
   if (createNodeForm) {
-    createNodeForm.addEventListener("submit", async (e) => {
+    const form = createNodeForm;
+    const name = form.elements.name;
+    const platform = field("select", pkMsg("Choose platform","选择部署平台"));
+    for (const [value, text] of deployFormats) platform.add(new Option(text,value));
+    const intro = el("div",null,"sg-steps");
+    const type = form.elements.node_type;
+    const caption = el("label",pkMsg("Deployment platform","部署平台"));
+    caption.append(platform);
+    intro.append(el("strong",pkMsg("1  Choose device","1  选择设备")),type.closest("label"),caption);
+    form.prepend(intro,el("strong",pkMsg("2  Network settings","2  网络信息")));
+    const exportsField = form.elements.exports;
+    const exportHint = el("small",pkMsg("Application nodes cannot export LANs.","应用节点不能共享局域网网段。"),"sg-muted");
+    exportsField.after(exportHint);
+    function syncType() {
+      exportsField.disabled = type.value === "application";
+      exportHint.hidden = !exportsField.disabled;
+    }
+    type.onchange = syncType;
+    syncType();
+    const rule = pkMsg("Start with a lowercase letter. Use up to 32 lowercase letters, digits, - or _. The name hub is reserved.",
+      "以小写字母开头，可用小写字母、数字、连字符和下划线，最多 32 位。hub 为保留名称。");
+    name.after(el("small",rule,"sg-muted"));
+    name.maxLength = 32;
+    name.oninput = () => name.setCustomValidity("");
+    if (location.hash === "#provision-node") {
+      form.closest("details").open = true;
+      type.focus();
+    }
+    form.addEventListener("submit", async e => {
       e.preventDefault();
-      const fd = new FormData(createNodeForm);
-      const rawExports = String(fd.get("exports") || "").trim();
-      const exportsList = rawExports
-        ? rawExports.split(",").map((s) => s.trim()).filter(Boolean)
-        : [];
-      const res = await fetch("/api/v1/nodes", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": csrfToken(),
-        },
-        body: JSON.stringify({
-          name: String(fd.get("name") || "").trim(),
-          display_name: String(fd.get("display_name") || "").trim(),
-          node_type: String(fd.get("node_type") || "general_host"),
-          exports: exportsList,
-        }),
-      });
-      if (res.ok) window.location.reload();
-      else if (nodeStatus) {
-        const err = await res.json().catch(() => ({}));
-        nodeStatus.textContent = err.error || "Failed to create node";
+      const value = name.value.trim();
+      if (!/^[a-z][a-z0-9_-]{0,31}$/.test(value) || value === "hub") {
+        name.setCustomValidity(rule);
+        name.reportValidity();
+        return;
       }
+      const submit = form.querySelector("button[type=submit]");
+      if (submit.disabled) return;
+      submit.disabled = true;
+      nodeStatus.textContent = pkMsg("Creating node…","正在创建节点…");
+      try {
+        const res = await fetch("/api/v1/nodes", {
+          method: "POST", headers: {"Content-Type":"application/json","X-CSRF-Token":csrfToken()},
+          body: JSON.stringify({name:value, display_name:form.elements.display_name.value.trim(),
+            node_type:type.value, exports:exportsField.disabled ? [] : exportsField.value.split(",").map(s=>s.trim()).filter(Boolean)})
+        });
+        const result = await res.json();
+        if (!res.ok) {
+          nodeStatus.textContent = pkMsg("Check the name and exported networks. ","请检查名称是否重复以及共享网段是否正确。") + (result.message || result.error || "");
+          return;
+        }
+        history.replaceState(null,"",location.pathname + language + "#deploy/" + encodeURIComponent(result.node.id) + "/" + platform.value);
+        location.reload();
+      } catch {
+        nodeStatus.textContent = pkMsg("Result unknown. Refresh the node list before retrying.","无法确认创建结果，请先刷新节点列表再重试。");
+      } finally { submit.disabled = false; }
     });
   }
 
-  document.querySelectorAll("[data-toggle-node]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.getAttribute("data-toggle-node");
-      const enabled = btn.getAttribute("data-next-enabled") === "true";
-      const res = await fetch("/api/v1/nodes/" + encodeURIComponent(id), {
-        method: "PATCH",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": csrfToken(),
-        },
-        body: JSON.stringify({ enabled }),
-      });
-      if (res.ok) window.location.reload();
-    });
-  });
-
-  document.querySelectorAll("[data-delete-node]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = btn.getAttribute("data-delete-node");
-      if (!window.confirm("Delete this node and quarantine its overlay IP?")) return;
-      const res = await fetch("/api/v1/nodes/" + encodeURIComponent(id), {
-        method: "DELETE",
-        headers: { "X-CSRF-Token": csrfToken() },
-      });
-      if (res.ok) window.location.reload();
-      else if (nodeStatus) {
-        const err = await res.json().catch(() => ({}));
-        nodeStatus.textContent = err.error || "Failed to delete node";
+  if (nodeTable) {
+    const table = nodeTable;
+    const rows = Array.from(table.querySelectorAll("[data-node-id]"));
+    const canRead = table.dataset.diagnostics === "true";
+    const count = document.querySelector("[data-count]");
+    const wrap = table.parentElement;
+    const search = field("input",pkMsg("Name, IP or ID","搜索名称、地址或 ID"));
+    const kind = field("select",pkMsg("All types","全部类型"));
+    const state = field("select",pkMsg("All states","全部状态"));
+    const sort = field("select",pkMsg("Peer order","按节点编号"));
+    const toolbar = el("div",null,"sg-tools");
+    count.setAttribute("aria-live","polite");
+    const empty = el("p",pkMsg("No matches. Clear the filters to see all nodes.","没有匹配的节点，可清除筛选查看全部。"),"sg-muted");
+    const health = el("span",null,"sg-muted");
+    const snapshots = new Map();
+    const labels = {online:pkMsg("Online","在线"),offline:pkMsg("Offline","离线"),
+      degraded:pkMsg("Degraded","降级"),unknown:pkMsg("Unknown","未知")};
+    sort.add(new Option(pkMsg("Name","按名称"),"name"));
+    if (canRead) {
+      sort.add(new Option(pkMsg("Last seen","最近通信"),"recent"));
+      for (const [value,text] of Object.entries(labels)) state.add(new Option(text,value));
+    }
+    state.add(new Option(pkMsg("Suspended","已暂停"),"suspended"));
+    state.add(new Option(pkMsg("Enabled","未暂停"),"enabled"));
+    function filter() {
+      const q = search.value.trim().toLowerCase();
+      let visible = 0;
+      for (const row of rows) {
+        const d = row.dataset;
+        const suspended = d.state === "suspended";
+        row.hidden = !d.search.includes(q) || (kind.value && d.kind !== kind.value)
+          || (state.value && state.value !== (suspended ? "suspended" : "enabled")
+            && (suspended || state.value !== d.live));
+        if (!row.hidden) visible++;
       }
+      count.textContent = visible + " / " + rows.length;
+      empty.hidden = !!visible;
+      const url = new URL(location.href);
+      for (const [key,input] of Object.entries(fields)) {
+        if (input.value) url.searchParams.set(key,input.value);
+        else url.searchParams.delete(key);
+      }
+      history.replaceState(null,"",url);
+    }
+    function order() {
+      const seen = r => snapshots.get(r.dataset.nodeId)?.node.last_seen_at || 0;
+      const ordered = rows.slice().sort((a,b) => {
+        if (sort.value === "name") return a.cells[1].textContent.localeCompare(b.cells[1].textContent);
+        if (sort.value === "recent") return seen(b) - seen(a);
+        return Number(a.cells[0].textContent) - Number(b.cells[0].textContent);
+      });
+      for (const row of ordered) table.tBodies[0].append(row);
+      filter();
+    }
+    const dialog = el("dialog",null,"sg-detail");
+    dialog.setAttribute("aria-labelledby","sg-node-heading");
+    document.body.append(dialog);
+    let timer;
+    let current;
+    const live = el("div",null,"sg-live");
+    const liveMessage = el("p",null,"sg-muted");
+    const feedback = document.querySelector("[data-bundle-status]");
+    function stamp(seconds) {
+      return seconds ? new Date(seconds*1000).toLocaleString(root.lang) : "—";
+    }
+    function showLive() {
+      if (!current || !canRead) return;
+      const item = snapshots.get(current.dataset.nodeId);
+      const snap = item?.latest_snapshot;
+      live.replaceChildren(el("strong",(current.dataset.wizard ? "4  " : "") + pkMsg("Check connection","验证连接")));
+      if (!snap) live.append(el("p",pkMsg("No telemetry yet. Check deployment and refresh.","暂无采样，请检查部署情况后刷新。")));
+      else {
+        live.append(el("p",labels[item.liveness_state] + " · " + pkMsg("Sampled ","采样时间 ") + stamp(snap.captured_at)),
+          el("p",pkMsg("Last seen ","最近通信 ") + stamp(item.node.last_seen_at)),
+          el("p","↑ " + snap.tx_bytes.toLocaleString() + " B   ↓ " + snap.rx_bytes.toLocaleString() + " B"));
+        if (item.liveness_state !== "online") live.append(el("p",snap.suggested_action));
+      }
+      const link = el("a",pkMsg("Link diagnostics ↗","链路诊断 ↗"));
+      link.href = "/console/diagnostics" + language;
+      live.append(action(pkMsg("Refresh","刷新"),refreshHealth),link);
+    }
+    let checking = false;
+    async function refreshHealth() {
+      if (!canRead || checking || !rows.length) return;
+      checking = true;
+      try {
+        const row = current;
+        const single = row && snapshots.size > 0;
+        const url = single ? "/api/v1/diagnostics/nodes/" + encodeURIComponent(row.dataset.nodeId) + "?history_limit=1&probe_limit=1"
+          : "/api/v1/diagnostics/overview";
+        const res = await fetch(url,{cache:"no-store"});
+        if (!res.ok) throw new Error();
+        const data = await res.json();
+        if (single) {
+          snapshots.set(data.node.id,{...data,liveness_state:data.latest_snapshot?.liveness_state || "unknown"});
+        } else {
+          snapshots.clear();
+          for (const item of data.nodes) snapshots.set(item.node.id,item);
+        }
+        for (const row of rows) {
+          const d = row.dataset;
+          d.live = snapshots.get(d.nodeId)?.liveness_state || "unknown";
+          if (d.state === "suspended") continue;
+          const badge = row.cells[6].querySelector(".sg-badge");
+          badge.textContent = labels[d.live];
+          badge.className = "sg-badge " + (d.live === "online" ? "sg-good" : d.live === "offline" ? "sg-bad" : "sg-warn");
+        }
+        health.textContent = liveMessage.textContent = "";
+        if (sort.value === "recent") order(); else filter();
+        showLive();
+      } catch {
+        health.textContent = pkMsg("Refresh failed. Data may be stale.","状态刷新失败，显示的可能是旧数据。");
+        liveMessage.textContent = health.textContent;
+      } finally { checking = false; }
+    }
+    function details(row, platform) {
+      current = row;
+      const d = row.dataset;
+      const actions = row.querySelector(".sg-actions");
+      const deploying = platform !== undefined;
+      d.wizard = deploying ? "yes" : "";
+      const heading = el("h2", (deploying ? pkMsg("Created · ","已创建 · ") : "") + row.cells[1].querySelector("strong").textContent);
+      heading.id = "sg-node-heading";
+      const head = el("div",null,"sg-panel-head");
+      head.append(heading,action(pkMsg("Close","关闭"),()=>dialog.close()));
+      const facts = el("dl",null,"sg-facts");
+      facts.append(el("dt","ID"),el("dd",d.nodeId),
+        el("dt",pkMsg("Config / key version","配置 / 密钥版本")),el("dd",d.config+" / "+d.key));
+      for (const i of [1,2,3,4,5]) {
+        facts.append(el("dt",row.cells[i].dataset.caption),el("dd",row.cells[i].innerText || row.cells[i].textContent));
+      }
+      const info = el("details",null,"sg-disclosure");
+      info.open = !deploying;
+      facts.classList.add("sg-disclosure-body");
+      info.append(el("summary",row.cells[3].textContent + " · " + row.cells[2].textContent),facts);
+      dialog.replaceChildren(head,info);
+      const bundles = actions.querySelector(".sg-bundle-group");
+      if (bundles) {
+        dialog.append(el("strong",(deploying ? "3  " : "") + pkMsg("Deploy configuration","部署配置")),
+          el("p",pkMsg("Download once, install on the node, then review any pending Hub changes.",
+          "配置包仅可下载一次。请在目标设备上安装，再检查 Hub 是否需要应用变更。"),"sg-muted"));
+        for (const btn of bundles.querySelectorAll("button")) {
+          const format = btn.dataset.bundleFormat;
+          btn.classList.toggle("sg-btn-primary",format === platform);
+          btn.textContent = deployFormats.find(([value])=>value===format)?.[1] || format;
+        }
+        dialog.append(bundles);
+      }
+      const hub = el("a",pkMsg("Review Hub configuration ↗","检查 Hub 配置 ↗"));
+      hub.href = "/console/hub" + language;
+      dialog.append(hub);
+      const security = document.querySelector("[data-link-security]");
+      const target = security?.querySelector("[data-link-target]");
+      if (target && Array.from(target.options).some(opt=>opt.value===d.nodeId)) {
+        dialog.append(action(pkMsg("Manage access and keys","管理访问与密钥"),()=>{
+          dialog.close();
+          security.open = true;
+          target.value = d.nodeId;
+          target.dispatchEvent(new Event("change"));
+          target.focus();
+        }));
+      }
+      feedback.textContent = "";
+      actions.hidden = false;
+      dialog.append(live,liveMessage,feedback,actions);
+      showLive();
+      dialog.onclose = () => {
+        clearInterval(timer);
+        if (bundles) actions.prepend(bundles);
+        actions.hidden = true; row.cells[7].append(actions);
+        wrap.after(feedback);
+        current = null;
+      };
+      dialog.showModal();
+      if (canRead && platform !== undefined) {
+        let ticks = 0;
+        timer = setInterval(()=>{
+          if (++ticks > 12 || d.live === "online") clearInterval(timer);
+          else if (!document.hidden) refreshHealth();
+        },5000);
+      }
+    }
+    cards(table);
+    const kinds = new Set();
+    for (const row of rows) {
+      const d = row.dataset;
+      d.search = [d.nodeId,row.cells[0].textContent,row.cells[1].textContent,row.cells[3].textContent].join(" ").toLowerCase();
+      d.live = "unknown";
+      if (!kinds.has(d.kind)) {
+        kinds.add(d.kind);
+        kind.add(new Option(row.cells[2].textContent,d.kind));
+      }
+      row.querySelector(".sg-actions").hidden = true;
+      row.cells[7].append(action(pkMsg("Details","详情"),()=>details(row)));
+    }
+    const fields = {q:search,kind,state,sort};
+    const params = new URLSearchParams(location.search);
+    for (const [key,input] of Object.entries(fields)) {
+      input.value = params.get(key) || "";
+      input.oninput = input === sort ? order : filter;
+    }
+    toolbar.append(search,kind,state,sort,action(pkMsg("Clear","清除筛选"),()=>{
+      for (const input of Object.values(fields)) input.value = "";
+      order();
+    }));
+    if (canRead) toolbar.append(action(pkMsg("Refresh","刷新"),refreshHealth),health);
+    if (rows.length) {
+      wrap.before(toolbar,empty);
+      order();
+      refreshHealth();
+    }
+    const [,id,preferred] = location.hash.split("/");
+    if (location.hash.startsWith("#deploy/")) {
+      const row = rows.find(r=>encodeURIComponent(r.dataset.nodeId) === id);
+      history.replaceState(null,"",location.pathname+location.search);
+      if (row) details(row,preferred);
+    }
+  }
+  for (const btn of document.querySelectorAll("[data-toggle-node], [data-delete-node]")) {
+    btn.addEventListener("click", async () => {
+      const remove = btn.hasAttribute("data-delete-node");
+      const id = btn.dataset.deleteNode || btn.dataset.toggleNode;
+      const enabled = btn.dataset.nextEnabled === "true";
+      if (remove && !window.confirm(pkMsg("Delete this node and quarantine its overlay IP?", "确认删除此节点并暂时隔离其虚拟地址？"))) return;
+      const controls = btn.parentElement.querySelectorAll("button");
+      controls.forEach(b=>b.disabled = true);
+      try {
+        const res = await fetch("/api/v1/nodes/" + encodeURIComponent(id), {
+          method: remove ? "DELETE" : "PATCH",
+          headers: {"Content-Type":"application/json","X-CSRF-Token":csrfToken()},
+          body: remove ? undefined : JSON.stringify({enabled})
+        });
+        if (res.ok) window.location.reload();
+        else bundleStatus.textContent = pkMsg("Check permissions and node dependencies.","操作失败，请检查权限和节点依赖。");
+      } catch {
+        bundleStatus.textContent = pkMsg("Check node state before retrying.","连接中断，请先刷新并核对节点状态。");
+      } finally { controls.forEach(b=>b.disabled = false); }
     });
-  });
+  }
 
   const bundleStatus = document.querySelector("[data-bundle-status]");
   document.querySelectorAll("[data-issue-bundle]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const id = btn.getAttribute("data-issue-bundle");
       const format = btn.getAttribute("data-bundle-format") || "json";
-      const res = await fetch("/api/v1/nodes/" + encodeURIComponent(id) + "/bundles", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-CSRF-Token": csrfToken(),
-        },
-        body: JSON.stringify({ format }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data.download_url) {
-        if (bundleStatus) {
-          bundleStatus.textContent = "One-time bundle ready (single download): " + data.download_url;
-        }
+      if (btn.disabled) return;
+      btn.disabled = true;
+      bundleStatus.textContent = pkMsg("Preparing download…","正在准备下载…");
+      try {
+        const res = await fetch("/api/v1/nodes/" + encodeURIComponent(id) + "/bundles", {
+          method: "POST",
+          headers: {"Content-Type":"application/json", "X-CSRF-Token":csrfToken()},
+          body: JSON.stringify({ format }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.download_url) throw new Error();
+        bundleStatus.textContent = pkMsg("One-time download requested. Check your downloads.","已请求一次性下载，请检查浏览器下载记录。");
         window.location.href = data.download_url;
-      } else if (bundleStatus) {
-        bundleStatus.textContent = data.error || "Failed to issue offline bundle";
-      }
+      } catch {
+        bundleStatus.textContent = pkMsg("Download failed. Check node status and permissions.","下载失败，请检查节点状态和操作权限。");
+      } finally { btn.disabled = false; }
     });
   });
 
@@ -390,7 +672,7 @@
       if (res.ok) window.location.reload();
       else if (groupStatus) {
         const err = await res.json().catch(() => ({}));
-        groupStatus.textContent = err.error || "Failed to create LAN group";
+        groupStatus.textContent = err.error || pkMsg("Failed to create LAN group","创建失败，请检查成员节点和组名。");
       }
     });
   }
@@ -543,7 +825,7 @@
       if (res.ok) window.location.reload();
       else if (dfStatus) {
         const err = await res.json().catch(() => ({}));
-        dfStatus.textContent = err.error || "Failed to approve request";
+        dfStatus.textContent = err.error || pkMsg("Failed to approve request","设备审批失败，请确认申请是否仍然有效。");
       }
     });
   });
@@ -558,7 +840,7 @@
       if (res.ok) window.location.reload();
       else if (dfStatus) {
         const err = await res.json().catch(() => ({}));
-        dfStatus.textContent = err.error || "Failed to deny request";
+        dfStatus.textContent = err.error || pkMsg("Failed to deny request","拒绝失败，请刷新后重试。");
       }
     });
   });
@@ -587,10 +869,10 @@
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.token) {
         if (enrTokStatus) {
-          enrTokStatus.textContent = "One-time token (copy now, shown once): " + data.token;
+          enrTokStatus.textContent = pkMsg("One-time token (copy now, shown once): ","令牌只显示一次，请立即复制并妥善保管。 ") + data.token;
         }
       } else if (enrTokStatus) {
-        enrTokStatus.textContent = data.error || "Failed to issue token";
+        enrTokStatus.textContent = data.error || pkMsg("Failed to issue token","签发令牌失败，请核对有效期和使用次数。");
       }
     });
   }
@@ -610,7 +892,7 @@
   const diagStatus = document.querySelector("[data-diag-status]");
   if (diagPollBtn) {
     diagPollBtn.addEventListener("click", async () => {
-      if (diagStatus) diagStatus.textContent = "Polling Hub UDS...";
+      if (diagStatus) diagStatus.textContent = pkMsg("Polling Hub UDS...","正在读取 Hub 状态…");
       const res = await fetch("/api/v1/diagnostics/poll", {
         method: "POST",
         headers: { "X-CSRF-Token": csrfToken() },
@@ -619,7 +901,7 @@
       if (res.ok) {
         window.location.reload();
       } else if (diagStatus) {
-        diagStatus.textContent = data.error || "UDS poll failed";
+        diagStatus.textContent = data.error || pkMsg("UDS poll failed","无法读取 Hub 状态，请检查本地控制接口。");
       }
     });
   }
@@ -948,12 +1230,82 @@
       active: pkMsg("Policy pending or disabled", "策略待确认或已禁用")
     };
 
+    const devices = enrollment.querySelector("[data-devices]");
+    const services = enrollment.querySelector("[data-services]");
+    const issue = form.closest("details");
+    if (!services) issue.open = true;
+    const overview = el("p",null,"sg-muted");
+    const refreshError = el("p",null,"sg-status");
+    refreshError.setAttribute("role","alert");
+    notice.before(refreshError);
+    const tabs = el("div",null,"sg-actions sg-app-tabs");
+    const issueHint = el("p",null,"sg-muted");
+    const search = field("input",pkMsg("Find device","搜索设备"));
+    const byService = field("select",pkMsg("All services","全部服务节点"));
+    const byState = field("select",pkMsg("All states","全部授权状态"));
+    const tools = el("div",null,"sg-tools");
+    const noMatch = el("p",pkMsg("No matching devices.","没有匹配的设备。"),"sg-muted");
+    noMatch.hidden = true;
+    tools.append(search,byService,byState);
+    devices.prepend(issueHint);
+    body.closest(".sg-table-wrap").before(tools,noMatch);
+    function filterDevices() {
+      let hits = 0;
+      for (const row of body.rows) {
+        if (!row.dataset.device) continue;
+        row.hidden = !row.cells[0].textContent.toLowerCase().includes(search.value.trim().toLowerCase())
+          || (byService.value && row.dataset.service !== byService.value)
+          || (byState.value && row.dataset.state !== byState.value);
+        if (!row.hidden) hits++;
+      }
+      noMatch.hidden = hits > 0 || !snapshot?.devices.length;
+    }
+    for (const input of [search,byService,byState]) input.oninput = filterDevices;
+    function showServices(show) {
+      if (!services) return;
+      devices.hidden = show;
+      services.hidden = !show;
+      for (const b of tabs.children) {
+        b.setAttribute("aria-pressed",String(b === tabs.children[Number(show)]));
+      }
+    }
+    if (apps) {
+      if (apps.options.length === 1) {
+        apps.hidden = true;
+        apps.after(el("strong",app()));
+      }
+      services.querySelector("h3").hidden = true;
+      tabs.append(action(pkMsg("Client devices","客户端设备"),()=>showServices(false)),
+        action(pkMsg("Service nodes","服务节点"),()=>showServices(true)));
+    }
+    notice.before(overview,tabs);
+    enrollment.insertBefore(notice,services || devices);
+    function openTask() {
+      showServices(location.hash === "#pair");
+      if (pair && location.hash === "#pair") pair.closest("details").open = true;
+      if (location.hash === "#issue") issue.open = true;
+    }
+    openTask();
+    window.addEventListener("hashchange",openTask);
+    const rule = pkMsg("Use 1–32 lowercase letters, digits or hyphens.","限 1–32 位小写字母、数字或连字符。");
+    for (const input of enrollment.querySelectorAll('input[name="label"]')) {
+      input.title = rule;
+      input.after(el("small",rule,"sg-muted"));
+      input.oninput = () => input.setCustomValidity(input.validity.patternMismatch ? rule : "");
+    }
+    function choices(menu, items) {
+      const value = menu.value;
+      menu.options.length = 1;
+      for (const [id,label] of items) menu.add(new Option(label,id,false,value === id));
+    }
     async function call(path, payload) {
       const res = await fetch(path, payload ? {
         method: "POST", headers: {"Content-Type":"application/json","X-CSRF-Token":csrfToken()},
         body: JSON.stringify(payload), cache: "no-store"
       } : {cache: "no-store"});
       if (res.status === 409) throw new Error(pkMsg("Check the pairing code, name and current selection. Refresh before retrying.", "请核对配对码、名称和当前选择，刷新后重试。"));
+      if (res.status === 401) throw new Error(pkMsg("Sign in again to continue.","会话已过期，请重新登录。"));
+      if (res.status === 503) throw new Error(pkMsg("Service unavailable. Check the provider connection.","服务不可达，请检查应用服务连接。"));
       if (!res.ok) throw new Error(pkMsg("Request failed. Check access and refresh before retrying.", "请求未完成，请检查权限并刷新状态。"));
       return res.json();
     }
@@ -997,7 +1349,28 @@
     function render(data) {
       if (ticket && !data.devices.some(d => d.label === ticket && d.state === "issued")) clearCode();
       if (snapshot && snapshot.revision === data.revision) return;
+      const pending = new Map();
+      for (const row of body.rows) {
+        const value = row.querySelector("select")?.value;
+        if (value) pending.set(row.dataset.device,{value,from:row.dataset.service});
+      }
+      const first = !snapshot;
       snapshot = data;
+      const available = data.services.filter(service=>service.ready).length;
+      overview.textContent = pkMsg("Available services ","可用服务 ") + available + " / " + data.services.length
+        + pkMsg(" · Devices "," · 客户端 ") + data.devices.length
+        + pkMsg(" · Awaiting scan "," · 待扫码 ") + data.devices.filter(d=>d.state === "issued").length;
+      issueHint.textContent = available
+        ? pkMsg("Authorization does not indicate a live connection.","授权状态不代表设备当前在线。")
+        : pkMsg("No service is ready. Check the service connection or pair a node.","暂无可用服务，请检查服务连接或先配对服务节点。");
+      if (first && location.hash !== "#pair" && location.hash !== "#issue") {
+        showServices(!data.services.length);
+        if (pair) pair.closest("details").open = !data.services.length;
+        issue.open = !services || (!data.devices.length && available > 0);
+      }
+      choices(byService,data.services.map(n=>[n.id,n.label]));
+      choices(byState,new Map(data.devices.map(d=>[d.ready ? "authorized" : d.state,
+        d.ready ? pkMsg("Authorized","已授权") : labels[d.state] || d.state])));
       options(target);
       form.querySelector("button").disabled = !!ticket || !data.services.some(s => s.ready);
       body.replaceChildren();
@@ -1012,6 +1385,7 @@
           statusCell(row, service.ready ? pkMsg("Ready","可用") : pkMsg("Unavailable","不可用"), service.ready);
           row.insertCell().textContent = count;
           const actions = row.insertCell();
+          if (!service.ready) actions.textContent = pkMsg("Check service connection","请检查服务连接");
           if (!pair) continue;
           if (service.ready && !current) button(actions, pkMsg("Set default","设为默认"),
             () => mutate("default", service.label, service.id, ""));
@@ -1022,6 +1396,9 @@
       if (!data.devices.length) emptyRow(body, pkMsg("No devices yet.", "尚未添加设备。"));
       for (const d of data.devices) {
         const row = body.insertRow();
+        row.dataset.device = d.id;
+        row.dataset.service = d.target;
+        row.dataset.state = d.ready ? "authorized" : d.state;
         row.insertCell().textContent = d.label;
         row.insertCell().textContent = data.services.find(s => s.id === d.target)?.label || "—";
         statusCell(row, d.ready ? pkMsg("Authorized", "已授权") : labels[d.state] || d.state, d.ready);
@@ -1030,14 +1407,27 @@
           const select = document.createElement("select");
           select.setAttribute("aria-label", pkMsg("New service", "新服务节点"));
           options(select, d.target);
+          const previous = pending.get(d.id);
+          if (previous?.from === d.target && data.services.some(s=>s.id===previous.value && s.ready)) {
+            select.value = previous.value;
+          }
           cell.append(select);
           button(cell, pkMsg("Switch", "切换"), () => {
             if (select.value) mutate("switch", d.label, d.id, select.value);
             else select.focus();
           });
         }
+        if (d.state === "active" && !cell.children.length) {
+          cell.append(el("small",pkMsg("No other service available","暂无其他可用节点"),"sg-muted"));
+        }
+        if (pending.has(d.id) && pending.get(d.id).value !== d.target && !cell.querySelector("select")?.value) {
+          notice.textContent = pkMsg("Service changed. Select a new target.","服务状态已变化，请重新选择目标节点。");
+        }
         if (d.state !== "revoking") button(cell, pkMsg("Revoke", "吊销"), () => mutate("revoke", d.label, d.id, d.target), true);
       }
+      cards(body.closest("table"));
+      if (nodes) cards(nodes.closest("table"));
+      filterDevices();
     }
     async function refresh() {
       if (loading || busy) return;
@@ -1045,8 +1435,13 @@
       try {
         const scope = app();
         const data = await call(endpoint + (scope ? "?application=" + encodeURIComponent(scope) : ""));
-        if (!busy && scope === app()) render(data);
-      } catch (e) { notice.textContent = e.message; }
+        if (!busy && scope === app()) {
+          refreshError.textContent = "";
+          render(data);
+        }
+      } catch (e) {
+        refreshError.textContent = pkMsg("Inventory may be outdated. Retrying… ","清单可能已过期，正在重试。") + e.message;
+      }
       finally { loading = false; }
     }
     async function mutate(action, label, id, node, pin) {
@@ -1060,7 +1455,11 @@
           throw new Error(pkMsg("Verify your passkey first.", "请先完成通行密钥验证。"));
         if (!window.confirm(staged.summary)) return;
         const result = await call("/api/v1/reviews/confirm", {review_token:staged.review_token});
-        if (pair && pin) pair.reset();
+        if (pair && pin) {
+          pair.reset();
+          pair.elements.label.setCustomValidity("");
+          pair.closest("details").open = false;
+        }
         if (action === "default") target.value = "";
         if (result.svg) {
           ticket = label;
@@ -1086,23 +1485,29 @@
     });
     pair?.addEventListener("submit", e => {
       e.preventDefault();
-      mutate(e.submitter?.value || "pair", pair.elements.label.value, "", "",
-        pair.elements.paircode.value.replace("-", ""));
+      const pin = pair.elements.paircode;
+      if (!pin.reportValidity()) return;
+      const mode = e.submitter?.value || "pair";
+      mutate(mode, mode === "reject" ? "" : pair.elements.label.value, "", "",pin.value.replace("-", ""));
     });
     apps?.addEventListener("change", () => {
       snapshot = null;
+      overview.textContent = issueHint.textContent = search.value = "";
+      byService.value = byState.value = "";
       clearCode();
       target.replaceChildren();
       body.replaceChildren();
       nodes.replaceChildren();
       form.reset();
       pair?.reset();
+      for (const input of enrollment.querySelectorAll("input")) input.setCustomValidity("");
       notice.textContent = "";
       refresh();
     });
     window.addEventListener("pagehide", clearCode);
     setInterval(countdown, 1000);
-    setInterval(refresh, 3000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+    setInterval(() => { if (!document.hidden) refresh(); }, 3000);
     refresh();
   }
 

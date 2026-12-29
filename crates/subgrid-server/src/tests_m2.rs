@@ -288,6 +288,28 @@ async fn e2e_m2_node_crud_lan_groups_rbac_csrf_and_review() {
         (nws.psk_ciphertext, psk)
     };
 
+    for (session, writable) in [(&admin_tok, true), (&viewer_tok, false)] {
+        let (status, _, page) = send(
+            &h.app,
+            Method::GET,
+            "/console/nodes?lang=zh-CN&q=gw&kind=network_device",
+            Some(session),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains(&format!(r#"data-node-id="{n1_id}""#)));
+        assert!(page.contains("网络设备"));
+        for marker in [
+            "data-create-node-form",
+            "data-issue-bundle",
+            "data-delete-node",
+        ] {
+            assert_eq!(page.contains(marker), writable, "{marker}");
+        }
+    }
+
     // 5. Failure paths: reject CGNAT, overlapping CIDR, non-canonical CIDR, reserved name.
     for bad in [
         json!({"name": "bad-cgnat", "display_name": "Bad", "node_type": "network_device", "exports": ["100.64.1.0/24"]}),

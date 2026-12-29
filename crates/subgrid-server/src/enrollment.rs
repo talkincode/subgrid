@@ -172,7 +172,8 @@ pub async fn review(
     check_action(&state, &s, &change)?;
     let data = inventory(&state, &s, &app).await?;
     if change.revision != data.revision
-        || !(1..=32).contains(&change.label.len())
+        || (change.label.is_empty() && change.action != "reject")
+        || change.label.len() > 32
         || !change
             .label
             .bytes()
@@ -207,6 +208,9 @@ pub async fn review(
             };
             change.id = field("request")?.to_owned();
             let key = field("fingerprint")?;
+            if change.action == "reject" && change.label.is_empty() {
+                change.label = format!("request-{}", change.id[..16].to_ascii_lowercase());
+            }
             let verb = if change.action == "pair" {
                 "Pair node / 配对节点"
             } else {
