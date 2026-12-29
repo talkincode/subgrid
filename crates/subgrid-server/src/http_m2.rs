@@ -446,8 +446,14 @@ pub async fn api_lan_groups_delete(
 // Hub Reload Status, Direct Reload & Two-Step Review
 // ---------------------------------------------------------------------------
 
+#[derive(serde::Deserialize)]
+pub struct ReloadQuery {
+    compact: Option<bool>,
+}
+
 pub async fn api_hub_reload_status(
     State(state): State<AppState>,
+    Query(query): Query<ReloadQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let session = require_session(&state, &headers)?;
@@ -463,11 +469,23 @@ pub async fn api_hub_reload_status(
         .map_err(ApiError::from_store)?;
     let compiled = reload::compile_hub_config(&store, &state.master_key, &hub.id)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "compile_failed", e))?;
+    let compact = query.compact.unwrap_or(false);
     let snapshots = store
-        .list_reload_snapshots(&hub.id, 20)
+        .list_reload_snapshots(&hub.id, if compact { 1 } else { 20 })
         .map_err(ApiError::from_store)?;
+    drop(store);
+    let preview = reload::preview(&state.cfg.default_hub, hub.config_revision, &compiled)
+        .ok()
+        .map(|(_, view)| view);
+    if compact {
+        return Ok(Json(
+            json!({"preview":preview,"last_status":snapshots.first().map(|s|&s.status)}),
+        )
+        .into_response());
+    }
     Ok(Json(json!({
         "hub": hub,
+        "preview":preview,
         "candidate": {
             "hub_role": compiled.hub_role,
             "peer_count": compiled.peer_count,
@@ -480,6 +498,11 @@ pub async fn api_hub_reload_status(
 
 fn map_reload_err(err: ReloadError) -> ApiError {
     match err {
+        ReloadError::StaleReview => ApiError::new(
+            StatusCode::CONFLICT,
+            "stale_review",
+            "Hub configuration changed. Review again.",
+        ),
         ReloadError::CompileFailed(msg) => {
             ApiError::new(StatusCode::BAD_REQUEST, "compile_failed", msg)
         }
@@ -577,17 +600,20 @@ pub enum M2ReviewMutation {
     },
     HubReload {
         hub_id: String,
+        #[serde(default)]
+        binding: Option<reload::ReviewBinding>,
     },
 }
 
 pub async fn api_nodes_review(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(mutation): Json<M2ReviewMutation>,
+    Json(mut mutation): Json<M2ReviewMutation>,
 ) -> Result<Response, ApiError> {
     let session = require_session(&state, &headers)?;
     verify_csrf(&state, &session, &headers)?;
 
+    let mut preview = None;
     let (action, target_type, target_id, summary) = match &mutation {
         M2ReviewMutation::Management(policy) => {
             crate::guard::authorize(&state, &session, "management.review")?;
@@ -693,13 +719,28 @@ pub async fn api_nodes_review(
                 format!("Delete node {node_id} and quarantine overlay IP"),
             )
         }
-        M2ReviewMutation::HubReload { hub_id } => {
+        M2ReviewMutation::HubReload { hub_id, .. } => {
             require_capability(
                 &state,
                 &session,
                 OperatorCapability::Routing,
                 "hub.reload.review",
             )?;
+            if hub_id != &state.cfg.default_hub.id {
+                return Err(ApiError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_hub",
+                    "Expected the default Hub",
+                ));
+            }
+            let store = state.store.lock().expect("store lock");
+            let hub = store.get_hub(hub_id).map_err(ApiError::from_store)?;
+            let compiled = reload::compile_hub_config(&store, &state.master_key, hub_id)
+                .map_err(|e| map_reload_err(ReloadError::CompileFailed(e)))?;
+            preview = Some(
+                reload::preview(&state.cfg.default_hub, hub.config_revision, &compiled)
+                    .map_err(map_reload_err)?,
+            );
             (
                 "hub.reload",
                 "hub",
@@ -711,6 +752,13 @@ pub async fn api_nodes_review(
         }
     };
 
+    // Replace any client-supplied binding with the server's own snapshot.
+    let preview = preview.map(|(guard, view)| {
+        if let M2ReviewMutation::HubReload { binding, .. } = &mut mutation {
+            *binding = Some(guard);
+        }
+        view
+    });
     let payload_json = serde_json::to_string(&mutation).map_err(|e| {
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -750,6 +798,7 @@ pub async fn api_nodes_review(
         StatusCode::ACCEPTED,
         Json(json!({
             "review_token": review.token,
+            "preview":preview,
             "action": review.action,
             "summary": review.summary,
             "requires_passkey_step_up": requires_passkey_step_up,
@@ -768,7 +817,10 @@ pub async fn api_hub_reload_review(
     api_nodes_review(
         State(state),
         headers,
-        Json(M2ReviewMutation::HubReload { hub_id }),
+        Json(M2ReviewMutation::HubReload {
+            hub_id,
+            binding: None,
+        }),
     )
     .await
 }
@@ -826,7 +878,7 @@ pub async fn execute_m2_review(
                 &state.master_key,
                 &session.operator.id,
                 now,
-                Some((change, revision)),
+                reload::Activation::Link(change, revision),
             )
             .await
             .inspect_err(|err| {
@@ -915,14 +967,17 @@ pub async fn execute_m2_review(
                     .into_response(),
             )
         }
-        M2ReviewMutation::HubReload { .. } => {
+        M2ReviewMutation::HubReload { binding, .. } => {
             require_capability(state, session, OperatorCapability::Routing, "hub.reload")?;
-            let outcome = reload::execute_atomic_reload(
+            let outcome = reload::activate(
                 &state.cfg.default_hub,
                 &state.store,
                 &state.master_key,
                 &session.operator.id,
                 now,
+                reload::Activation::Reviewed(
+                    binding.ok_or_else(|| map_reload_err(ReloadError::StaleReview))?,
+                ),
             )
             .await
             .inspect_err(|err| {

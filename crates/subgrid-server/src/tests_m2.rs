@@ -553,6 +553,32 @@ async fn e2e_m2_atomic_hub_reload_check_swap_uds_and_rollback() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
 
+    for (token, writable) in [(&admin_tok, true), (&viewer_tok, false)] {
+        let (status, _, workspace) = send(
+            &h.app,
+            Method::GET,
+            "/console/?lang=en",
+            Some(token),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(workspace.contains("data-workbench") && workspace.contains("sg-shortcuts"));
+        let (status, _, page) = send(
+            &h.app,
+            Method::GET,
+            "/console/hub?lang=zh-CN",
+            Some(token),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("data-diff-preview=\"true\""));
+        assert_eq!(page.contains("data-hub-reload-btn"), writable);
+    }
+
     // 1. Happy path via two-step review.
     let (st, _, rev_body) = send(
         &h.app,
@@ -564,10 +590,11 @@ async fn e2e_m2_atomic_hub_reload_check_swap_uds_and_rollback() {
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED);
-    let rev_tok = serde_json::from_str::<Value>(&rev_body).unwrap()["review_token"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let review: Value = serde_json::from_str(&rev_body).unwrap();
+    assert_eq!(review["preview"]["after"], 2);
+    assert_eq!(review["preview"]["changes"][0]["kind"], "add");
+    assert!(!rev_body.contains("psk") && !rev_body.contains("binding"));
+    let rev_tok = review["review_token"].as_str().unwrap().to_owned();
 
     let (st, _, reload_body) = send(
         &h.app,
@@ -591,6 +618,58 @@ async fn e2e_m2_atomic_hub_reload_check_swap_uds_and_rollback() {
     assert_eq!(known_good_json["role"], "routed_hub");
     assert_eq!(known_good_json["lan_groups"], json!([[3, 4]]));
 
+    // The review must not follow changes to either the installed file or the candidate.
+    let stage = || {
+        send(
+            &h.app,
+            Method::POST,
+            "/api/v1/hub/reload/review",
+            Some(&admin_tok),
+            Some(&admin_csrf),
+            None,
+        )
+    };
+    let confirm = |review: Value| {
+        send(
+            &h.app,
+            Method::POST,
+            "/api/v1/reviews/confirm",
+            Some(&admin_tok),
+            Some(&admin_csrf),
+            Some(json!({"review_token":review["review_token"]})),
+        )
+    };
+    let baseline = reload_count();
+    let (_, _, body) = stage().await;
+    let unmanaged_key = subgrid_core::crypto::generate_psk_hex();
+    let mut drift = known_good_json.clone();
+    drift["peers"][0]["name"] = json!("old-name");
+    drift["peers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":90,"name":"outside","psk":unmanaged_key}));
+    fs::write(&config_path, serde_json::to_vec(&drift).unwrap()).unwrap();
+    let (status, _, error) = confirm(serde_json::from_str(&body).unwrap()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(error.contains("stale_review"));
+    let (status, _, body) = send(
+        &h.app,
+        Method::GET,
+        "/api/v1/hub/reload/status?compact=true",
+        Some(&viewer_tok),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains(&unmanaged_key) && !body.contains("psk") && !body.contains("snapshots"));
+    let compact: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(compact["last_status"], "applied");
+    assert_eq!(compact["preview"]["changes"][0]["kind"], "update");
+    assert_eq!(compact["preview"]["changes"][1]["kind"], "remove");
+    fs::write(&config_path, &known_good_bytes).unwrap();
+    let (_, _, staged) = stage().await;
+
     // 2. Failure path: --check rejects candidate BEFORE touching live config.json.
     let (st, _, _) = send(
         &h.app,
@@ -603,6 +682,10 @@ async fn e2e_m2_atomic_hub_reload_check_swap_uds_and_rollback() {
     .await;
     assert_eq!(st, StatusCode::CREATED);
 
+    let (status, _, error) = confirm(serde_json::from_str(&staged).unwrap()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(error.contains("stale_review"));
+    assert_eq!(reload_count(), baseline);
     fs::write(&check_mode_file, "fail").unwrap();
     let (st, _, fail_body) = send(
         &h.app,

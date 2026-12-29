@@ -1148,3 +1148,38 @@ details > summary { cursor: pointer; }
 .sg-quick-find input::placeholder { color: #c5dce4; }
 @media (max-width: 1240px) { .sg-quick-find { display: none; } }
 #access, #issue, #pair, #provision-node { scroll-margin-block-start: 64px; }
+
+/* Operations overview and change review */
+.sg-shortcuts, .sg-counts { display:flex; flex-wrap:wrap; gap:8px; margin-block:12px; }
+.sg-shortcuts a, .sg-counts a, .sg-issues a, .sg-notice, .sg-impact {
+  display:block; padding:10px 12px; border-radius:8px; overflow-wrap:anywhere;
+  background:var(--sg-soft); border:1px solid var(--sg-line);
+}
+.sg-shortcuts a, .sg-counts a, .sg-issues a { color:inherit; text-decoration:none; font-size:13px; }
+.sg-counts a { flex:1 1 88px; color:var(--sg-muted); }
+.sg-counts strong { display:block; font-size:22px; font-variant-numeric:tabular-nums; }
+[data-health=online] strong { color:var(--sg-good); }
+[data-health=offline] strong { color:var(--sg-bad); }
+[data-health=degraded] strong { color:var(--sg-warn); }
+.sg-issues a { display:flex; flex-wrap:wrap; justify-content:space-between; gap:6px; margin-top:6px; }
+.sg-issues span { color:var(--sg-muted); }
+.sg-notice { color:var(--sg-warn); background:var(--sg-warn-fill); }
+.sg-notice, .sg-impact, .sg-issues { margin-block:12px; font-size:14px; }
+.sg-notice input { width:18px; height:18px; vertical-align:middle; margin-right:8px; }
+.sg-impact summary, .sg-issues summary { cursor:pointer; padding-block:10px; }
+.sg-impact details div { padding:4px 12px; border-left:2px solid var(--sg-line); }
+.sg-topology [role=link] { cursor:pointer; }
+.sg-topology [role=link]:is(:hover,:focus) .sg-topo-card-bg { stroke:var(--sg-primary); stroke-width:2; }
+.sg-shortcuts a:hover, .sg-counts a:hover, .sg-issues a:hover { border-color:var(--sg-primary); }
+[data-workbench]:empty { display:none; }
+#history { scroll-margin-top:90px; }
+
+.sg-map { overflow:auto; max-width:100%; }
+.sg-map.sg-zoom .sg-topology { min-width:960px; }
+.sg-topo-suspended { stroke:var(--sg-muted); stroke-dasharray:4 6; }
+.sg-topo-fill-suspended, .sg-topo-state-suspended, .sg-topo-bar-suspended { fill:var(--sg-muted); }
+@media (min-width:1240px) { .sg-map-zoom { display:none; } }
+@media (max-width:540px) {
+  .sg-topology-card .sg-tools select { flex-basis:100%; }
+  .sg-review .sg-panel-head { top:-14px; }
+}

@@ -346,18 +346,18 @@ fn section_label(locale: Locale, active: &str) -> &'static str {
                 "Network"
             }
         }
-        "diagnostics" | "cluster" | "audit" | "security" => {
+        "diagnostics" | "security" => {
             if zh {
                 "运维"
             } else {
                 "Operations"
             }
         }
-        "operators" => {
+        "cluster" | "audit" | "operators" => {
             if zh {
-                "权限"
+                "系统"
             } else {
-                "Access"
+                "System"
             }
         }
         _ => "Subgrid",
@@ -395,7 +395,7 @@ fn sidebar_nav(locale: Locale, active: &str, op: &OperatorRecord) -> String {
         lang,
         "/console/",
         "overview",
-        t("Dashboard", "仪表盘"),
+        t("Workspace", "运维工作台"),
         active,
     );
     if can_diag {
@@ -451,6 +451,7 @@ fn sidebar_nav(locale: Locale, active: &str, op: &OperatorRecord) -> String {
     out.push_str(&group(t("Access &amp; apps", "接入与应用"), access_links));
 
     let mut ops = String::new();
+    let mut system = String::new();
     if can_diag {
         ops.push_str(&nav_link(
             lang,
@@ -461,7 +462,7 @@ fn sidebar_nav(locale: Locale, active: &str, op: &OperatorRecord) -> String {
         ));
     }
     if matches!(op.access().level(), OperatorLevel::Admin) {
-        ops.push_str(&nav_link(
+        system.push_str(&nav_link(
             lang,
             "/console/cluster",
             "cluster",
@@ -479,7 +480,7 @@ fn sidebar_nav(locale: Locale, active: &str, op: &OperatorRecord) -> String {
         ));
     }
     if op.access().allows(OperatorCapability::Audit) {
-        ops.push_str(&nav_link(
+        system.push_str(&nav_link(
             lang,
             "/console/audit",
             "audit",
@@ -488,16 +489,14 @@ fn sidebar_nav(locale: Locale, active: &str, op: &OperatorRecord) -> String {
         ));
     }
     out.push_str(&group(t("Operations", "运维"), ops));
-    out.push_str(&group(
-        t("Access", "权限"),
-        nav_link(
-            lang,
-            "/console/operators",
-            "operators",
-            t("Operators &amp; Keys", "操作员与密钥"),
-            active,
-        ),
+    system.push_str(&nav_link(
+        lang,
+        "/console/operators",
+        "operators",
+        t("Operators &amp; Keys", "操作员与密钥"),
+        active,
     ));
+    out.push_str(&group(t("System", "系统"), system));
     out.push_str("</nav>");
     out
 }
@@ -736,6 +735,7 @@ pub fn render_overview(
     operator: &OperatorRecord,
     csrf_token: &str,
     recent_audit: &[AuditEvent],
+    diagnostics: Option<&[crate::http_m4::NodeDiagnosticSummary]>,
 ) -> String {
     let (title, kpi_hubs, kpi_nodes, kpi_ops, kpi_audit, sec_title, hub_title) = match locale {
         Locale::En => (
@@ -788,8 +788,70 @@ pub fn render_overview(
     let lang = locale.html_lang();
     let zh = locale == Locale::ZhCn;
     let tt = |en: &'static str, cn: &'static str| if zh { cn } else { en };
+    let can_read = operator.access().allows(OperatorCapability::Diagnostics);
+    let can_join = operator.access().allows(OperatorCapability::Onboarding);
+    let mut workbench = String::new();
+    if can_read {
+        let rows = diagnostics.map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    let state = if item.node.status == "suspended" {
+                        "suspended"
+                    } else {
+                        item.liveness_state.as_str()
+                    };
+                    serde_json::json!({
+                        "id": item.node.id,
+                        "name": item.node.name,
+                        "state": state,
+                        "at": item.latest_snapshot.as_ref().map(|sample| sample.captured_at)
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        let data = escape_html(
+            &serde_json::json!({
+                "nodes": rows,
+                "interval": cfg.server.diagnostics_poll_interval_secs,
+                "pending": if can_join { summary.pending_device_flows } else { 0 }
+            })
+            .to_string(),
+        );
+        workbench = format!(r#"<section class="sg-panel" data-workbench="{data}"></section>"#);
+    }
+    let mut shortcuts = String::new();
+    for (allowed, route, label) in [
+        (can_read, "topology", tt("Network topology", "网络拓扑")),
+        (can_read, "diagnostics", tt("Link diagnostics", "链路诊断")),
+        (can_join, "onboarding", tt("Device approvals", "设备审批")),
+        (can_join, "applications", tt("Applications", "应用管理")),
+        (
+            crate::posture::can_read(operator),
+            "security",
+            tt("Security", "安全态势"),
+        ),
+        (
+            operator.access_level == OperatorLevel::Admin,
+            "cluster",
+            tt("Cluster &amp; backups", "集群与备份"),
+        ),
+        (
+            operator.access().allows(OperatorCapability::Audit),
+            "audit",
+            tt("Audit log", "审计日志"),
+        ),
+    ] {
+        if allowed {
+            shortcuts.push_str(&format!(
+                r#"<a href="/console/{route}?lang={lang}">{label}</a>"#
+            ));
+        }
+    }
     let body = format!(
         r#"{pagehead}
+      {workbench}
+      <nav class="sg-shortcuts">{shortcuts}</nav>
       <section class="sg-kpi-grid" aria-label="{kpi_aria}">
         <article class="sg-kpi">
           <div class="sg-kpi-label">{kpi_hubs}</div>
@@ -845,7 +907,7 @@ pub fn render_overview(
             &format!(
                 r#"<a class="sg-btn" href="/console/nodes?lang={lang}">{n}</a><a class="sg-btn sg-btn-primary" href="/console/hub?lang={lang}">{h}</a>"#,
                 n = tt("Manage nodes", "管理节点"),
-                h = tt("Hub &amp; apply", "Hub 管理"),
+                h = tt("Hub management", "Hub 管理"),
             ),
         ),
         kpi_aria = tt("Summary", "摘要"),
@@ -1409,14 +1471,14 @@ pub fn render_hub(
         Locale::En => (
             "Hub Configuration & Offline Bundles",
             "Default Hub Restart",
-            "Review and restart Hub",
+            "Review changes",
             "Reload & Rollback Snapshots",
             "One-Time Offline Bundles",
         ),
         Locale::ZhCn => (
             "Hub 配置与离线包",
             "默认 Hub 受控重启",
-            "审查配置并重启 Hub",
+            "审查配置变更",
             "重载与回滚快照",
             "一次性离线配置包",
         ),
@@ -1452,12 +1514,13 @@ pub fn render_hub(
                 let badge = if s.status == "applied" {
                     "sg-good"
                 } else if s.status == "rolled_back" {
-                    "sg-bad"
-                } else {
                     "sg-warn"
+                } else {
+                    "sg-bad"
                 };
                 format!(
-                    r#"<li><div><span class="sg-code">rev {rev} · {role}</span><small>{peers} peers · sha256:{sha} · by {actor} {err}</small></div><span class="sg-badge {badge}">{status}</span></li>"#,
+                    r#"<li data-result="{result}"><div><span class="sg-code">rev {rev} · {role}</span><small><time data-unix="{time}">{time}</time> · {peers} {unit} · {actor}</small><small>sha256:{sha} {err}</small></div><span class="sg-badge {badge}">{status}</span></li>"#,
+                    result = escape_html(&s.status),
                     rev = s.revision,
                     role = escape_html(&s.hub_role),
                     peers = s.peer_count,
@@ -1468,7 +1531,16 @@ pub fn render_hub(
                     } else {
                         format!("· {}", escape_html(&s.error_detail))
                     },
-                    status = escape_html(&s.status),
+                    time = s.created_at,
+                    unit = tt("peers","个对等体"),
+                    status = match s.status.as_str() {
+                        "applied" => tt("Applied","已生效"),
+                        "rolled_back" => tt("Restored","已回滚"),
+                        "failed" if s.error_detail.ends_with("(rollback_ok=false)") => tt("Recovery failed","恢复失败"),
+                        "failed" if s.error_detail.starts_with("subnetrad --check") => tt("Check failed","校验失败"),
+                        "failed" => tt("Failed","失败"),
+                        _ => tt("Check required","需要核查"),
+                    },
                 )
             })
             .collect::<Vec<_>>()
@@ -1519,12 +1591,13 @@ pub fn render_hub(
           <dt>{l_uds}</dt><dd><span class="sg-code">{uds}</span></dd>
           <dt>{l_preview}</dt><dd>{peers} {l_peers} · <span class="sg-code">sha256:{sha_short}…</span> <span class="sg-badge sg-info">{l_nopsk}</span></dd>
         </dl>
+        <div data-diff-preview="{readable}"></div>
         <p class="sg-status" data-hub-reload-status aria-live="polite"></p>
       </section>
       <div class="sg-split">
         <section class="sg-panel">
           <div class="sg-panel-head">
-            <h2>{snap_title}</h2>
+            <h2 id="history">{snap_title}</h2>
             <span class="sg-muted">{snap_count} {l_records}</span>
           </div>
           <ul class="sg-list">{snap_rows}</ul>
@@ -1545,6 +1618,7 @@ pub fn render_hub(
             ),
             "",
         ),
+        readable = current.access().allows(OperatorCapability::Diagnostics),
         l_cfg = tt("Config file", "配置文件"),
         l_uds = tt("UDS control socket", "本地控制接口"),
         l_preview = tt("Candidate preview", "候选配置预览"),

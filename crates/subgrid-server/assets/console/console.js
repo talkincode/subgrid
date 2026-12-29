@@ -280,6 +280,11 @@
   });
 
   // Keep user-provided names and provider messages out of HTML parsing.
+  const healthLabels = {
+    online:pkMsg("Online","在线"),degraded:pkMsg("Degraded","降级"),
+    offline:pkMsg("Offline","离线"),unknown:pkMsg("Unknown","未知")
+  };
+  const liveLabels = {...healthLabels,suspended:pkMsg("Suspended","已暂停")};
   function el(tag, text, cls) {
     const item = document.createElement(tag);
     if (text != null) item.textContent = text;
@@ -399,8 +404,7 @@
     const empty = el("p",pkMsg("No matches. Clear the filters to see all nodes.","没有匹配的节点，可清除筛选查看全部。"),"sg-muted");
     const health = el("span",null,"sg-muted");
     const snapshots = new Map();
-    const labels = {online:pkMsg("Online","在线"),offline:pkMsg("Offline","离线"),
-      degraded:pkMsg("Degraded","降级"),unknown:pkMsg("Unknown","未知")};
+    const labels = healthLabels;
     sort.add(new Option(pkMsg("Name","按名称"),"name"));
     if (canRead) {
       sort.add(new Option(pkMsg("Last seen","最近通信"),"recent"));
@@ -451,6 +455,10 @@
     }
     function showLive() {
       if (!current || !canRead) return;
+      if (current.dataset.state === "suspended") {
+        live.replaceChildren(el("strong",pkMsg("Suspended","已暂停")));
+        return;
+      }
       const item = snapshots.get(current.dataset.nodeId);
       const snap = item?.latest_snapshot;
       live.replaceChildren(el("strong",(current.dataset.wizard ? "4  " : "") + pkMsg("Check connection","验证连接")));
@@ -596,7 +604,7 @@
       refreshHealth();
     }
     const [,id,preferred] = location.hash.split("/");
-    if (location.hash.startsWith("#deploy/")) {
+    if (location.hash.startsWith("#deploy/") || location.hash.startsWith("#inspect/")) {
       const row = rows.find(r=>encodeURIComponent(r.dataset.nodeId) === id);
       history.replaceState(null,"",location.pathname+location.search);
       if (row) details(row,preferred);
@@ -780,39 +788,217 @@
     }));
   }
 
+  const nodeLink = id => "/console/nodes" + language + "#inspect/" + encodeURIComponent(id);
+  const hubLink = "/console/hub" + language;
+  function jump(label, href, cls) {
+    const a = el("a",label,cls);
+    a.href = href;
+    return a;
+  }
+  for (const svg of document.querySelectorAll("svg.sg-topology")) {
+    svg.setAttribute("role","group");
+    const tools = el("div",null,"sg-tools");
+    const select = field("select",pkMsg("Inspect a node…","选择节点查看详情…"));
+    for (const g of svg.querySelectorAll("[data-node],.sg-topo-hub")) {
+      const id = g.dataset.node;
+      const url = id ? nodeLink(id) : hubLink;
+      g.setAttribute("role","link");
+      g.setAttribute("tabindex","0");
+      g.setAttribute("aria-label",g.querySelector("title").textContent);
+      g.onclick = () => location.assign(url);
+      g.onkeydown = e => { if (e.key === "Enter") location.assign(url); };
+      if (id) select.add(new Option(g.querySelector(".sg-topo-node-label").textContent + " · " +
+        liveLabels[g.dataset.liveness],id));
+    }
+    select.onchange = () => { if (select.value) location.assign(nodeLink(select.value)); };
+    if (select.length > 1) tools.append(select);
+    tools.append(jump(pkMsg("Hub management","Hub 管理"),hubLink,"sg-btn"));
+    const frame = el("div",null,"sg-map");
+    const zoom = action(pkMsg("Enlarge","放大"),()=>{
+      const large = frame.classList.toggle("sg-zoom");
+      zoom.setAttribute("aria-pressed",String(large));
+      zoom.textContent = large ? pkMsg("Fit","适配") : pkMsg("Enlarge","放大");
+      frame.scrollLeft = (frame.scrollWidth-frame.clientWidth)/2;
+    },"sg-btn sg-map-zoom");
+    zoom.setAttribute("aria-pressed","false");
+    tools.append(zoom);
+    svg.before(tools,frame);
+    frame.append(svg);
+  }
+
+  const desk = document.querySelector("[data-workbench]");
+  const diff = document.querySelector('[data-diff-preview="true"]');
+  const localTime = sec => new Date(sec*1000).toLocaleString(root.lang);
+  for (const t of document.querySelectorAll("time[data-unix]")) t.textContent = localTime(t.dataset.unix);
+  if (desk) {
+    const {nodes,interval,pending} = JSON.parse(desk.dataset.workbench);
+    const head = el("div",null,"sg-panel-head");
+    head.append(el("h2",pkMsg("Network health","网络状态")),
+      jump(pkMsg("Alert settings","告警设置"),"/console/diagnostics"+language+"&tab=alerts"));
+    desk.append(head);
+    if (pending) desk.append(jump(pkMsg("Device requests awaiting approval · ","待审批设备 · ")+pending+" →",
+      "/console/onboarding"+language,"sg-notice"));
+    if (!nodes) desk.append(el("p",pkMsg("Telemetry unavailable","采样不可用"),"sg-bad-text"));
+    else {
+      const counts = el("div",null,"sg-counts");
+      const issues = [];
+      let latest = 0;
+      for (const [state,label] of Object.entries(liveLabels)) {
+        const list = nodes.filter(n=>n.state===state);
+        const a = jump(label,"/console/nodes"+language+"&state="+state);
+        a.dataset.health = state;
+        a.append(el("strong",list.length));
+        counts.append(a);
+        if (state !== "suspended") {
+          for (const node of list) {
+            latest = Math.max(latest,node.at || 0);
+            if (state !== "online") issues.push(node);
+          }
+        }
+      }
+      desk.append(counts);
+      if (nodes.some(n=>n.state!=="suspended")) {
+        const stale = !latest || Date.now()/1000-latest>Math.max(90,3*interval);
+        const label = stale ? pkMsg("Missing or stale telemetry. Check diagnostics","采样缺失或已过期，请检查链路诊断")
+          : pkMsg("Last sample","最近采样");
+        desk.append(jump(label+(latest?" · "+localTime(latest):""),"/console/diagnostics"+language,
+          stale?"sg-notice":"sg-muted"));
+      }
+      if (issues.length) {
+        const list = el("div",null,"sg-issues");
+        const more = el("details");
+        more.append(el("summary",pkMsg("More alerts","更多告警")+" · "+(issues.length-3)));
+        issues.forEach((n,i)=>{
+          const link = jump(n.name,nodeLink(n.id));
+          link.append(el("span",liveLabels[n.state]+" · "+(n.at?localTime(n.at):pkMsg("No sample","暂无采样"))+" →"));
+          (i<3?list:more).append(link);
+        });
+        if (issues.length>3) list.append(more);
+        desk.append(list);
+      }
+    }
+  }
+
+  function impact(view,expanded) {
+    const box = el("div",null,"sg-impact");
+    const kinds = {remove:pkMsg("Remove","移除"),add:pkMsg("Add","新增"),update:pkMsg("Update","更新")};
+    const title = view.initial ? pkMsg("First deployment","首次部署") : view.different ?
+      pkMsg("Pending changes","待应用变更") : pkMsg("Matches disk","与磁盘配置一致");
+    box.append(el("strong",title+" · rev "+view.revision+pkMsg(" · Peers "," · 对等体 ")+view.before+" → "+view.after));
+    if (view.settings_changed) box.append(el("div",pkMsg("Hub settings changed","Hub 设置有变化")));
+    if (view.groups_changed) box.append(el("div",pkMsg("LAN membership changed","局域网组有变化")));
+    for (const [kind,label] of Object.entries(kinds)) {
+      const group = view.changes.filter(c=>c.kind===kind);
+      if (!group.length) continue;
+      const details = el("details");
+      details.open = expanded || kind==="remove";
+      details.append(el("summary",label+" · "+group.length));
+      for (const c of group) details.append(el("div","#"+c.id+"  "+c.name));
+      box.append(details);
+      if (kind==="remove") box.append(el("p",pkMsg(
+        "Removed peers will lose access. Check for unmanaged links before proceeding.",
+        "移除后这些对等体将断开，请先核对是否包含未受管链路。"),"sg-bad-text"));
+    }
+    return box;
+  }
+
+  if (desk || diff) {
+    fetch("/api/v1/hub/reload/status?compact=true",{cache:"no-store"}).then(async res=>{
+      const {preview,last_status} = await res.json();
+      if (!res.ok || !preview) throw new Error();
+      if (diff && !diff.hidden) diff.replaceChildren(impact(preview,false));
+      if (desk && preview.different) {
+        const removed = preview.changes.filter(c=>c.kind==="remove").length;
+        desk.append(jump(pkMsg("Pending Hub changes · Peers ","待应用 · 对等体 ")+preview.before+" → "+preview.after+
+          (removed?pkMsg(" · Removals "," · 将移除 ")+removed:"")+" ↗",hubLink,"sg-notice"));
+      }
+      if (desk && last_status && last_status !== "applied") desk.append(jump(last_status==="rolled_back" ?
+        pkMsg("Last restart rolled back","上次重启已回滚"):pkMsg("Last deployment failed. Check history","上次部署失败，请核查记录"),
+        hubLink+"#history","sg-notice"));
+    }).catch(()=> (desk||diff).append(el("p",pkMsg("Hub comparison unavailable","无法比较 Hub 配置"),"sg-bad-text")));
+  }
+
   const hubReloadBtn = document.querySelector("[data-hub-reload-btn]");
   const hubReloadStatus = document.querySelector("[data-hub-reload-status]");
-  if (hubReloadBtn) {
-    hubReloadBtn.addEventListener("click", async () => {
-      const zh = root.lang.startsWith("zh");
-      const message = (en, cn) => {
-        if (hubReloadStatus) hubReloadStatus.textContent = zh ? cn : en;
-      };
-      hubReloadBtn.disabled = true;
-      try {
-        const headers = { "X-CSRF-Token": csrfToken(), "Content-Type": "application/json" };
-        const review = await fetch("/api/v1/hub/reload/review", { method: "POST", headers });
-        const staged = await review.json();
-        if (!review.ok || !staged.review_token) throw new Error(staged.error || review.statusText);
-        if (staged.requires_passkey_step_up && !staged.step_up_active) {
-          message("Verify your passkey before restarting the Hub.", "请先完成通行密钥验证，再重启 Hub。");
-          return;
-        }
-        if (!window.confirm(zh ? "应用配置并重启 Hub？转发会短暂中断。" : staged.summary)) return;
-        message("Checking the configuration and restarting the Hub…", "正在校验配置并重启 Hub…");
-        const res = await fetch("/api/v1/reviews/confirm", {
-          method: "POST", headers, body: JSON.stringify({ review_token: staged.review_token }),
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || res.statusText);
-        window.location.reload();
-      } catch (err) {
-        message("Could not verify activation. " + err.message, "未能确认配置生效。" + err.message);
-      } finally {
-        hubReloadBtn.disabled = false;
+  function showReview(staged) {
+    const modal = el("dialog",null,"sg-detail sg-review");
+    modal.setAttribute("aria-labelledby","sg-review-title");
+    const title = el("h2",pkMsg("Review changes","审查配置变更"));
+    title.id = "sg-review-title";
+    const head = el("div",null,"sg-panel-head");
+    head.append(title,action(pkMsg("Cancel","取消"),()=>modal.close()));
+    modal.append(head,impact(staged.preview,true),el("p",pkMsg(
+      "Restarting interrupts forwarding briefly. The server validates first, then checks live status and attempts recovery if verification fails.",
+      "重启会短暂中断转发。服务端先校验配置，重启后验证运行状态，验证失败时尝试回滚。")));
+    if (staged.requires_passkey_step_up && !staged.step_up_active) {
+      modal.append(el("p",pkMsg("Verify your passkey and review again.","请完成通行密钥验证后重新审查。"),"sg-notice"));
+    } else {
+      const apply = action(pkMsg("Apply and restart Hub","应用并重启 Hub"),()=>modal.close("apply"),"sg-btn sg-btn-primary");
+      if (staged.preview.changes.some(c=>c.kind==="remove")) {
+        const label = el("label",null,"sg-notice");
+        const ack = el("input");
+        ack.type = "checkbox";
+        apply.disabled = true;
+        ack.onchange = () => { apply.disabled = !ack.checked; };
+        label.append(ack,pkMsg("I verified all removals","我已核对全部移除项"));
+        modal.append(label);
       }
+      modal.append(apply);
+    }
+    document.body.append(modal);
+    return new Promise(resolve=>{
+      modal.onclose = () => { modal.remove(); resolve(modal.returnValue==="apply"); };
+      modal.showModal();
     });
   }
+  if (hubReloadBtn) hubReloadBtn.onclick = async () => {
+    const headers = { "X-CSRF-Token": csrfToken(), "Content-Type": "application/json" };
+    hubReloadBtn.disabled = true;
+    hubReloadStatus.textContent = pkMsg("Comparing configurations…","正在比较配置…");
+    let submitted = false;
+    try {
+      const review = await fetch("/api/v1/hub/reload/review",{method:"POST",headers});
+      const staged = await review.json();
+      if (!review.ok || !staged.preview || !staged.review_token) throw new Error();
+      hubReloadStatus.replaceChildren();
+      if (!await showReview(staged)) return;
+      submitted = true;
+      hubReloadStatus.textContent = pkMsg("Waiting for validation, restart and live verification…","正在等待配置校验、重启和运行状态验证…");
+      const res = await fetch("/api/v1/reviews/confirm",{
+        method:"POST",headers,body:JSON.stringify({review_token:staged.review_token})
+      });
+      const data = await res.json();
+      if (!res.ok || !data.reload) throw data;
+      hubReloadStatus.replaceChildren(el("strong",pkMsg("Verified","已验证生效")+" · rev "+data.reload.revision+
+        pkMsg(" · Peers "," · 对等体 ")+data.reload.peer_count,"sg-good-text"));
+    } catch (err) {
+      const reasons = {
+        stale_review:pkMsg("Configuration changed. Review again.","配置已变化，请重新审查。"),
+        check_failed:pkMsg("Validation failed. Live configuration unchanged.","校验未通过，运行配置未替换。"),
+        reload_rolled_back:err.error?.endsWith("rollback_ok=true") ?
+          pkMsg("Verification failed. Previous configuration restored.","验证失败，已恢复原配置。"):
+          pkMsg("Recovery failed. Check the Hub manually now.","回滚失败，请立即人工检查 Hub。")
+      };
+      hubReloadStatus.replaceChildren(el("strong",reasons[err.code] || (submitted ?
+        pkMsg("Result unconfirmed. Check history before retrying.","结果未确认，重试前请先核查记录。"):
+        pkMsg("Cannot start review. Check configuration and permissions.","无法发起审查，请检查配置与权限。")),"sg-bad-text"));
+    } finally {
+      if (submitted) {
+        document.querySelector("[data-diff-preview]").hidden = true;
+        if (hubReloadStatus.querySelector(".sg-good-text")) {
+          document.querySelector(".sg-facts-hub").hidden = true;
+        }
+        hubReloadStatus.append(" ",jump(pkMsg("Refresh and check history","刷新并核查记录"),hubLink+"#history"));
+        // A fragment-only navigation would leave the previous revision visible.
+        hubReloadStatus.lastChild.onclick = e => {
+          e.preventDefault();
+          history.replaceState(null,"",hubLink+"#history");
+          location.reload();
+        };
+      }
+      hubReloadBtn.disabled = false;
+    }
+  };
 
   const dfStatus = document.querySelector("[data-df-status]");
   document.querySelectorAll("[data-df-approve]").forEach((btn) => {

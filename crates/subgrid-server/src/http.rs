@@ -859,7 +859,8 @@ async fn console_overview(
     // "Online" reflects passive liveness (same source as Diagnostics/Topology),
     // not the provisioning status column.
     drop(store);
-    if let Ok((_, counts, _)) = crate::http_m4::build_overview_items(&state) {
+    let overview = crate::http_m4::build_overview_items(&state).ok();
+    if let Some((_, counts, _)) = &overview {
         summary.online_nodes = counts.online as i64;
     }
     Html(console::render_overview(
@@ -871,6 +872,7 @@ async fn console_overview(
         &session.operator,
         &session.csrf_token,
         &recent_audit,
+        overview.as_ref().map(|(items, _, _)| items.as_slice()),
     ))
     .into_response()
 }

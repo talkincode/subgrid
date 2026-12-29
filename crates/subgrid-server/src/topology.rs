@@ -442,7 +442,11 @@ pub fn render_topology_svg(graph: &TopologyGraph, locale: Locale) -> String {
         ));
     }
     for (i, (node, (x, y, on_left))) in graph.nodes.iter().zip(positions.iter()).enumerate() {
-        let cls = state_class(node.liveness_state);
+        let cls = if node.status == "suspended" {
+            "suspended"
+        } else {
+            state_class(node.liveness_state)
+        };
         if grid {
             let bus_y = grid_top - 32.0;
             let cx = x + CARD_W / 2.0;
@@ -585,8 +589,16 @@ pub fn render_topology_svg(graph: &TopologyGraph, locale: Locale) -> String {
 
     // Managed node cards.
     for (node, (x, y, _)) in graph.nodes.iter().zip(positions.iter()) {
-        let cls = state_class(node.liveness_state);
-        let state_txt = state_label(locale, node.liveness_state);
+        let cls = if node.status == "suspended" {
+            "suspended"
+        } else {
+            state_class(node.liveness_state)
+        };
+        let state_txt = match (node.status.as_str(), locale) {
+            ("suspended", Locale::En) => "Suspended",
+            ("suspended", Locale::ZhCn) => "已暂停",
+            _ => state_label(locale, node.liveness_state),
+        };
         let lans = lan_summary(locale, &node.lan_cidrs);
         let pill_text = shorten(&lans, 30);
         let pill_w = (text_width(&pill_text, 10.5) + 16.0).min(CARD_W - 32.0);
@@ -803,6 +815,17 @@ mod tests {
         assert!(svg.contains("10.70.0.3/32"));
         assert!(!svg.contains("data-topology-empty"));
         assert!(svg.contains(r#"data-topology-nodes="4""#));
+    }
+
+    #[test]
+    fn suspended_node_is_not_rendered_as_an_outage() {
+        let mut paused = node(3, "paused", LivenessState::Offline, &[]);
+        paused.status = "suspended".into();
+        let graph = graph(vec![paused], vec![]);
+        for (locale, label) in [(Locale::En, "Suspended"), (Locale::ZhCn, "已暂停")] {
+            let svg = render_topology_svg(&graph, locale);
+            assert!(svg.contains(label) && svg.contains(r#"data-liveness="suspended""#));
+        }
     }
 
     #[test]

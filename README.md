@@ -18,8 +18,10 @@ On macOS or Linux, install Python 3 and [Rust 1.91.0](rust-toolchain.toml) with 
 
 1. Open the [local console](http://127.0.0.1:8443/console/login). Sign in as `admin` with the **demo-only** password `subgrid-dev-password`.
 2. In **Nodes & LANs → Provision Node**, enter `demo-host` as the node name and `Demo host` as the display name. Keep `general_host`, leave exports empty and select **Create Node**.
-3. In **Hub management**, select **Review and restart Hub** and confirm the change.
+3. In **Hub management**, select **Review changes** and confirm the change.
 4. After the next sample (every 10 seconds in the demo), open or refresh **Diagnostics** to find `demo-host`. The simulator supplies peer status without sending tunnel traffic.
+
+The workspace groups node health, stale telemetry, pending approvals and unapplied changes. Open a health count to filter nodes or select a topology card to inspect a link. System groups backups, audit and operator settings according to access. Review compares the installed file with managed configuration. Check removals for unmanaged links before restarting. A restart briefly interrupts forwarding. If the revision, file or candidate changes, review again. Check the reported result and refresh the snapshot history before retrying an uncertain operation.
 
 Press **Ctrl+C** to stop. The script keeps its database, keys and configuration in `.dev-local/`. Set `SUBGRID_DEV_PORT` to change the port or `SUBGRID_DEV_PASSWORD` before the first run to choose a password. **`./scripts/dev-local.sh --reset` deletes all demo state** before starting again.
 
