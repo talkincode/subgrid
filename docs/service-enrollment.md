@@ -49,6 +49,8 @@ Use up to 48 printable characters with single spaces between words. Reserve numb
 
 Set `private_follows_device` to `true` on the inventory only when the provider keeps the device's private access rules across lab switches. The provider must enforce these rules on the dedicated private path and keep them off public gateways. The switch review shows both gateways and the effect on private access. If the flag is absent or false, the review warns that switching clears the rules.
 
+For gateways with dedicated Linux tunnels, administrators can [set shared bandwidth limits](gateway-bandwidth.md) under **Applications → Service nodes**. The host maps each application and service ID to a tunnel independently of the lab number and display name.
+
 ## Legacy service enrollment v1
 
 Use **Onboarding → Scan to join** to authorize one device for one service on the default Hub. The operator selects the target before generating the QR. The first eligible device that claims the short-lived ticket receives the grant. Display it privately. A copied QR can be claimed before the intended device. Cancel an unused ticket through Revoke. Switching an active grant retains the device identity. Authorization status describes provider enforcement, not live application connectivity.

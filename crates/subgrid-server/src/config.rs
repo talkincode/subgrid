@@ -24,6 +24,8 @@ pub struct ServerConfig {
     #[serde(default)]
     pub applications: std::collections::BTreeMap<String, String>,
     pub enrollment_socket: Option<String>,
+    /// Optional local helper for bandwidth limits on dedicated application gateways.
+    pub bandwidth_socket: Option<String>,
     #[serde(default = "default_locale")]
     pub default_locale: String,
     #[serde(default = "default_theme")]
@@ -234,6 +236,7 @@ impl AppConfig {
                 database: "data/subgrid.db".to_owned(),
                 applications: Default::default(),
                 enrollment_socket: None,
+                bandwidth_socket: None,
                 default_locale: "en".to_owned(),
                 default_theme: "system".to_owned(),
                 tls_cert: None,
@@ -319,6 +322,16 @@ impl AppConfig {
             {
                 return Err("Use distinct absolute application sockets and valid IDs, without enrollment_socket".into());
             }
+        }
+        if let Some(path) = &self.server.bandwidth_socket
+            && (paths.is_empty()
+                || !Path::new(path).is_absolute()
+                || paths.contains(Path::new(path)))
+        {
+            return Err(
+                "server.bandwidth_socket requires applications and a distinct absolute socket path"
+                    .into(),
+            );
         }
         if let Some(url) = self.alert_webhook_url() {
             crate::alerts::validate_webhook_url(url).map_err(|e| format!("server.{e}"))?;

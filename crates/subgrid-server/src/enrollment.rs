@@ -1,4 +1,6 @@
 //! Optional local enrollment authority. Only the provider handles device keys.
+mod bandwidth;
+
 use crate::http::{ApiError, AppState, require_capability, require_session, verify_csrf};
 use axum::{
     Json,
@@ -23,6 +25,8 @@ pub struct Change {
     code: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bandwidth: Option<bandwidth::Limits>,
     action: String,
     label: String,
     target: String,
@@ -39,6 +43,9 @@ struct Service {
     // An empty string allows editing. An absent field means unsupported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     alias: Option<String>,
+    // Only the independently configured helper may advertise a rate limit.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    bandwidth: Option<bandwidth::Status>,
 }
 impl Service {
     fn review_name(&self) -> String {
@@ -67,6 +74,8 @@ struct Device {
 }
 #[derive(Serialize, Deserialize)]
 struct Inventory {
+    #[serde(skip_deserializing, skip_serializing_if = "std::ops::Not::not")]
+    bandwidth_unavailable: bool,
     #[serde(default)]
     default_node: Option<String>,
     #[serde(default)]
@@ -149,6 +158,16 @@ async fn provider(
             json!({"version":2,"application":app,"hub":state.cfg.default_hub.id,"actor":s.operator.id,"change":change}),
         )
     };
+    let value = socket_request(path, request, std::time::Duration::from_secs(6))
+        .await
+        .ok_or_else(unavailable)?;
+    if value["ok"] != true || (!app.is_empty() && value["application"] != app) {
+        return Err(conflict());
+    }
+    Ok(value)
+}
+
+async fn socket_request(path: &str, request: Value, timeout: std::time::Duration) -> Option<Value> {
     let path = std::path::Path::new(path);
     let exchange = async {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -173,15 +192,7 @@ async fn provider(
         }
         serde_json::from_str::<Value>(&line).ok()
     };
-    let value = tokio::time::timeout(std::time::Duration::from_secs(6), exchange)
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(unavailable)?;
-    if value["ok"] != true || (!app.is_empty() && value["application"] != app) {
-        return Err(conflict());
-    }
-    Ok(value)
+    tokio::time::timeout(timeout, exchange).await.ok().flatten()
 }
 async fn inventory(state: &AppState, s: &ActiveSession, app: &str) -> Result<Inventory, ApiError> {
     let mut data = provider(state, s, app, json!({"action":"list"})).await?;
@@ -234,9 +245,14 @@ pub async fn list(
 ) -> Result<Response, ApiError> {
     let session = require_session(&state, &headers)?;
     check(&state, &session)?;
-    Ok(reply(json!(
-        inventory(&state, &session, &q.application).await?
-    )))
+    let mut data = inventory(&state, &session, &q.application).await?;
+    if bandwidth::attach(&state, &q.application, &mut data)
+        .await
+        .is_err()
+    {
+        data.bandwidth_unavailable = true;
+    }
+    Ok(reply(json!(data)))
 }
 fn check_action(state: &AppState, s: &ActiveSession, c: &Change) -> Result<(), ApiError> {
     if !matches!(c.action.as_str(), "issue" | "switch" | "revoke") {
@@ -244,6 +260,17 @@ fn check_action(state: &AppState, s: &ActiveSession, c: &Change) -> Result<(), A
             return Err(conflict());
         }
         crate::http::require_admin(state, s, "application.manage")?;
+    }
+    if (c.action == "bandwidth") != c.bandwidth.is_some()
+        || c.bandwidth
+            .as_ref()
+            .is_some_and(|b| !b.valid() || !c.code.is_empty())
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_bandwidth",
+            "Provide a current revision and integer rates of 64 to 1000000 kbps or zero for unlimited.",
+        ));
     }
     if (c.action == "alias") != c.alias.is_some()
         || c.alias
@@ -268,7 +295,7 @@ pub async fn review(
     check(&state, &s)?;
     let app = change.application.clone();
     check_action(&state, &s, &change)?;
-    let data = inventory(&state, &s, &app).await?;
+    let mut data = inventory(&state, &s, &app).await?;
     if change.revision != data.revision
         || (change.label.is_empty() && change.action != "reject")
         || change.label.len() > 32
@@ -327,6 +354,10 @@ pub async fn review(
                 "{verb} · {} · Verify fingerprint / 核对指纹 {key}",
                 change.label
             )
+        }
+        ("bandwidth", _, _) => {
+            bandwidth::attach(&state, &app, &mut data).await?;
+            bandwidth::review(&data, &change)?
         }
         ("alias" | "default" | "remove", _, _) if change.target.is_empty() => {
             let node = data
@@ -439,12 +470,16 @@ pub async fn execute(
     check(state, s)?;
     let c: Change = serde_json::from_str(&r.payload_json).map_err(|_| conflict())?;
     check_action(state, s, &c)?;
-    let mut payload = json!(c);
-    payload
-        .as_object_mut()
-        .ok_or_else(conflict)?
-        .remove("application");
-    let result = provider(state, s, &c.application, payload).await;
+    let result = if c.action == "bandwidth" {
+        bandwidth::apply(state, s, &c, &r.summary).await
+    } else {
+        let mut payload = json!(c);
+        payload
+            .as_object_mut()
+            .ok_or_else(conflict)?
+            .remove("application");
+        provider(state, s, &c.application, payload).await
+    };
     state
         .store
         .lock()
@@ -452,7 +487,11 @@ pub async fn execute(
         .record_audit(
             &s.operator.id,
             &format!("enrollment.{}", c.action),
-            "service_device",
+            if c.action == "bandwidth" {
+                "service_gateway"
+            } else {
+                "service_device"
+            },
             &c.label,
             if result.is_ok() { "ok" } else { "failed" },
             &r.summary,

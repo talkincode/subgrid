@@ -1404,6 +1404,9 @@
     const nodes = enrollment.querySelector("[data-nodes]");
     const pair = enrollment.querySelector("[data-pair]");
     const aliasForm = enrollment.querySelector("[data-gateway-alias]");
+    const limits = enrollment.querySelector("[data-gateway-bandwidth]");
+    const editor = enrollment.querySelector("[data-bandwidth-editor]");
+    const rateError = enrollment.querySelector("[data-bandwidth-unavailable]");
     const binding = enrollment.querySelector("[data-private-binding]");
     const apps = enrollment.querySelector("[data-application]");
     const app = () => apps?.value || "";
@@ -1493,7 +1496,16 @@
       } : {cache: "no-store"});
       if (res.status === 409) throw new Error(pkMsg("Check the pairing code, name and current selection. Refresh before retrying.", "请核对配对码、名称和当前选择，刷新后重试。"));
       if (res.status === 401) throw new Error(pkMsg("Sign in again to continue.","会话已过期，请重新登录。"));
-      if (res.status === 503) throw new Error(pkMsg("Service unavailable. Check the provider connection.","服务不可达，请检查应用服务连接。"));
+      if (res.status === 503) {
+        const detail = await res.json().catch(() => null);
+        if (detail?.code === "bandwidth_unavailable") {
+          throw new Error(pkMsg(
+            "Could not verify bandwidth limits. Check the gateway before retrying.",
+            "无法核实限速状态，请先检查网关再重试。",
+          ));
+        }
+        throw new Error(pkMsg("Service unavailable. Check the provider connection.","服务不可达，请检查应用服务连接。"));
+      }
       if (!res.ok) throw new Error(pkMsg("Request failed. Check access and refresh before retrying.", "请求未完成，请检查权限并刷新状态。"));
       return res.json();
     }
@@ -1543,6 +1555,102 @@
         if (value !== editing.alias) mutate("alias", editing.label, editing.id, "", undefined, value);
       };
     }
+    let bandwidthBase, bandwidthId;
+    function closeBandwidth() {
+      bandwidthId = bandwidthBase = null;
+      if (limits) limits.hidden = true;
+    }
+    if (limits) limits.querySelector("[data-bandwidth-cancel]").onclick = closeBandwidth;
+    function openBandwidth(id) {
+      if (busy || !snapshot) return;
+      if (bandwidthId !== id) bandwidthBase = null;
+      bandwidthId = id;
+      renderBandwidth(snapshot);
+      if (editor && !editor.hidden) editor.elements.download_mbps.focus();
+      else limits.querySelector("[data-bandwidth-cancel]").focus();
+    }
+    function renderBandwidth(data) {
+      if (!limits) return;
+      rateError.hidden = !data.bandwidth_unavailable;
+      if (!bandwidthId) return;
+      const item = data.services.find(s => s.id === bandwidthId);
+      if (!item || (!item.bandwidth && !data.bandwidth_unavailable)) {
+        closeBandwidth();
+        return;
+      }
+      limits.hidden = false;
+      limits.querySelector("[data-bandwidth-subject]").textContent = serviceName(item);
+      const rate = item.bandwidth;
+      const stale = !!refreshError.textContent;
+      const badge = limits.querySelector("[data-bandwidth-state]");
+      const summary = limits.querySelector("[data-bandwidth-summary]");
+      const unavailable = stale || data.bandwidth_unavailable || !rate;
+      badge.className = "sg-badge " + (!unavailable && rate.applied ? "sg-good" : "sg-warn");
+      if (editor) editor.hidden = unavailable;
+      if (unavailable) {
+        badge.textContent = pkMsg("Unavailable", "不可用");
+        summary.textContent = pkMsg("Checking limits again…", "正在重新获取限速设置…");
+        return;
+      }
+      badge.textContent = rate.applied ? pkMsg("Applied", "已生效") : pkMsg("Not applied", "未生效");
+      const format = (kbps) => kbps ? (kbps / 1000) + " Mbps" : pkMsg("Unlimited", "不限速");
+      summary.textContent = "↓ " + format(rate.download_kbps) + " · ↑ " + format(rate.upload_kbps);
+      if (!editor) return;
+      const { download_mbps: down, upload_mbps: up } = editor.elements;
+      const review = limits.querySelector("[data-bandwidth-review]");
+      const clear = limits.querySelector("[data-bandwidth-clear]");
+      const reset = limits.querySelector("[data-bandwidth-reset]");
+      const warning = limits.querySelector("#rate-warning");
+      // Gateway identity and shaping revision can change independently of device activity.
+      const key = JSON.stringify([item.id, item.label, item.lab, item.alias, rate.revision]);
+      function load() {
+        bandwidthBase = key;
+        down.value = down.defaultValue = String(rate.download_kbps / 1000);
+        up.value = up.defaultValue = String(rate.upload_kbps / 1000);
+      }
+      if (bandwidthBase !== key && (!bandwidthBase ||
+        (down.value === down.defaultValue && up.value === up.defaultValue))) load();
+      function parse(input) {
+        const value = input.value.trim();
+        const kbps = Math.round(Number(value) * 1000);
+        const valid = /^(?:[0-9]+(?:\.[0-9]{1,3})?|\.[0-9]{1,3})$/.test(value) &&
+          (kbps === 0 || (kbps >= 64 && kbps <= 1000000));
+        input.setAttribute("aria-invalid", String(!valid));
+        return valid ? kbps : null;
+      }
+      function update() {
+        const download = parse(down);
+        const upload = parse(up);
+        const changed = bandwidthBase !== key;
+        const invalid = download === null || upload === null;
+        reset.hidden = !changed;
+        reset.disabled = busy || stale;
+        clear.hidden = changed;
+        clear.disabled = busy || stale || (download === 0 && upload === 0);
+        warning.textContent = changed
+          ? pkMsg("Settings changed. Load the latest values before editing.", "设置已变更，请载入最新设置后再编辑。")
+          : invalid ? pkMsg("Enter a valid limit for each direction.", "请为两个方向填写有效的限速值。") : "";
+        review.disabled = changed || invalid || stale || busy ||
+          (rate.applied && download === rate.download_kbps && upload === rate.upload_kbps);
+        return { download_kbps: download, upload_kbps: upload, revision: rate.revision };
+      }
+      editor.oninput = update;
+      reset.onclick = () => { load(); update(); };
+      clear.onclick = () => { up.value = down.value = "0"; update(); };
+      editor.onsubmit = async (event) => {
+        event.preventDefault();
+        const bandwidth = update();
+        if (review.disabled || editor.hidden || limits.hidden) return;
+        down.disabled = up.disabled = review.disabled = clear.disabled = true;
+        try {
+          await mutate("bandwidth", item.label, item.id, "", undefined, undefined, bandwidth);
+        } finally {
+          down.disabled = up.disabled = false;
+          if (bandwidthBase) update();
+        }
+      };
+      update();
+    }
     function options(select, skip) {
       const ready = snapshot.services.filter(s => s.ready && s.id !== skip);
       const previous = select.value || (!skip && (snapshot.default_node || (ready.length === 1 && ready[0].id)));
@@ -1582,7 +1690,13 @@
     }
     function render(data) {
       if (ticket && !data.devices.some(d => d.label === ticket && d.state === "issued")) clearCode();
-      if (snapshot && snapshot.revision === data.revision) return;
+      // Limits and their applied state may change while the provider revision is stable.
+      renderBandwidth(data);
+      if (snapshot && snapshot.revision === data.revision &&
+          snapshot.services.every((s, i) => !!s.bandwidth === !!data.services[i]?.bandwidth)) {
+        snapshot = data;
+        return;
+      }
       const pending = new Map();
       for (const row of body.rows) {
         const value = row.querySelector("select")?.value;
@@ -1633,6 +1747,11 @@
           if (!service.ready) actions.textContent = pkMsg("Check service connection","请检查服务连接");
           if (aliasForm && typeof service.alias === "string") {
             button(actions, pkMsg("Edit display name", "管理名称"), () => editAlias(service));
+          }
+          if (limits && service.bandwidth) {
+            const open = action(pkMsg("Bandwidth limits", "网关限速"), () => openBandwidth(service.id));
+            open.dataset.bandwidthOpen = "";
+            actions.append(open);
           }
           if (!pair) continue;
           if (service.ready && !current) button(actions, pkMsg("Set default","设为默认"),
@@ -1689,16 +1808,17 @@
         }
       } catch (e) {
         refreshError.textContent = pkMsg("Inventory may be outdated. Retrying… ","清单可能已过期，正在重试。") + e.message;
+        if (snapshot) renderBandwidth(snapshot);
       }
       finally { loading = false; }
     }
-    async function mutate(action, label, id, node, pin, alias) {
+    async function mutate(action, label, id, node, pin, alias, bandwidth) {
       if (busy || !snapshot) return;
       busy = true;
       if (apps) apps.disabled = true;
       notice.textContent = "";
       try {
-        const staged = await call(endpoint + "/review", {application:app(), action, label, id, target:node, revision:snapshot.revision, code:pin, alias});
+        const staged = await call(endpoint + "/review", {application:app(), action, label, id, target:node, revision:snapshot.revision, code:pin, alias, bandwidth});
         if (staged.requires_passkey_step_up && !staged.step_up_active)
           throw new Error(pkMsg("Verify your passkey first.", "请先完成通行密钥验证。"));
         if (!window.confirm(staged.summary)) return;
@@ -1721,6 +1841,9 @@
           closeAlias();
           notice.textContent = alias ? pkMsg("Display name saved.", "已保存管理名称。")
             : pkMsg("Display name cleared.", "已清除管理名称。");
+        } else if (action === "bandwidth") {
+          bandwidthBase = null;
+          notice.textContent = pkMsg("Bandwidth limits saved.", "限速设置已保存。");
         } else notice.textContent = pkMsg("Request accepted. Check device status.", "请求已受理，请查看设备状态。");
       } catch (e) { notice.textContent = e.message; }
       finally { busy = false; if (apps) apps.disabled = false; refresh(); }
@@ -1745,6 +1868,8 @@
     apps?.addEventListener("change", () => {
       snapshot = null;
       closeAlias();
+      closeBandwidth();
+      if (rateError) rateError.hidden = true;
       binding.hidden = true;
       overview.textContent = issueHint.textContent = search.value = "";
       byService.value = byState.value = "";

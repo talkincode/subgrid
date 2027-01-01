@@ -1,0 +1,10 @@
+[Unit]
+Description=Private control socket for Subgrid gateway bandwidth
+
+[Socket]
+ListenStream=/run/subgrid-bandwidth.sock
+SocketMode=0600
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

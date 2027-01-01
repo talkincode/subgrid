@@ -1,0 +1,31 @@
+[Unit]
+Description=Subgrid dedicated gateway bandwidth policy
+Requires=subgrid-bandwidth.socket
+After=subgrid-bandwidth.socket
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/subgrid-bandwidth.py
+LoadCredential=gateways:/etc/subgrid/bandwidth.json
+StateDirectory=subgrid-bandwidth
+StateDirectoryMode=0700
+DynamicUser=yes
+UMask=0077
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+RestrictNamespaces=yes
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

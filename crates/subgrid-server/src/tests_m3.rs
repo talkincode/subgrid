@@ -1500,3 +1500,265 @@ async fn gateway_lab_inventory_rejects_ambiguous_mappings_and_recovers() {
     worker.await.unwrap();
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn bandwidth_socket_must_be_a_dedicated_absolute_path() {
+    let mut cfg = AppConfig::builtin_default();
+    assert!(cfg.validate().is_ok());
+    cfg.server.bandwidth_socket = Some("/run/demo/bandwidth.sock".into());
+    assert!(cfg.validate().is_err());
+    cfg.server
+        .applications
+        .insert("orchard".into(), "/run/demo/app.sock".into());
+    assert!(cfg.validate().is_ok());
+    for invalid in ["", "relative.sock", "/run/demo/app.sock"] {
+        cfg.server.bandwidth_socket = Some(invalid.into());
+        assert!(cfg.validate().is_err());
+    }
+}
+
+#[tokio::test]
+async fn gateway_bandwidth_review_is_scoped_and_reversible() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    fn serve(
+        mut handle: impl FnMut(Value) -> Value + Send + 'static,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let path = std::env::temp_dir().join(format!("sg-{:016x}.sock", rand::random::<u64>()));
+        let socket = tokio::net::UnixListener::bind(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let worker = tokio::spawn(async move {
+            while let Ok((stream, _)) = socket.accept().await {
+                let mut conn = BufReader::new(stream);
+                let mut line = String::new();
+                conn.read_line(&mut line).await.unwrap();
+                let response = handle(serde_json::from_str(&line).unwrap());
+                conn.write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        (path.to_string_lossy().into_owned(), worker)
+    }
+    let inventory = Arc::new(Mutex::new(json!({
+        "revision":"inventory1", "devices":[], "bandwidth_unavailable":true,
+        "services":[
+            {"id":"a","label":"north","ready":true,"lab":3,"alias":"Annex"},
+            {"id":"b","label":"west","ready":true,"lab":2,"bandwidth":{"applied":true}},
+            {"id":"c","label":"legacy","ready":true}
+        ]
+    })));
+    let view = inventory.clone();
+    let (provider, provider_task) = serve(move |r| {
+        assert_eq!(r["change"]["action"], "list");
+        json!({"ok":true,"application":"orchard","inventory":*view.lock().unwrap()})
+    });
+    let rates = Arc::new(Mutex::new(json!({
+        "download_kbps":0,"upload_kbps":0,"revision":"limits0","applied":true
+    })));
+    let current = rates.clone();
+    let mut seq = 0;
+    let (helper, helper_task) = serve(move |r| {
+        assert_eq!(r["application"], "orchard");
+        let mut state = current.lock().unwrap();
+        if r["action"] == "list" {
+            assert_eq!(r, json!({"action":"list","application":"orchard"}));
+            return json!({"ok":true,"application":"orchard","services":{"a":*state,"c":*state}});
+        }
+        assert_eq!(r["action"], "set");
+        assert_eq!(r["id"], "a");
+        assert_eq!(r["revision"], state["revision"]);
+        assert_eq!(r.as_object().unwrap().len(), 6);
+        if r["download_kbps"] == 7998 {
+            // Echoing the previous revision does not acknowledge this write.
+            return json!({"ok":true,"application":"orchard","id":"a","bandwidth":{
+                "revision":r["revision"],"download_kbps":7998,"upload_kbps":2000,"applied":true
+            }});
+        }
+        if r["download_kbps"] == 7999 {
+            // A failed kernel update leaves the committed state intact.
+            return json!({"ok":false,"error":"apply_failed"});
+        }
+        seq += 1;
+        *state = json!({
+            "download_kbps":r["download_kbps"],"upload_kbps":r["upload_kbps"],
+            "revision":format!("limits{seq}"),"applied":true
+        });
+        json!({"ok":true,"application":"orchard","id":"a","bandwidth":*state})
+    });
+
+    let mut h = setup_m3_harness();
+    h.state
+        .cfg
+        .server
+        .applications
+        .insert("orchard".into(), provider.clone());
+    h.state.cfg.server.bandwidth_socket = Some(helper.clone());
+    let app = build_router(h.state.clone());
+    let admin = login_as(&app, "admin", "synthetic-admin-pass-1").await;
+    let op = login_as(&app, "onboarder", "synthetic-onboard-pass-1").await;
+    let api = "/api/v1/service-enrollment?application=orchard";
+    let review = "/api/v1/service-enrollment/review";
+    let confirm = "/api/v1/reviews/confirm";
+    let list = async || {
+        let (status, _, body) =
+            send_req(&app, Method::GET, api, Some(&op.0), None, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let data: Value = serde_json::from_str(&body).unwrap();
+        assert!(data["services"][1].get("bandwidth").is_none());
+        assert!(data["services"][2].get("bandwidth").is_none());
+        data
+    };
+    let post = async |who: &(String, String), path: &str, change: Value| {
+        send_req(
+            &app,
+            Method::POST,
+            path,
+            Some(&who.0),
+            Some(&who.1),
+            None,
+            Some(change),
+        )
+        .await
+    };
+    let edit = |down, up, revision: &str| {
+        json!({"action":"bandwidth","application":"orchard","id":"a","label":"north","target":"",
+               "revision":"inventory1","bandwidth":{"download_kbps":down,"upload_kbps":up,"revision":revision}})
+    };
+    let stage = async |change: Value| {
+        let (code, _, body) = post(&admin, review, change).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        assert!(body.contains("Lab 3 / 三号实验室 · Annex · north [a]"));
+        assert!(
+            body.contains("Shared bandwidth for all devices") && body.contains("所有设备共享带宽")
+        );
+        let value: Value = serde_json::from_str(&body).unwrap();
+        json!({"review_token":value["review_token"]})
+    };
+    let initial = list().await;
+    assert!(initial.get("bandwidth_unavailable").is_none());
+    assert_eq!(initial["services"][0]["bandwidth"], *rates.lock().unwrap());
+    let change = edit(8000, 2000, "limits0");
+    assert_eq!(
+        post(&op, review, change.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send_req(
+            &app,
+            Method::POST,
+            review,
+            Some(&admin.0),
+            None,
+            None,
+            Some(change.clone())
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    for invalid in [
+        edit(63, 0, "limits0"),
+        edit(0, 1_000_001, "limits0"),
+        edit(64, 64, ""),
+    ] {
+        assert_eq!(
+            post(&admin, review, invalid).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for invalid in [edit(0, 0, "limits0"), edit(8000, 0, "stale")] {
+        assert_eq!(post(&admin, review, invalid).await.0, StatusCode::CONFLICT);
+    }
+    for (field, value) in [
+        ("application", "workshop"),
+        ("target", "a"),
+        ("revision", "stale"),
+        ("label", "west"),
+    ] {
+        let mut invalid = change.clone();
+        invalid[field] = json!(value);
+        assert_eq!(post(&admin, review, invalid).await.0, StatusCode::CONFLICT);
+    }
+    let mut unsupported = change.clone();
+    unsupported["id"] = json!("b");
+    unsupported["label"] = json!("west");
+    assert_eq!(
+        post(&admin, review, unsupported).await.0,
+        StatusCode::CONFLICT
+    );
+
+    for (field, mut changed) in [("lab", json!(1)), ("alias", json!("East"))] {
+        let token = stage(change.clone()).await;
+        std::mem::swap(
+            &mut changed,
+            &mut inventory.lock().unwrap()["services"][0][field],
+        );
+        assert_eq!(post(&admin, confirm, token).await.0, StatusCode::CONFLICT);
+        inventory.lock().unwrap()["services"][0][field] = changed;
+    }
+    let stale_provider = stage(change.clone()).await;
+    inventory.lock().unwrap()["revision"] = json!("inventory2");
+    assert_eq!(
+        post(&admin, confirm, stale_provider).await.0,
+        StatusCode::CONFLICT
+    );
+    inventory.lock().unwrap()["revision"] = json!("inventory1");
+
+    for down in [7998, 7999] {
+        let failed = stage(edit(down, 2000, "limits0")).await;
+        assert_eq!(
+            post(&admin, confirm, failed).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(list().await, initial);
+    }
+    let stale = stage(change.clone()).await;
+    let token = stage(change).await;
+    assert_eq!(post(&admin, confirm, token.clone()).await.0, StatusCode::OK);
+    assert!(!post(&admin, confirm, token).await.0.is_success());
+    assert_eq!(post(&admin, confirm, stale).await.0, StatusCode::CONFLICT);
+    assert_eq!(
+        list().await["services"][0]["bandwidth"],
+        json!({"download_kbps":8000,"upload_kbps":2000,"revision":"limits1","applied":true})
+    );
+    rates.lock().unwrap()["applied"] = json!(false);
+    let repair = stage(edit(8000, 2000, "limits1")).await;
+    assert_eq!(post(&admin, confirm, repair).await.0, StatusCode::OK);
+    assert_eq!(list().await["services"][0]["bandwidth"]["applied"], true);
+
+    // A missing or insecure helper cannot disable enrollment or mimic unlimited rates.
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o666)).unwrap();
+    let offline = list().await;
+    assert_eq!(offline["bandwidth_unavailable"], true);
+    assert!(offline["services"][0].get("bandwidth").is_none());
+    assert_eq!(
+        post(&admin, review, edit(0, 0, "limits2")).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o600)).unwrap();
+    let clear = stage(edit(0, 0, "limits2")).await;
+    assert_eq!(post(&admin, confirm, clear).await.0, StatusCode::OK);
+    assert_eq!(
+        list().await["services"][0]["bandwidth"],
+        json!({"download_kbps":0,"upload_kbps":0,"revision":"limits3","applied":true})
+    );
+    let events = h
+        .state
+        .store
+        .lock()
+        .unwrap()
+        .list_audit_events(20, Some("enrollment.bandwidth"))
+        .unwrap();
+    assert!(
+        events.iter().any(|e| e.outcome == "ok"
+            && e.detail.contains("8 Mbps")
+            && e.detail.contains("2 Mbps"))
+    );
+    assert!(events.iter().any(|e| e.outcome == "failed"));
+    provider_task.abort();
+    helper_task.abort();
+    fs::remove_file(provider).unwrap();
+    fs::remove_file(helper).unwrap();
+}

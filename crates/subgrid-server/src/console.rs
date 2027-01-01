@@ -3213,6 +3213,62 @@ pub fn render_topology_page(
     )
 }
 
+fn gateway_bandwidth(locale: Locale, admin: bool) -> String {
+    let tt = |en: &'static str, cn: &'static str| if locale == Locale::ZhCn { cn } else { en };
+    let editor = if admin {
+        format!(
+            r#"<form class="sg-form" data-bandwidth-editor autocomplete="off" hidden>
+            <div class="sg-form-grid">
+              <label>{download}<input name="download_mbps" required inputmode="decimal" aria-describedby="rate-help rate-warning"></label>
+              <label>{upload}<input name="upload_mbps" required inputmode="decimal" aria-describedby="rate-help rate-warning"></label>
+            </div>
+            <small class="sg-muted" id="rate-help">{help}</small>
+            <p id="rate-warning" role="alert"></p>
+            <div class="sg-actions">
+              <button class="sg-btn sg-btn-primary" type="submit" data-bandwidth-review disabled>{review}</button>
+              <button class="sg-btn" type="button" data-bandwidth-clear>{clear}</button>
+              <button class="sg-btn" type="button" data-bandwidth-reset hidden>{reset}</button>
+            </div>
+          </form>"#,
+            download = tt("Download (Mbps)", "下载上限（Mbps）"),
+            upload = tt("Upload (Mbps)", "上传上限（Mbps）"),
+            help = tt(
+                "Enter 0.064–1000 Mbps with up to 3 decimal places. Set either direction to 0 for unlimited speed.",
+                "可填 0.064–1000 Mbps，最多 3 位小数。任一方向填 0 即不限速。"
+            ),
+            review = tt("Review limits", "核对限速"),
+            clear = tt("Clear limits", "清除限速"),
+            reset = tt("Load latest", "载入最新设置"),
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<p role="alert" data-bandwidth-unavailable hidden>{unavailable}</p>
+        <section data-gateway-bandwidth aria-labelledby="rate-title" hidden>
+          <div class="sg-actions">
+            <h2 id="rate-title">{title}</h2>
+            <span data-bandwidth-state></span>
+            <span data-bandwidth-summary></span>
+          </div>
+          <strong data-bandwidth-subject></strong>
+          <p class="sg-muted">{scope}</p>
+          {editor}
+          <button class="sg-btn" type="button" data-bandwidth-cancel>{close}</button>
+        </section>"#,
+        title = tt("Bandwidth limits", "网关限速"),
+        close = tt("Close", "关闭"),
+        unavailable = tt(
+            "Bandwidth limits unavailable. Retrying…",
+            "暂时无法获取网关限速设置，正在重试…"
+        ),
+        scope = tt(
+            "All devices on this gateway share these limits. Download and upload refer to the device.",
+            "使用此网关的全部设备共享限速，下载和上传均以设备端为准。"
+        ),
+    )
+}
+
 fn pairing_panel(
     locale: Locale,
     operator: &OperatorRecord,
@@ -3269,9 +3325,10 @@ fn pairing_panel(
         } else {
             String::new()
         };
+        let bandwidth = gateway_bandwidth(locale, operator.access_level == OperatorLevel::Admin);
         registry = format!(
             r#"<label class="sg-form-inline">{} <select data-application>{options}</select></label>
-            <section data-services><h3>{}</h3>{pairing}{alias}<div class="sg-table-wrap"><table class="sg-table"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody data-nodes></tbody></table></div></section>"#,
+            <section data-services><h3>{}</h3>{pairing}{alias}{bandwidth}<div class="sg-table-wrap"><table class="sg-table"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody data-nodes></tbody></table></div></section>"#,
             tt("Application", "应用"),
             tt("Service nodes", "服务节点"),
             tt("Node", "节点"),

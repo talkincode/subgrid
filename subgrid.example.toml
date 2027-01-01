@@ -2,6 +2,8 @@
 # In production, bind behind TLS 1.3 (tls_cert + tls_key) and provide a 0400 master key file.
 
 [server]
+# Optional dedicated TUN bandwidth helper for v2 gateways (docs/gateway-bandwidth.md).
+# bandwidth_socket = "/run/subgrid-bandwidth.sock"
 # Enable after installing the managed Linux Hub checks and timer.
 # managed_host_checks = true
 # Enable after installing the updated policy helpers and receipt collection.

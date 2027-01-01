@@ -31,6 +31,8 @@ Select **Add** to open the access center. Choose a network node for a host or ro
 
 Under **Applications → Service nodes**, use **Edit display name** to match a gateway to its numbered lab. The name appears only in the console. The switch review shows whether the provider keeps the device’s private access rules when it changes labs.
 
+Under **Applications → Service nodes**, administrators can set [shared bandwidth limits](docs/gateway-bandwidth.md) for gateways with a dedicated Linux tunnel. The console shows whether the limits are applied.
+
 | Device or workflow | How to connect |
 | --- | --- |
 | Interactive host | Run `subgrid-ctl enroll --server URL --name NAME` on the host. Approve its short code in **Access center** to deliver the signed configuration. |
