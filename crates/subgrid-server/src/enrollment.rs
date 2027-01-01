@@ -21,6 +21,8 @@ pub struct Change {
     application: String,
     #[serde(default, skip_serializing)]
     code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alias: Option<String>,
     action: String,
     label: String,
     target: String,
@@ -32,6 +34,28 @@ struct Service {
     id: String,
     label: String,
     ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lab: Option<u8>,
+    // An empty string allows editing. An absent field means unsupported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    alias: Option<String>,
+}
+impl Service {
+    fn review_name(&self) -> String {
+        let mut name = String::new();
+        if let Some(n) = self.lab {
+            let number = "一二三四五六七八九十"
+                .chars()
+                .nth(usize::from(n) - 1)
+                .map_or_else(|| n.to_string(), |c| c.to_string());
+            name = format!("Lab {n} / {number}号实验室 · ");
+        }
+        if let Some(alias) = self.alias.as_deref().filter(|a| !a.is_empty()) {
+            name.push_str(alias);
+            name.push_str(" · ");
+        }
+        format!("{name}{} [{}]", self.label, self.id)
+    }
 }
 #[derive(Serialize, Deserialize)]
 struct Device {
@@ -45,9 +69,37 @@ struct Device {
 struct Inventory {
     #[serde(default)]
     default_node: Option<String>,
+    #[serde(default)]
+    private_follows_device: bool,
     revision: String,
     services: Vec<Service>,
     devices: Vec<Device>,
+}
+
+// Reject invisible formatting (including bidi overrides), non-printing
+// characters and ambiguous spaces. A blank value explicitly clears an alias.
+fn valid_alias(value: &str) -> bool {
+    let count = value.chars().count();
+    // Printable quotes and backslashes gain one extra escape character each.
+    if count > 48
+        || value.trim() != value
+        || value.contains("  ")
+        || value.escape_debug().count() != count + value.matches(['\'', '"', '\\']).count()
+    {
+        return false;
+    }
+    // Only the provider can assign the numbers shown on a client.
+    let key = value.to_ascii_lowercase();
+    let english = key.strip_prefix("lab").is_some_and(|s| {
+        let n = s.trim_start();
+        !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+    });
+    let chinese = key.strip_suffix("号实验室").is_some_and(|n| {
+        !n.is_empty()
+            && n.chars()
+                .all(|c| c.is_ascii_digit() || "一二三四五六七八九十百零〇两".contains(c))
+    });
+    !english && !chinese
 }
 
 fn unavailable() -> ApiError {
@@ -133,7 +185,42 @@ async fn provider(
 }
 async fn inventory(state: &AppState, s: &ActiveSession, app: &str) -> Result<Inventory, ApiError> {
     let mut data = provider(state, s, app, json!({"action":"list"})).await?;
-    serde_json::from_value(data["inventory"].take()).map_err(|_| unavailable())
+    if app.is_empty() {
+        // A v1 provider has no lab mapping or device-bound policy contract.
+        if let Some(view) = data["inventory"].as_object_mut() {
+            view.remove("private_follows_device");
+            if let Some(nodes) = view.get_mut("services").and_then(Value::as_array_mut) {
+                for node in nodes.iter_mut().filter_map(Value::as_object_mut) {
+                    node.remove("lab");
+                    node.remove("alias");
+                }
+            }
+        }
+    }
+    let inventory: Inventory =
+        serde_json::from_value(data["inventory"].take()).map_err(|_| unavailable())?;
+    // Slots and display names must identify exactly one gateway within this application.
+    let mut services = std::collections::HashSet::new();
+    let mut labs = std::collections::HashSet::new();
+    let mut names: std::collections::HashSet<_> = inventory
+        .services
+        .iter()
+        .map(|s| s.label.to_lowercase())
+        .collect();
+    if inventory.revision.is_empty()
+        || inventory.services.iter().any(|s| {
+            s.id.is_empty()
+                || !services.insert(&s.id)
+                || s.lab
+                    .is_some_and(|n| !(1..=128).contains(&n) || !labs.insert(n))
+                || s.alias.as_ref().is_some_and(|a| {
+                    !a.is_empty() && (!valid_alias(a) || !names.insert(a.to_lowercase()))
+                })
+        })
+    {
+        return Err(unavailable());
+    }
+    Ok(inventory)
 }
 #[derive(Deserialize)]
 pub struct Selection {
@@ -157,6 +244,17 @@ fn check_action(state: &AppState, s: &ActiveSession, c: &Change) -> Result<(), A
             return Err(conflict());
         }
         crate::http::require_admin(state, s, "application.manage")?;
+    }
+    if (c.action == "alias") != c.alias.is_some()
+        || c.alias
+            .as_ref()
+            .is_some_and(|a| !valid_alias(a) || !c.code.is_empty())
+    {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_alias",
+            "Use up to 48 printable characters with single spaces, or clear the display name.",
+        ));
     }
     Ok(())
 }
@@ -188,6 +286,15 @@ pub async fn review(
         .find(|d| d.id == change.target && d.ready);
     let summary = match (change.action.as_str(), existing, destination) {
         ("pair" | "reject", _, _) if change.id.is_empty() && change.target.is_empty() => {
+            if change.action == "pair"
+                && data.services.iter().any(|s| {
+                    s.alias
+                        .as_ref()
+                        .is_some_and(|a| a.to_lowercase() == change.label)
+                })
+            {
+                return Err(conflict());
+            }
             if change.code.len() != 8 || !change.code.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(conflict());
             }
@@ -221,32 +328,72 @@ pub async fn review(
                 change.label
             )
         }
-        ("default" | "remove", _, _) if change.target.is_empty() => {
+        ("alias" | "default" | "remove", _, _) if change.target.is_empty() => {
             let node = data
                 .services
                 .iter()
                 .find(|t| t.id == change.id && t.label == change.label)
                 .ok_or_else(conflict)?;
-            let verb = if change.action == "default" && node.ready {
-                "Set default / 设为默认"
-            } else if change.action == "remove" && !data.devices.iter().any(|d| d.target == node.id)
-            {
-                "Remove node / 移除节点"
+            if change.action == "alias" {
+                let old = node.alias.as_deref().ok_or_else(conflict)?;
+                let new = change.alias.as_deref().ok_or_else(conflict)?;
+                let key = new.to_lowercase();
+                if old == new
+                    || (!new.is_empty()
+                        && data.services.iter().any(|s| {
+                            s.label.to_lowercase() == key
+                                || (s.id != node.id
+                                    && s.alias.as_ref().is_some_and(|a| a.to_lowercase() == key))
+                        }))
+                {
+                    return Err(conflict());
+                }
+                if new.is_empty() {
+                    format!(
+                        "Clear gateway display name / 清除网关管理名称 · {}",
+                        node.review_name()
+                    )
+                } else {
+                    format!(
+                        "Set gateway display name / 设置网关管理名称 · {} → {new}",
+                        node.review_name()
+                    )
+                }
             } else {
-                return Err(conflict());
-            };
-            format!("{verb} · {} [{}]", node.label, node.id)
+                let verb = if change.action == "default" && node.ready {
+                    "Set default / 设为默认"
+                } else if change.action == "remove"
+                    && !data.devices.iter().any(|d| d.target == node.id)
+                {
+                    "Remove node / 移除节点"
+                } else {
+                    return Err(conflict());
+                };
+                format!("{verb} · {}", node.review_name())
+            }
         }
         ("issue", None, Some(t)) if change.id.is_empty() => format!(
-            "Authorize first scan / 授权首次扫码 · {} → {} [{}]",
-            change.label, t.label, t.id
+            "Authorize first scan / 授权首次扫码 · {} → {}",
+            change.label,
+            t.review_name()
         ),
         ("switch", Some(d), Some(t))
             if d.id == change.id && d.state == "active" && d.target != change.target =>
         {
+            let previous = data
+                .services
+                .iter()
+                .find(|s| s.id == d.target)
+                .map_or_else(|| format!("[{}]", d.target), Service::review_name);
+            let effect = if data.private_follows_device {
+                "The device keeps its private access rules. / 该设备的内网白名单保持不变。"
+            } else {
+                "Existing private access rules will be cleared. / 该设备的内网白名单将被清空。"
+            };
             format!(
-                "Switch / 切换 · {} [{}] → {} [{}]",
-                change.label, d.target, t.label, t.id
+                "Switch / 切换 · {} · {previous} → {}\n{effect}",
+                change.label,
+                t.review_name()
             )
         }
         ("revoke", Some(d), _) if d.id == change.id && change.target == d.target => {

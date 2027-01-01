@@ -33,6 +33,22 @@ The provider limits attempts, expires requests, binds each request to one node k
 
 Return `default_node` in the inventory as a service ID or null. Include changes to the default in the revision. A successful response means the provider accepted the operation. Refresh to see actual readiness. For HTTP integrations use `GET /api/v1/service-enrollment?application=orchard` and add `application` to the JSON submitted to the review endpoint. For pair and reject reviews send the code with empty ID and target. The console resolves the reference internally.
 
+## Gateway names and labs (v2)
+
+Under **Applications → Service nodes**, administrators can choose **Edit display name** and review the change. The console shows the name alongside the gateway's original label and the lab number shown in the app. Changing the name leaves the lab number, routing and device assignments intact.
+
+A provider can include `lab` and `alias` on each service in its inventory. Use a unique `lab` number from 1 to 128 within the application. The console uses that number even if the inventory order changes. Omit `alias` for providers without name editing. An empty string enables editing with no display name set.
+
+Submit an administrator review with the original service ID and label. Send an empty `alias` to clear the name.
+
+```json
+{"action":"alias","id":"a","label":"sensor-1","target":"","alias":"East workshop","revision":"r5"}
+```
+
+Use up to 48 printable characters with single spaces between words. Reserve numbered lab names in both languages. Reject collisions with service labels or other display names in the same application, ignoring case. The provider must check the reviewed revision at confirmation and include name and lab changes in its revision.
+
+Set `private_follows_device` to `true` on the inventory only when the provider keeps the device's private access rules across lab switches. The provider must enforce these rules on the dedicated private path and keep them off public gateways. The switch review shows both gateways and the effect on private access. If the flag is absent or false, the review warns that switching clears the rules.
+
 ## Legacy service enrollment v1
 
 Use **Onboarding → Scan to join** to authorize one device for one service on the default Hub. The operator selects the target before generating the QR. The first eligible device that claims the short-lived ticket receives the grant. Display it privately. A copied QR can be claimed before the intended device. Cancel an unused ticket through Revoke. Switching an active grant retains the device identity. Authorization status describes provider enforcement, not live application connectivity.

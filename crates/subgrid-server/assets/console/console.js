@@ -1403,6 +1403,8 @@
     const body = enrollment.querySelector("tbody:not([data-nodes])");
     const nodes = enrollment.querySelector("[data-nodes]");
     const pair = enrollment.querySelector("[data-pair]");
+    const aliasForm = enrollment.querySelector("[data-gateway-alias]");
+    const binding = enrollment.querySelector("[data-private-binding]");
     const apps = enrollment.querySelector("[data-application]");
     const app = () => apps?.value || "";
     const notice = enrollment.querySelector("[role=status]");
@@ -1495,13 +1497,59 @@
       if (!res.ok) throw new Error(pkMsg("Request failed. Check access and refresh before retrying.", "请求未完成，请检查权限并刷新状态。"));
       return res.json();
     }
+    function serviceName(service) {
+      if (!service) return "—";
+      const number = "一二三四五六七八九十"[service.lab - 1] || service.lab;
+      const lab = service.lab && pkMsg("Lab " + service.lab, number + "号实验室");
+      return [lab, service.alias, service.label].filter(Boolean).join(" · ");
+    }
+    let editing;
+    function closeAlias() {
+      editing = null;
+      if (aliasForm) aliasForm.hidden = true;
+    }
+    function editAlias(service) {
+      if (busy) return;
+      editing = service;
+      aliasForm.hidden = false;
+      aliasForm.querySelector("[data-alias-subject]").textContent = serviceName(service);
+      const input = aliasForm.elements.alias;
+      input.value = service.alias;
+      input.focus();
+      input.select();
+      validateAlias();
+    }
+    function validateAlias() {
+      const input = aliasForm.elements.alias;
+      const value = input.value.trim();
+      const invalid = [...value].length > 48 || /\p{C}|^\p{M}| {2}|[^\S ]/u.test(value);
+      const duplicate = value && snapshot.services.some(s => s.label.toLowerCase() === value.toLowerCase() ||
+        (s.id !== editing.id && s.alias?.toLowerCase() === value.toLowerCase()));
+      const reserved = /^(?:lab ?[0-9]+|[0-9一二三四五六七八九十百零〇两]+号实验室)$/i.test(value);
+      input.setCustomValidity(invalid
+        ? pkMsg("Use up to 48 printable characters separated by single spaces.", "请使用最多 48 个可显示字符，词间只留一个普通空格。")
+        : reserved ? pkMsg("Lab numbers are reserved for the app.", "实验室编号由应用服务分配，请使用其他名称。")
+        : duplicate ? pkMsg("This name is already in use by a service.", "此名称已被服务节点使用。")
+        : "");
+      aliasForm.querySelector("[type=submit]").disabled = value === editing.alias;
+    }
+    if (aliasForm) {
+      aliasForm.querySelector("[data-alias-cancel]").onclick = closeAlias;
+      aliasForm.oninput = validateAlias;
+      aliasForm.onsubmit = event => {
+        event.preventDefault();
+        if (!editing || busy || !aliasForm.reportValidity()) return;
+        const value = aliasForm.elements.alias.value.trim();
+        if (value !== editing.alias) mutate("alias", editing.label, editing.id, "", undefined, value);
+      };
+    }
     function options(select, skip) {
       const ready = snapshot.services.filter(s => s.ready && s.id !== skip);
       const previous = select.value || (!skip && (snapshot.default_node || (ready.length === 1 && ready[0].id)));
       select.replaceChildren(new Option(pkMsg("Select service", "选择服务节点"), ""));
       for (const service of snapshot.services) {
         if (service.id === skip) continue;
-        const opt = new Option(service.label + (service.ready ? "" : pkMsg(" · unavailable", " · 不可用")), service.id);
+        const opt = new Option(serviceName(service) + (service.ready ? "" : pkMsg(" · unavailable", " · 不可用")), service.id);
         opt.disabled = !service.ready;
         select.add(opt);
         if (previous === service.id && service.ready) opt.selected = true;
@@ -1554,7 +1602,18 @@
         if (pair) pair.closest("details").open = !data.services.length;
         issue.open = !services || (!data.devices.length && available > 0);
       }
-      choices(byService,data.services.map(n=>[n.id,n.label]));
+      if (editing) {
+        const node = data.services.find(s => s.id === editing.id);
+        if (!node || node.label !== editing.label || node.lab !== editing.lab || node.alias !== editing.alias) {
+          closeAlias();
+          notice.textContent = pkMsg("Service changed. Check the name and try again.", "服务节点已变更，请核对名称后重试。");
+        } else validateAlias();
+      }
+      binding.hidden = !apps || !data.devices.some(d => d.state === "active");
+      binding.textContent = data.private_follows_device
+        ? pkMsg("Private access stays with this device when switching services.", "内网访问授权绑定设备，切换服务节点后仍保留。")
+        : pkMsg("Switching services clears the private allowlist.", "切换服务节点后内网访问白名单会清空。");
+      choices(byService,data.services.map(n=>[n.id,serviceName(n)]));
       choices(byState,new Map(data.devices.map(d=>[d.ready ? "authorized" : d.state,
         d.ready ? pkMsg("Authorized","已授权") : labels[d.state] || d.state])));
       options(target);
@@ -1567,11 +1626,14 @@
           const row = nodes.insertRow();
           const current = service.id === data.default_node;
           const count = data.devices.filter(d => d.target === service.id).length;
-          row.insertCell().textContent = service.label + (current ? pkMsg(" · Default"," · 默认") : "");
+          row.insertCell().textContent = serviceName(service) + (current ? pkMsg(" · Default"," · 默认") : "");
           statusCell(row, service.ready ? pkMsg("Ready","可用") : pkMsg("Unavailable","不可用"), service.ready);
           row.insertCell().textContent = count;
           const actions = row.insertCell();
           if (!service.ready) actions.textContent = pkMsg("Check service connection","请检查服务连接");
+          if (aliasForm && typeof service.alias === "string") {
+            button(actions, pkMsg("Edit display name", "管理名称"), () => editAlias(service));
+          }
           if (!pair) continue;
           if (service.ready && !current) button(actions, pkMsg("Set default","设为默认"),
             () => mutate("default", service.label, service.id, ""));
@@ -1586,7 +1648,7 @@
         row.dataset.service = d.target;
         row.dataset.state = d.ready ? "authorized" : d.state;
         row.insertCell().textContent = d.label;
-        row.insertCell().textContent = data.services.find(s => s.id === d.target)?.label || "—";
+        row.insertCell().textContent = serviceName(data.services.find(s => s.id === d.target));
         statusCell(row, d.ready ? pkMsg("Authorized", "已授权") : labels[d.state] || d.state, d.ready);
         const cell = row.insertCell();
         if (d.state === "active" && data.services.some(s => s.ready && s.id !== d.target)) {
@@ -1630,13 +1692,13 @@
       }
       finally { loading = false; }
     }
-    async function mutate(action, label, id, node, pin) {
+    async function mutate(action, label, id, node, pin, alias) {
       if (busy || !snapshot) return;
       busy = true;
       if (apps) apps.disabled = true;
       notice.textContent = "";
       try {
-        const staged = await call(endpoint + "/review", {application:app(), action, label, id, target:node, revision:snapshot.revision, code:pin});
+        const staged = await call(endpoint + "/review", {application:app(), action, label, id, target:node, revision:snapshot.revision, code:pin, alias});
         if (staged.requires_passkey_step_up && !staged.step_up_active)
           throw new Error(pkMsg("Verify your passkey first.", "请先完成通行密钥验证。"));
         if (!window.confirm(staged.summary)) return;
@@ -1655,6 +1717,10 @@
           code.replaceChildren(image, document.createElement("p"));
           form.querySelector("button").disabled = true;
           countdown();
+        } else if (action === "alias") {
+          closeAlias();
+          notice.textContent = alias ? pkMsg("Display name saved.", "已保存管理名称。")
+            : pkMsg("Display name cleared.", "已清除管理名称。");
         } else notice.textContent = pkMsg("Request accepted. Check device status.", "请求已受理，请查看设备状态。");
       } catch (e) { notice.textContent = e.message; }
       finally { busy = false; if (apps) apps.disabled = false; refresh(); }
@@ -1678,6 +1744,8 @@
     });
     apps?.addEventListener("change", () => {
       snapshot = null;
+      closeAlias();
+      binding.hidden = true;
       overview.textContent = issueHint.textContent = search.value = "";
       byService.value = byState.value = "";
       clearCode();

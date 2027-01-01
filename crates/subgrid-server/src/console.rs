@@ -3247,9 +3247,31 @@ fn pairing_panel(
         } else {
             String::new()
         };
+        let alias = if operator.access_level == OperatorLevel::Admin {
+            format!(
+                r#"<form class="sg-form" data-gateway-alias autocomplete="off" hidden>
+                <strong data-alias-subject></strong>
+                <label>{}<input name="alias" aria-describedby="alias-help"></label>
+                <div class="sg-actions">
+                  <button type="submit" class="sg-btn sg-btn-primary" disabled>{}</button>
+                  <button type="button" class="sg-btn" data-alias-cancel>{}</button>
+                </div>
+                <small id="alias-help" class="sg-muted">{}</small>
+            </form>"#,
+                tt("Display name", "管理名称"),
+                tt("Review name", "核对名称"),
+                tt("Cancel", "取消"),
+                tt(
+                    "Shown only in this console. Enter up to 48 characters or leave blank to clear. The app’s lab number stays the same.",
+                    "仅在控制台显示，最多 48 个字符，留空可清除。应用中的实验室编号保持不变。"
+                )
+            )
+        } else {
+            String::new()
+        };
         registry = format!(
             r#"<label class="sg-form-inline">{} <select data-application>{options}</select></label>
-            <section data-services><h3>{}</h3>{pairing}<div class="sg-table-wrap"><table class="sg-table"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody data-nodes></tbody></table></div></section>"#,
+            <section data-services><h3>{}</h3>{pairing}{alias}<div class="sg-table-wrap"><table class="sg-table"><thead><tr><th>{}</th><th>{}</th><th>{}</th><th>{}</th></tr></thead><tbody data-nodes></tbody></table></div></section>"#,
             tt("Application", "应用"),
             tt("Service nodes", "服务节点"),
             tt("Node", "节点"),
@@ -3260,7 +3282,7 @@ fn pairing_panel(
     }
     format!(
         r#"<section class="sg-card" data-enrollment>
-        <h1>{}</h1>{registry}<p role="status"></p><section data-devices><details class="sg-disclosure" id="issue"><summary>{}</summary><div class="sg-disclosure-body"><p class="sg-muted">{}</p>
+        <h1>{}</h1>{registry}<p role="status"></p><section data-devices><p class="sg-muted" data-private-binding hidden></p><details class="sg-disclosure" id="issue"><summary>{}</summary><div class="sg-disclosure-body"><p class="sg-muted">{}</p>
         <form class="sg-form" data-issue>
         <label>{}<input name="label" required maxlength="32" pattern="[a-z0-9\-]{{1,32}}" placeholder="device-01"></label>
         <label>{}<select name="target" required></select></label>

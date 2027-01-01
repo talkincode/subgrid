@@ -1043,6 +1043,8 @@ details > summary { cursor: pointer; }
 [data-enrollment] [role=status]:empty { display: none; }
 [data-enrollment] [role=status] { color: var(--sg-link); }
 [data-enrollment] [data-code] { text-align: center; }
+[data-gateway-alias] { padding: 14px; background: var(--sg-soft); border-radius: 8px; overflow-wrap: anywhere; }
+[data-gateway-alias] small { grid-column: 1 / -1; }
 [data-enrollment] [data-code] svg { max-width: 100%; height: auto; }
 [data-enrollment] td :is(button, select) { margin: 3px; }
 @media (min-width: 760px) {

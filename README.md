@@ -29,6 +29,8 @@ Press **Ctrl+C** to stop. The script keeps its database, keys and configuration 
 
 Select **Add** to open the access center. Choose a network node for a host or router, an app device to use a service, or SubLink to monitor the network. The available actions depend on operator permissions and registered providers. To reject a pairing request, enter its code and verify the fingerprint. A new name is only needed for approval.
 
+Under **Applications → Service nodes**, use **Edit display name** to match a gateway to its numbered lab. The name appears only in the console. The switch review shows whether the provider keeps the device’s private access rules when it changes labs.
+
 | Device or workflow | How to connect |
 | --- | --- |
 | Interactive host | Run `subgrid-ctl enroll --server URL --name NAME` on the host. Approve its short code in **Access center** to deliver the signed configuration. |

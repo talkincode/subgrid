@@ -1070,6 +1070,9 @@ async fn service_enrollment_review_and_handoff() {
         payload["revision"] = json!(version.to_string());
         let (status, _, body) = post(&review, payload).await;
         assert_eq!(status, StatusCode::OK, "{body}");
+        if action == "switch" {
+            assert!(body.contains("private access rules will be cleared"));
+        }
         let token =
             json!({"review_token":serde_json::from_str::<Value>(&body).unwrap()["review_token"]});
         let (status, headers, response) = post(confirm, token.clone()).await;
@@ -1250,4 +1253,250 @@ async fn application_pairing_scopes_admin_reviews_and_rejects_replay() {
     for path in paths {
         std::fs::remove_file(path).unwrap();
     }
+}
+
+#[tokio::test]
+async fn gateway_lab_alias_review_is_scoped_and_reversible() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut h = setup_m3_harness();
+    let mut providers = Vec::new();
+    for name in ["orchard", "workshop"] {
+        let path = std::env::temp_dir().join(format!("sg-{:016x}.sock", rand::random::<u64>()));
+        let socket = tokio::net::UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        h.state
+            .cfg
+            .server
+            .applications
+            .insert(name.into(), path.to_string_lossy().into_owned());
+        let worker = tokio::spawn(async move {
+            let mut revision = 0;
+            let mut alias = json!("");
+            while let Ok((stream, _)) = socket.accept().await {
+                let mut conn = BufReader::new(stream);
+                let mut line = String::new();
+                conn.read_line(&mut line).await.unwrap();
+                let r: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(r["application"], name);
+                let c = &r["change"];
+                let mut response = if c["action"] == "list" {
+                    json!({"ok":true, "inventory":{
+                        "revision":format!("{name}-{revision}"), "private_follows_device":true,
+                        "services":[
+                            {"id":"a","label":"north","ready":true,"lab":1,"alias":alias},
+                            {"id":"b","label":"south","ready":true,"lab":3,"alias":"Annex"},
+                            {"id":"c","label":"legacy","ready":false}
+                        ],
+                        "devices":[{"id":"d","label":"phone","target":"a","ready":true,
+                            "state":"active","private_tcp":["10.0.8.2:8080"]}]
+                    }})
+                } else {
+                    assert_eq!(name, "orchard");
+                    assert_eq!(c["action"], "alias");
+                    assert_eq!(c["id"], "a");
+                    assert_eq!(c["label"], "north");
+                    assert_eq!(c["target"], "");
+                    if c["revision"] == format!("{name}-{revision}") {
+                        alias = c["alias"].clone();
+                        revision += 1;
+                        json!({"ok":true})
+                    } else {
+                        json!({"ok":false})
+                    }
+                };
+                response["application"] = json!(name);
+                conn.write_all(format!("{response}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        providers.push((path, worker));
+    }
+    let app = build_router(h.state);
+    let admin = login_as(&app, "admin", "synthetic-admin-pass-1").await;
+    let op = login_as(&app, "onboarder", "synthetic-onboard-pass-1").await;
+    let get = async |name: &str| {
+        let api = format!("/api/v1/service-enrollment?application={name}");
+        let (status, _, body) =
+            send_req(&app, Method::GET, &api, Some(&op.0), None, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let inventory: Value = serde_json::from_str(&body).unwrap();
+        assert!(inventory["devices"][0].get("private_tcp").is_none());
+        assert_eq!(inventory["devices"][0]["target"], "a");
+        assert_eq!(inventory["private_follows_device"], true);
+        assert_eq!(inventory["services"][0]["lab"], 1);
+        inventory["services"][0]["alias"].clone()
+    };
+    let post = async |who: &(String, String), path: &str, body: Value| {
+        send_req(
+            &app,
+            Method::POST,
+            path,
+            Some(&who.0),
+            Some(&who.1),
+            None,
+            Some(body),
+        )
+        .await
+    };
+    let review = "/api/v1/service-enrollment/review";
+    let confirm = "/api/v1/reviews/confirm";
+    let edit = |alias: &str, r: u32| {
+        json!({"application":"orchard","action":"alias",
+        "id":"a","label":"north","target":"","alias":alias,"revision":format!("orchard-{r}")})
+    };
+    let change = edit("实验楼 A", 0);
+    assert_eq!(
+        post(&op, review, change.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    for invalid in [
+        "a\n",
+        "A  B",
+        " B",
+        "B ",
+        "A\u{200b}",
+        "A\u{202e}B",
+        "A\u{a0}B",
+        "Lab 3",
+        "LAB3",
+        "三号实验室",
+        "12号实验室",
+        &"测".repeat(49),
+    ] {
+        assert_eq!(
+            post(&admin, review, edit(invalid, 0)).await.0,
+            StatusCode::BAD_REQUEST,
+            "{invalid:?}"
+        );
+    }
+    for invalid in ["north", "SOUTH", "annex", ""] {
+        assert_eq!(
+            post(&admin, review, edit(invalid, 0)).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+    for (field, value) in [
+        ("application", "workshop"),
+        ("application", ""),
+        ("id", "b"),
+        ("label", "south"),
+        ("target", "b"),
+    ] {
+        let mut invalid = change.clone();
+        invalid[field] = json!(value);
+        assert_eq!(post(&admin, review, invalid).await.0, StatusCode::CONFLICT);
+    }
+    let mut unsupported = change.clone();
+    unsupported["id"] = json!("c");
+    unsupported["label"] = json!("legacy");
+    assert_eq!(
+        post(&admin, review, unsupported).await.0,
+        StatusCode::CONFLICT
+    );
+    let stage = async |payload: Value| {
+        let clearing = payload["alias"] == "";
+        let (status, _, body) = post(&admin, review, payload).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if clearing {
+            assert!(
+                body.contains("Clear gateway display name") && body.contains("清除网关管理名称")
+            );
+        } else {
+            assert!(body.contains("Set gateway display name") && body.contains("设置网关管理名称"));
+        }
+        let r: Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            body.contains("Lab 1") && body.contains("一号实验室") && body.contains("north [a]")
+        );
+        json!({"review_token":r["review_token"]})
+    };
+    let stale = stage(edit("Old", 0)).await;
+    let token = stage(change.clone()).await;
+    assert_eq!(get("orchard").await, "");
+    assert_eq!(post(&admin, confirm, token.clone()).await.0, StatusCode::OK);
+    assert!(!post(&admin, confirm, token).await.0.is_success());
+    assert_eq!(post(&admin, confirm, stale).await.0, StatusCode::CONFLICT);
+    assert_eq!(post(&admin, review, change).await.0, StatusCode::CONFLICT);
+    assert_eq!(get("orchard").await, "实验楼 A");
+    assert_eq!(get("workshop").await, "");
+
+    let switch = json!({"application":"orchard","action":"switch","label":"phone",
+        "target":"b","id":"d","revision":"orchard-1"});
+    let (status, _, body) = post(&op, review, switch).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains(
+        "Lab 1 / 一号实验室 · 实验楼 A · north [a] → Lab 3 / 三号实验室 · Annex · south [b]"
+    ));
+    assert!(body.contains("内网白名单保持不变") && !body.contains("10.0.8.2"));
+    let clear = stage(edit("", 1)).await;
+    assert_eq!(post(&admin, confirm, clear).await.0, StatusCode::OK);
+    assert_eq!(get("orchard").await, "");
+    for (path, worker) in providers {
+        worker.abort();
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn gateway_lab_inventory_rejects_ambiguous_mappings_and_recovers() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut h = setup_m3_harness();
+    let path = std::env::temp_dir().join(format!("sg-{:016x}.sock", rand::random::<u64>()));
+    let socket = tokio::net::UnixListener::bind(&path).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    h.state
+        .cfg
+        .server
+        .applications
+        .insert("orchard".into(), path.to_string_lossy().into_owned());
+    let app = build_router(h.state);
+    let (op, _) = login_as(&app, "onboarder", "synthetic-onboard-pass-1").await;
+    let cases = [
+        (0, "West"),
+        (129, "West"),
+        (1, "West"),
+        (2, "EAST"),
+        (2, "West"),
+    ];
+    let worker = tokio::spawn(async move {
+        for (lab, alias) in cases {
+            let (stream, _) = socket.accept().await.unwrap();
+            let mut conn = BufReader::new(stream);
+            let mut line = String::new();
+            conn.read_line(&mut line).await.unwrap();
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["change"]["action"], "list");
+            let reply = json!({"ok":true,"application":"orchard","inventory":{
+            "revision":"r1","devices":[],"services":[
+                {"id":"a","label":"alpha","ready":true,"lab":1,"alias":"East"},
+                {"id":"b","label":"beta","ready":false,"lab":lab,"alias":alias}
+            ]}});
+            conn.write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    for index in 0..cases.len() {
+        let (status, _, _) = send_req(
+            &app,
+            Method::GET,
+            "/api/v1/service-enrollment?application=orchard",
+            Some(&op),
+            None,
+            None,
+            None,
+        )
+        .await;
+        let expected = if index + 1 == cases.len() {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        assert_eq!(status, expected);
+    }
+    worker.await.unwrap();
+    std::fs::remove_file(path).unwrap();
 }

@@ -64,7 +64,7 @@ The console uses zero frontend frameworks: server-rendered HTML, static CSS usin
 
 ## Service-bound enrollment
 
-The optional [local provider interface](service-enrollment.md) separates operator review and QR presentation from device-specific enrollment and service enforcement. A device identity can retain its link while its authorized service changes. The provider must enforce one target per grant, validate the reviewed inventory revision and report applied policy independently of client activity. This integration leaves the Zig data plane unchanged.
+The optional [local provider interface](service-enrollment.md) separates operator review and QR presentation from device-specific enrollment and service enforcement. A device identity can retain its link while its authorized service changes. The application provider assigns lab numbers and stores optional display names by service ID. Providers that advertise device-bound private access retain those rules across lab changes and enforce them on the dedicated private path. The provider must enforce one target per grant, validate the reviewed inventory revision and report applied policy independently of client activity. This integration leaves the Zig data plane unchanged.
 
 ### Application pairing
 
